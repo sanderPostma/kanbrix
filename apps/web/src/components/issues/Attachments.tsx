@@ -8,12 +8,12 @@ import { Button } from "../ui/Button";
 import { Modal } from "../ui/Modal";
 import { Markdown } from "../MarkdownEditor";
 import type { components } from "../../lib/api-schema";
+import { MAX_ATTACHMENT_BYTES } from "../../lib/mediaUpload";
 
 type Attachment = components["schemas"]["Attachment"] & { content_type?: string | null };
 
 type PreviewKind = "image" | "video" | "pdf" | "markdown" | "text" | "unsupported";
 
-const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024;
 
 function extensionOf(filename: string) {
   const parts = filename.toLowerCase().split(".");
