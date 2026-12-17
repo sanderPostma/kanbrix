@@ -9,7 +9,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -1049,6 +1049,65 @@ async fn preview_linear_with_client(
     ))
 }
 
+/// Number of a source issue key such as `VDX-340` when its prefix is the destination project key.
+fn key_issue_number(project_key: &str, external_id: &str) -> Option<i32> {
+    let (prefix, number) = external_id.trim().rsplit_once('-')?;
+    let digits_only = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+    if !prefix.eq_ignore_ascii_case(project_key) || !digits_only {
+        return None;
+    }
+    number.parse::<i32>().ok().filter(|n| *n > 0)
+}
+
+/// Assigns issue numbers for an import so imported issues keep their source keys
+/// (Jira `VDX-340` stays `VDX-340`). Issues without a usable key, or whose number is
+/// already in use, are numbered after every number the import reserves.
+struct IssueNumbers {
+    project_key: String,
+    taken: HashSet<i32>,
+    next_free: i32,
+    counter: i32,
+}
+
+impl IssueNumbers {
+    fn new<'a>(
+        project_key: &str,
+        taken: HashSet<i32>,
+        counter: i32,
+        external_ids: impl Iterator<Item = &'a str>,
+    ) -> Self {
+        let highest_reserved = external_ids
+            .filter_map(|id| key_issue_number(project_key, id))
+            .chain(taken.iter().copied())
+            .fold(counter, i32::max);
+        Self {
+            project_key: project_key.to_owned(),
+            taken,
+            next_free: highest_reserved + 1,
+            counter,
+        }
+    }
+
+    fn assign(&mut self, external_id: Option<&str>) -> i32 {
+        let preferred = external_id
+            .and_then(|id| key_issue_number(&self.project_key, id))
+            .filter(|n| !self.taken.contains(n));
+        let number = preferred.unwrap_or_else(|| {
+            while self.taken.contains(&self.next_free) {
+                self.next_free += 1;
+            }
+            self.next_free
+        });
+        self.taken.insert(number);
+        self.counter = self.counter.max(number);
+        number
+    }
+
+    fn counter(&self) -> i32 {
+        self.counter
+    }
+}
+
 pub async fn import_project(
     user: AuthenticatedUser,
     State(state): State<AppState>,
@@ -1084,7 +1143,7 @@ pub async fn import_project(
 
     let mut tx = state.pool.begin().await.map_err(AppError::DatabaseError)?;
 
-    let (project_id, final_key, mut issue_counter): (Uuid, String, i32) = if let Some(pid) =
+    let (project_id, final_key, issue_counter): (Uuid, String, i32) = if let Some(pid) =
         req.target_project_id
     {
         let (id, key, counter, revision, archived) = sqlx::query_as::<_, (Uuid, String, i32, i64, bool)>(
@@ -1205,6 +1264,21 @@ pub async fn import_project(
         .map(|(id, name)| (name.to_ascii_lowercase(), id))
         .collect();
 
+    let taken_numbers: HashSet<i32> =
+        sqlx::query_scalar::<_, i32>("SELECT issue_number FROM issues WHERE project_id = $1")
+            .bind(project_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(AppError::DatabaseError)?
+            .into_iter()
+            .collect();
+    let mut issue_numbers = IssueNumbers::new(
+        &final_key,
+        taken_numbers,
+        issue_counter,
+        req.issues.iter().map(|item| item.external_id.as_str()),
+    );
+
     let mut imported_count = 0usize;
     let mut updated_count = 0usize;
     let mut unknown_source_count = 0usize;
@@ -1278,7 +1352,7 @@ pub async fn import_project(
             .map_err(AppError::DatabaseError)?;
             eid
         } else {
-            issue_counter += 1;
+            let issue_number = issue_numbers.assign(ext_opt);
             let position = ((idx as f64) + 1.0) * 1000.0;
             sqlx::query_scalar::<_, Uuid>(
                 r#"
@@ -1288,7 +1362,7 @@ pub async fn import_project(
                 "#,
             )
             .bind(project_id)
-            .bind(issue_counter)
+            .bind(issue_number)
             .bind(title)
             .bind(&item.description)
             .bind(&norm_type)
@@ -1346,7 +1420,7 @@ pub async fn import_project(
     }
 
     sqlx::query("UPDATE projects SET issue_counter = $1 WHERE id = $2")
-        .bind(issue_counter)
+        .bind(issue_numbers.counter())
         .bind(project_id)
         .execute(&mut *tx)
         .await
@@ -2619,6 +2693,52 @@ pub async fn git_webhook(
     tx.commit().await?;
     Ok(Json(json!({ "linked_issues": linked })))
 }
+
+#[cfg(test)]
+mod issue_number_tests {
+    use super::{key_issue_number, IssueNumbers};
+    use std::collections::HashSet;
+
+    #[test]
+    fn source_key_number_is_used_when_project_keys_match() {
+        assert_eq!(key_issue_number("VDX", "VDX-340"), Some(340));
+        assert_eq!(key_issue_number("VDX", "vdx-7"), Some(7));
+        assert_eq!(key_issue_number("VDX", " VDX-12 "), Some(12));
+    }
+
+    #[test]
+    fn foreign_or_malformed_keys_have_no_number() {
+        assert_eq!(key_issue_number("VDX", "ENG-340"), None);
+        assert_eq!(key_issue_number("VDX", "VDXX-1"), None);
+        assert_eq!(key_issue_number("VDX", "VDX-0"), None);
+        assert_eq!(key_issue_number("VDX", "VDX-12a"), None);
+        assert_eq!(key_issue_number("VDX", "20170"), None);
+        assert_eq!(key_issue_number("VDX", ""), None);
+    }
+
+    #[test]
+    fn imported_issues_keep_their_source_numbers_in_any_order() {
+        // Jira returns newest first and keys have gaps; numbers must not follow row order.
+        let ext = ["VDX-499", "VDX-340", "VDX-160", "VDX-1"];
+        let mut numbers = IssueNumbers::new("VDX", HashSet::new(), 0, ext.iter().copied());
+        let got: Vec<i32> = ext.iter().map(|e| numbers.assign(Some(e))).collect();
+        assert_eq!(got, vec![499, 340, 160, 1]);
+        assert_eq!(numbers.counter(), 499);
+    }
+
+    #[test]
+    fn unkeyed_and_conflicting_issues_get_numbers_after_every_reserved_one() {
+        let taken: HashSet<i32> = [3].into_iter().collect();
+        let ext = ["VDX-5", "ENG-1", "VDX-3", "VDX-2"];
+        let mut numbers = IssueNumbers::new("VDX", taken, 3, ext.iter().copied());
+        // ENG-1 has no usable number, VDX-3 is already taken: both go after the highest reserved (5).
+        let got: Vec<i32> = ext.iter().map(|e| numbers.assign(Some(e))).collect();
+        assert_eq!(got, vec![5, 6, 7, 2]);
+        assert_eq!(numbers.assign(None), 8);
+        assert_eq!(numbers.counter(), 8);
+    }
+}
+
 #[cfg(test)]
 mod sync_tests {
     use super::*;
