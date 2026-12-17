@@ -14,6 +14,10 @@ image:
 
 siteUrl: "https://kanbrix.example.com"
 
+# Set allowRegistration to false to make password sign-up invitation-only.
+auth:
+  allowRegistration: true
+
 # Reference an existing Secret containing DATABASE_URL and optional REDIS_URL
 existingSecret: ""
 databaseUrl: "postgres://postgres:changeme@postgres:5432/kanbrix"

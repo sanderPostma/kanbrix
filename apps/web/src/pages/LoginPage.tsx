@@ -36,8 +36,11 @@ export function LoginPage() {
     enabled: boolean;
     provider_name?: string;
     local_login_enabled?: boolean;
+    registration_enabled?: boolean;
   }>({ enabled: false, local_login_enabled: true });
   const localLoginEnabled = !sso.enabled || sso.local_login_enabled !== false;
+  // Closed registration still accepts people who follow an invitation link.
+  const canRegister = localLoginEnabled && (sso.registration_enabled !== false || Boolean(invitationToken));
   const ssoError = new URLSearchParams(search).get("sso_error");
 
   useEffect(() => {
@@ -147,7 +150,7 @@ export function LoginPage() {
             </a>
           )}
 
-          {localLoginEnabled && (
+          {canRegister && (
             <div className="pt-2 text-center text-xs text-muted-foreground">
               Don't have an account?{" "}
               <Link to={{ pathname: "/register", hash }} state={state} className="font-semibold text-primary hover:underline">
