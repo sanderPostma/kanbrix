@@ -192,7 +192,7 @@ export function KanbanColumn({
       ) : null}
 
       <div
-        className={cn("min-h-3", needsScroll && "overflow-y-auto")}
+        className={cn("min-h-3", needsScroll && "overflow-y-auto pr-2 [scrollbar-gutter:stable] [scrollbar-width:thin]")}
         style={needsScroll ? { maxHeight: scrollHeight } : undefined}
       >
         <div ref={cardList} className="relative space-y-2 pb-2 pt-2.5">
