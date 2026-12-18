@@ -3,6 +3,7 @@ use crate::common::error::AppError;
 use crate::common::outbound::pin_public_destination;
 use crate::common::state::AppState;
 use crate::domain::workspaces::import_numbers::IssueNumbers;
+use crate::domain::workspaces::import_people::{self, PersonMatch, SourcePerson};
 use axum::{
     extract::{Path, State},
     http::HeaderMap,
@@ -35,6 +36,26 @@ pub struct SyncIssueItem {
     pub status: String,
     #[serde(default)]
     pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reporter: Option<SourcePerson>,
+    /// Three states: field absent = unknown (leave assignees alone), `null` =
+    /// unassigned in the source, a person = match it to a member.
+    #[serde(
+        default,
+        deserialize_with = "present_or_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub assignee: Option<Option<SourcePerson>>,
+}
+
+/// Keeps an explicit `null` apart from a missing field: with `default`, a
+/// missing field gives `None` and anything present, `null` included, `Some`.
+fn present_or_null<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Serialize)]
@@ -46,6 +67,8 @@ pub struct SyncPreviewResponse {
     pub description: Option<String>,
     pub statuses: Vec<String>,
     pub issues: Vec<SyncIssueItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub people: Vec<PersonMatch>,
 }
 
 #[derive(Deserialize)]
@@ -145,7 +168,7 @@ pub async fn preview(
     }
 
     let client = http_client()?;
-    let result = match req.provider.trim().to_ascii_lowercase().as_str() {
+    let mut result = match req.provider.trim().to_ascii_lowercase().as_str() {
         "jira" => {
             let allowed_origins: Vec<String> = sqlx::query_scalar(
                 "SELECT jira_allowed_origins FROM integration_settings WHERE workspace_id = $1",
@@ -172,6 +195,15 @@ pub async fn preview(
             ))
         }
     };
+
+    if result.provider == "jira" && !result.people.is_empty() {
+        let members = import_people::workspace_members(&state.pool, ws).await?;
+        result.people = result
+            .people
+            .iter()
+            .map(|matched| import_people::resolve(&matched.person, &members))
+            .collect();
+    }
 
     Ok(Json(result))
 }
@@ -320,6 +352,8 @@ async fn preview_jira_with_client(
     };
     let mut statuses = BTreeSet::new();
     let mut issues = Vec::new();
+    let mut people: Vec<SourcePerson> = Vec::new();
+    let mut seen_people: HashSet<String> = HashSet::new();
     let mut next_page_token: Option<String> = None;
     let mut start_at: usize = 0;
 
@@ -335,7 +369,8 @@ async fn preview_jira_with_client(
             ("maxResults", "100".into()),
             (
                 "fields",
-                "summary,description,issuetype,priority,status,labels".into(),
+                "summary,description,issuetype,priority,status,labels,reporter,assignee,comment"
+                    .into(),
             ),
         ];
         if api_ver == "3" {
@@ -417,6 +452,30 @@ async fn preview_jira_with_client(
                         .collect()
                 })
                 .unwrap_or_default();
+            let reporter = fields.get("reporter").and_then(import_people::jira_person);
+            // `null` is "unassigned"; a missing field or an unreadable user
+            // object stays unknown so an import never clears an assignee on a guess.
+            let assignee = match fields.get("assignee") {
+                Some(Value::Null) => Some(None),
+                Some(value) => import_people::jira_person(value).map(Some),
+                None => None,
+            };
+            let comment_authors = fields
+                .pointer("/comment/comments")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|comment| comment.get("author").and_then(import_people::jira_person));
+            for person in reporter
+                .iter()
+                .chain(assignee.iter().flatten())
+                .cloned()
+                .chain(comment_authors)
+            {
+                if seen_people.insert(person.account_id.clone()) {
+                    people.push(person);
+                }
+            }
             statuses.insert(status.clone());
             issues.push(SyncIssueItem {
                 external_id: key,
@@ -426,6 +485,8 @@ async fn preview_jira_with_client(
                 priority,
                 status,
                 labels,
+                reporter,
+                assignee,
             });
         }
 
@@ -482,6 +543,11 @@ async fn preview_jira_with_client(
             .map(str::to_string),
         statuses: statuses.into_iter().collect(),
         issues,
+        // Unmatched here; `preview` resolves them against the workspace members.
+        people: people
+            .iter()
+            .map(|person| import_people::resolve(person, &[]))
+            .collect(),
     })
 }
 
@@ -649,6 +715,8 @@ async fn preview_forgejo(
                 priority,
                 status,
                 labels,
+                reporter: None,
+                assignee: None,
             });
         }
 
@@ -673,6 +741,7 @@ async fn preview_forgejo(
             .map(str::to_string),
         statuses: statuses.into_iter().collect(),
         issues,
+        people: Vec::new(),
     })
 }
 
@@ -804,6 +873,8 @@ async fn preview_github_with_client(
                 priority: "medium".into(),
                 status,
                 labels,
+                reporter: None,
+                assignee: None,
             });
         }
         if !has_next {
@@ -832,6 +903,7 @@ async fn preview_github_with_client(
             .map(str::to_string),
         statuses: statuses.into_iter().collect(),
         issues,
+        people: Vec::new(),
     })
 }
 
@@ -982,6 +1054,8 @@ async fn preview_linear_with_client(
                 priority,
                 status,
                 labels,
+                reporter: None,
+                assignee: None,
             });
         }
         let has_next = team
@@ -1009,6 +1083,7 @@ async fn preview_linear_with_client(
                     .map(str::to_string),
                 statuses: statuses.into_iter().collect(),
                 issues,
+                people: Vec::new(),
             });
         }
         let cursor = team
@@ -1404,6 +1479,8 @@ pub async fn seed_demo(
             priority: "high".into(),
             status: "Done".into(),
             labels: vec!["backend".into(), "devops".into()],
+            reporter: None,
+            assignee: None,
         },
         SyncIssueItem {
             external_id: "DEMO-2".into(),
@@ -1413,6 +1490,8 @@ pub async fn seed_demo(
             priority: "medium".into(),
             status: "Done".into(),
             labels: vec!["frontend".into()],
+            reporter: None,
+            assignee: None,
         },
         SyncIssueItem {
             external_id: "DEMO-3".into(),
@@ -1422,6 +1501,8 @@ pub async fn seed_demo(
             priority: "medium".into(),
             status: "In Review".into(),
             labels: vec!["frontend".into(), "design".into()],
+            reporter: None,
+            assignee: None,
         },
         SyncIssueItem {
             external_id: "DEMO-4".into(),
@@ -1431,6 +1512,8 @@ pub async fn seed_demo(
             priority: "urgent".into(),
             status: "In Review".into(),
             labels: vec!["backend".into(), "security".into()],
+            reporter: None,
+            assignee: None,
         },
         SyncIssueItem {
             external_id: "DEMO-5".into(),
@@ -1440,6 +1523,8 @@ pub async fn seed_demo(
             priority: "critical".into(),
             status: "In Progress".into(),
             labels: vec!["backend".into()],
+            reporter: None,
+            assignee: None,
         },
         SyncIssueItem {
             external_id: "DEMO-6".into(),
@@ -1449,6 +1534,8 @@ pub async fn seed_demo(
             priority: "high".into(),
             status: "In Progress".into(),
             labels: vec!["frontend".into(), "design".into()],
+            reporter: None,
+            assignee: None,
         },
         SyncIssueItem {
             external_id: "DEMO-7".into(),
@@ -1458,6 +1545,8 @@ pub async fn seed_demo(
             priority: "high".into(),
             status: "Todo".into(),
             labels: vec!["devops".into(), "backend".into()],
+            reporter: None,
+            assignee: None,
         },
         SyncIssueItem {
             external_id: "DEMO-8".into(),
@@ -1467,6 +1556,8 @@ pub async fn seed_demo(
             priority: "medium".into(),
             status: "Todo".into(),
             labels: vec!["devops".into()],
+            reporter: None,
+            assignee: None,
         },
         SyncIssueItem {
             external_id: "DEMO-9".into(),
@@ -1476,6 +1567,8 @@ pub async fn seed_demo(
             priority: "medium".into(),
             status: "Backlog".into(),
             labels: vec!["backend".into(), "security".into()],
+            reporter: None,
+            assignee: None,
         },
         SyncIssueItem {
             external_id: "DEMO-10".into(),
@@ -1485,6 +1578,8 @@ pub async fn seed_demo(
             priority: "low".into(),
             status: "Backlog".into(),
             labels: vec!["backend".into(), "frontend".into()],
+            reporter: None,
+            assignee: None,
         },
     ];
 
@@ -2709,6 +2804,8 @@ mod sync_tests {
             priority: "medium".into(),
             status: "Todo".into(),
             labels: vec![],
+            reporter: None,
+            assignee: None,
         }];
         let mut mapping = ImportStatusMapping {
             workflow_revision: 0,
@@ -2889,5 +2986,134 @@ mod sync_tests {
             result.issues[599].description.as_deref(),
             Some("<p>Details</p>")
         );
+    }
+
+    #[tokio::test]
+    async fn preview_distinguishes_unassigned_from_missing_assignee() {
+        async fn page() -> Json<Value> {
+            Json(json!({"issues": [
+                {"key": "SRC-1", "fields": {
+                    "summary": "Unassigned",
+                    "assignee": null
+                }},
+                {"key": "SRC-2", "fields": {"summary": "No assignee field"}},
+                {"key": "SRC-3", "fields": {
+                    "summary": "Assigned",
+                    "assignee": {"accountId": "acc-assignee", "displayName": "John Roe"}
+                }}
+            ]}))
+        }
+
+        let app = Router::new()
+            .route(
+                "/rest/api/3/project/SRC",
+                get(|| async { Json(json!({"name":"Pilot", "key":"SRC"})) }),
+            )
+            .route("/rest/api/3/search/jql", get(page));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result =
+            preview_jira_with_client(&reqwest::Client::new(), &base, None, "fixture", "SRC")
+                .await
+                .unwrap();
+        server.abort();
+
+        let items: Vec<Value> = result
+            .issues
+            .iter()
+            .map(|issue| serde_json::to_value(issue).unwrap())
+            .collect();
+        assert_eq!(items[0].get("assignee"), Some(&Value::Null));
+        assert!(items[1].get("assignee").is_none());
+        assert_eq!(items[2]["assignee"]["account_id"], "acc-assignee");
+    }
+
+    #[test]
+    fn issue_item_keeps_unassigned_and_missing_assignee_apart() {
+        let base = json!({
+            "external_id": "SRC-1", "title": "T", "status": "Todo",
+            "issue_type": "task", "priority": "medium",
+        });
+        let with = |extra: Value| {
+            let mut item = base.clone();
+            item.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let parsed: SyncIssueItem = serde_json::from_value(item).unwrap();
+            serde_json::to_value(parsed).unwrap()
+        };
+        assert!(with(json!({})).get("assignee").is_none());
+        assert_eq!(
+            with(json!({"assignee": null})).get("assignee"),
+            Some(&Value::Null)
+        );
+        let person = json!({"account_id": "a", "display_name": "John Roe"});
+        assert_eq!(
+            with(json!({"assignee": person}))["assignee"]["account_id"],
+            "a"
+        );
+    }
+
+    #[tokio::test]
+    async fn preview_collects_reporters_assignees_and_comment_authors() {
+        async fn page() -> Json<Value> {
+            let reporter = json!({
+                "accountId": "acc-reporter",
+                "displayName": "Jane Doe",
+                "emailAddress": "jane@example.test"
+            });
+            let assignee = json!({"accountId": "acc-assignee", "displayName": "John Roe"});
+            let commenter = json!({"accountId": "acc-commenter", "displayName": "Alex Poe"});
+            Json(json!({"issues": [
+                {"key": "SRC-1", "fields": {
+                    "summary": "First",
+                    "reporter": reporter,
+                    "assignee": assignee,
+                    "comment": {"comments": [{"author": commenter}]}
+                }},
+                {"key": "SRC-2", "fields": {
+                    "summary": "Second",
+                    "reporter": reporter,
+                    "assignee": null,
+                    "comment": {"comments": [{"author": reporter}, {"author": commenter}]}
+                }}
+            ]}))
+        }
+
+        let app = Router::new()
+            .route(
+                "/rest/api/3/project/SRC",
+                get(|| async { Json(json!({"name":"Pilot", "key":"SRC"})) }),
+            )
+            .route("/rest/api/3/search/jql", get(page));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result =
+            preview_jira_with_client(&reqwest::Client::new(), &base, None, "fixture", "SRC")
+                .await
+                .unwrap();
+        server.abort();
+
+        let reporter = result.issues[0].reporter.as_ref().unwrap();
+        assert_eq!(reporter.account_id, "acc-reporter");
+        assert_eq!(reporter.email.as_deref(), Some("jane@example.test"));
+        let assignee = result.issues[0]
+            .assignee
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap();
+        assert_eq!(assignee.account_id, "acc-assignee");
+        assert_eq!(assignee.email, None);
+        assert_eq!(result.issues[1].assignee, Some(None));
+        assert_eq!(result.people.len(), 3);
+        let ids: Vec<_> = result
+            .people
+            .iter()
+            .map(|p| p.person.account_id.as_str())
+            .collect();
+        assert_eq!(ids, ["acc-reporter", "acc-assignee", "acc-commenter"]);
     }
 }
