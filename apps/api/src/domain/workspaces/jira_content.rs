@@ -33,6 +33,17 @@ pub struct ReadLimits {
     pub max_comments: usize,
     /// Waits for a rate-limited later page.
     pub wait: Waiter,
+    /// Seconds to wait when Jira gives no `Retry-After`.
+    pub default_wait_secs: u64,
+    /// Longest single wait; a longer `Retry-After` goes to the caller.
+    pub max_wait_secs: u64,
+    /// Most waits for one request.
+    pub max_waits: u32,
+    /// Most seconds spent waiting in the whole read.
+    pub total_wait_secs: u64,
+    /// Time each request may take, from sending it to reading the last byte of its answer; `None`:
+    /// the client's own limits are all there is.
+    pub request_timeout: Option<std::time::Duration>,
 }
 
 /// How the read waits when Jira rate limits a later page; tests inject their own
@@ -80,17 +91,17 @@ impl Default for ReadLimits {
             text_bytes: 64 * 1024 * 1024,
             max_comments: 10_000,
             wait: Waiter::default(),
+            // A rate-limited page after the first is waited for: this many seconds when Jira
+            // gives no `Retry-After`, never longer than the maximum, at most this many waits
+            // for one request and this many seconds in all.
+            default_wait_secs: 2,
+            max_wait_secs: 10,
+            max_waits: 3,
+            total_wait_secs: 20,
+            request_timeout: None,
         }
     }
 }
-
-/// How a rate-limited page after the first is handled: wait this many seconds
-/// when Jira gives no `Retry-After`, never longer than the maximum, at most this
-/// many waits for one request and this many seconds in all.
-const RATE_LIMIT_DEFAULT_WAIT_SECS: u64 = 2;
-const RATE_LIMIT_MAX_WAIT_SECS: u64 = 10;
-const RATE_LIMIT_MAX_WAITS: u32 = 3;
-const RATE_LIMIT_TOTAL_WAIT_SECS: u64 = 20;
 
 /// Bytes kept in memory for one comment of a thread: converted text, the id, and
 /// the author's identifiers. These count towards the text limit, so a thread of
@@ -782,10 +793,13 @@ pub(crate) async fn fetch_comments_with_limits(
         );
         let mut waits_here = 0u32;
         let response = loop {
-            let response = jira_get(client, &url, auth)
-                .send()
-                .await
-                .map_err(transport_error)?;
+            let mut request = jira_get(client, &url, auth);
+            if let Some(limit) = limits.request_timeout {
+                // From sending the request to the last byte of its answer: a page that stops
+                // coming ends the read instead of holding it.
+                request = request.timeout(limit);
+            }
+            let response = request.send().await.map_err(transport_error)?;
             if response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS {
                 break response;
             }
@@ -794,11 +808,11 @@ pub(crate) async fn fetch_comments_with_limits(
             // read so far would be thrown away otherwise, and a rerun starts at
             // the first page again. The first page, and anything longer than
             // the limits below, goes to the client as before.
-            let seconds = retry_after_secs.unwrap_or(RATE_LIMIT_DEFAULT_WAIT_SECS);
+            let seconds = retry_after_secs.unwrap_or(limits.default_wait_secs);
             if !got_first_page
-                || seconds > RATE_LIMIT_MAX_WAIT_SECS
-                || waits_here >= RATE_LIMIT_MAX_WAITS
-                || waited_secs + seconds > RATE_LIMIT_TOTAL_WAIT_SECS
+                || seconds > limits.max_wait_secs
+                || waits_here >= limits.max_waits
+                || waited_secs + seconds > limits.total_wait_secs
             {
                 return Err(JiraFetchError::RateLimited { retry_after_secs });
             }
@@ -1476,6 +1490,10 @@ mod tests {
     enum Answer {
         Page(Value),
         Limited(Option<u64>),
+        /// A page that comes after this many milliseconds.
+        Slow(Value, u64),
+        /// A request that is never answered.
+        Never,
     }
 
     /// Serves the answers in order (the last one repeats) and logs `(startAt, maxResults)`.
@@ -1508,6 +1526,11 @@ mod tests {
                         )
                             .into_response(),
                         Answer::Limited(None) => StatusCode::TOO_MANY_REQUESTS.into_response(),
+                        Answer::Slow(page, millis) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(*millis)).await;
+                            Json(page.clone()).into_response()
+                        }
+                        Answer::Never => std::future::pending().await,
                     }
                 }
             }),
@@ -1712,6 +1735,127 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(secs(&waits), [10, 10]);
+    }
+
+    #[test]
+    fn a_read_has_no_limit_per_request_unless_it_is_given_one() {
+        assert_eq!(ReadLimits::default().request_timeout, None);
+    }
+
+    #[tokio::test]
+    async fn a_request_that_is_never_answered_ends_the_read_as_a_timeout() {
+        let limits = ReadLimits {
+            page_size: 1,
+            request_timeout: Some(std::time::Duration::from_millis(150)),
+            ..ReadLimits::default()
+        };
+        let ended = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            read(vec![page(Some(json!(3)), 0..1), Answer::Never], &limits),
+        )
+        .await
+        .expect("the read must end by itself");
+        assert!(matches!(ended, Err(JiraFetchError::Timeout)), "{ended:?}");
+    }
+
+    #[tokio::test]
+    async fn the_limit_is_for_each_request_and_not_for_the_whole_read() {
+        // Three pages of 120 ms each take longer than the limit of 200 ms together.
+        let limits = ReadLimits {
+            page_size: 1,
+            request_timeout: Some(std::time::Duration::from_millis(200)),
+            ..ReadLimits::default()
+        };
+        let slow = |range| match page(Some(json!(3)), range) {
+            Answer::Page(page) => Answer::Slow(page, 120),
+            _ => unreachable!(),
+        };
+        let ids = read(vec![slow(0..1), slow(1..2), slow(2..3)], &limits)
+            .await
+            .unwrap();
+        assert_eq!(ids.len(), 3);
+    }
+
+    #[test]
+    fn the_default_patience_with_rate_limits_is_the_one_the_endpoint_always_had() {
+        let limits = ReadLimits::default();
+        assert_eq!(limits.default_wait_secs, 2);
+        assert_eq!(limits.max_wait_secs, 10);
+        assert_eq!(limits.max_waits, 3);
+        assert_eq!(limits.total_wait_secs, 20);
+    }
+
+    #[tokio::test]
+    async fn a_read_with_more_patience_waits_for_longer_limits_and_more_seconds() {
+        let patient = ReadLimits {
+            page_size: 1,
+            default_wait_secs: 7,
+            max_wait_secs: 60,
+            max_waits: 3,
+            total_wait_secs: 300,
+            ..ReadLimits::default()
+        };
+        // A wait of 45 s is over the default maximum of 10 s and fine here.
+        let (limits, waits) = recording(patient.clone());
+        let answers = vec![
+            page(Some(json!(2)), 0..1),
+            Answer::Limited(Some(45)),
+            page(Some(json!(2)), 1..2),
+        ];
+        assert_eq!(read(answers, &limits).await.unwrap().len(), 2);
+        assert_eq!(secs(&waits), [45]);
+        // Without a `Retry-After` the configured default is used.
+        let (limits, waits) = recording(patient.clone());
+        let answers = vec![
+            page(Some(json!(2)), 0..1),
+            Answer::Limited(None),
+            page(Some(json!(2)), 1..2),
+        ];
+        assert_eq!(read(answers, &limits).await.unwrap().len(), 2);
+        assert_eq!(secs(&waits), [7]);
+        // The total is the configured one: three waits of 60 s for one page, then two more
+        // for the next, and the sixth would bring the read over 300 s.
+        let (limits, waits) = recording(patient.clone());
+        let answers = vec![
+            page(Some(json!(4)), 0..1),
+            Answer::Limited(Some(60)),
+            Answer::Limited(Some(60)),
+            Answer::Limited(Some(60)),
+            page(Some(json!(4)), 1..2),
+            Answer::Limited(Some(60)),
+            Answer::Limited(Some(60)),
+            Answer::Limited(Some(60)),
+            page(Some(json!(4)), 2..3),
+        ];
+        let err = read(answers, &limits).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                JiraFetchError::RateLimited {
+                    retry_after_secs: Some(60)
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(secs(&waits), [60, 60, 60, 60, 60]);
+        // A wait over the maximum goes to the caller, whatever the total allows.
+        let (limits, waits) = recording(patient);
+        let err = read(
+            vec![page(Some(json!(2)), 0..1), Answer::Limited(Some(61))],
+            &limits,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                JiraFetchError::RateLimited {
+                    retry_after_secs: Some(61)
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(secs(&waits).is_empty());
     }
 
     #[tokio::test]
