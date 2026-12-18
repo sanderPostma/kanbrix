@@ -2021,7 +2021,7 @@ async fn list_scan_and_plan_80000_issues() {
     assert_eq!(people_count(&pool, run).await, 5);
     assert_eq!(
         json["sprints"],
-        json!({"known": true, "active": 100, "planned": 100, "completed": 100, "unknown_issues": 0, "empty_issues": 11_428})
+        json!({"known": true, "active": 100, "planned": 100, "completed": 100, "unknown_issues": 0, "empty_issues": 11_428, "state": "none", "reason": null, "imported": 0})
     );
     let (sprints, with_ids, without): (i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM import_run_sprints WHERE run_id = $1),

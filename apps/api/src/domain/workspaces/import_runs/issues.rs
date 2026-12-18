@@ -90,7 +90,7 @@ fn decide<'a>(rows: &[ClaimedRow], batch: &'a FetchedBatch, project_id: &str) ->
 /// The reason for people when the database refused an issue for its own sake, or `None` when the
 /// error is not the issue's: a deadlock, a serialization failure, a lost connection, a timeout.
 /// Only constraint and data errors, and the workflow's refusal, are the issue's own.
-fn own_reason(error: &AppError) -> Option<&'static str> {
+pub(super) fn own_reason(error: &AppError) -> Option<&'static str> {
     let AppError::DatabaseError(sqlx::Error::Database(db)) = error else {
         return None;
     };
@@ -262,6 +262,13 @@ impl Step<'_> {
             .source_project_id
             .as_deref()
             .ok_or_else(|| AppError::BadRequest("This run has no Jira project".into()))?;
+        // The sprints come when the last issue has its outcome, before long threads and files.
+        // Looking first keeps this lane from queueing behind the unit's lock on the run.
+        if run.sprints_state == "pending"
+            && !store::has_pending_issues(self.pool, self.run_id).await?
+        {
+            return self.import_sprints().await.map(Some);
+        }
         let claim = Uuid::new_v4();
         let rows = store::claim_rows(
             self.pool,
@@ -278,6 +285,11 @@ impl Step<'_> {
                 // Nothing is open here. A run that starts with nothing to do, or whose lane
                 // stopped before it could finish, finishes now if nothing else is open.
                 store::finish_run(self.pool, self.run_id).await?;
+                // The last row was settled by another lane since this one looked: the sprints
+                // are next.
+                if run.sprints_state == "pending" {
+                    return Ok(Some(Unit::Again));
+                }
                 return Ok(None);
             }
             return Ok(Some(if held > 0 { Unit::Busy } else { Unit::Again }));

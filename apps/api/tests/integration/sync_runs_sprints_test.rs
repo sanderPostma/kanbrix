@@ -272,7 +272,7 @@ async fn a_cloud_run_remembers_the_sprint_field_and_the_sprints_of_its_issues() 
     let json = get_run(&app, &fx, run).await;
     assert_eq!(
         json["sprints"],
-        json!({"known": true, "active": 1, "planned": 1, "completed": 2, "unknown_issues": 0, "empty_issues": 12})
+        json!({"known": true, "active": 1, "planned": 1, "completed": 2, "unknown_issues": 0, "empty_issues": 12, "state": "none", "reason": null, "imported": 0})
     );
     cleanup(&pool, &[fx]).await;
 }
@@ -378,7 +378,7 @@ async fn a_site_without_a_sprint_field_has_no_sprints_and_says_so() {
     let json = get_run(&app, &fx, run).await;
     assert_eq!(
         json["sprints"],
-        json!({"known": true, "active": 0, "planned": 0, "completed": 0, "unknown_issues": 0, "empty_issues": 0})
+        json!({"known": true, "active": 0, "planned": 0, "completed": 0, "unknown_issues": 0, "empty_issues": 0, "state": "none", "reason": null, "imported": 0})
     );
     cleanup(&pool, &[fx]).await;
 }
@@ -399,7 +399,7 @@ async fn a_failed_field_lookup_never_fails_the_creation_and_says_it_does_not_kno
         assert_eq!(json["status"], "listing");
         assert_eq!(
             json["sprints"],
-            json!({"known": false, "active": 0, "planned": 0, "completed": 0, "unknown_issues": 0, "empty_issues": 0}),
+            json!({"known": false, "active": 0, "planned": 0, "completed": 0, "unknown_issues": 0, "empty_issues": 0, "state": "none", "reason": null, "imported": 0}),
             "{status}"
         );
     }
@@ -873,7 +873,7 @@ async fn the_summary_counts_the_sprints_as_the_preview_does_for_the_same_project
     assert_eq!(
         json["sprints"],
         json!({"known": true, "active": count("active"), "planned": count("planned"),
-               "completed": count("completed"), "unknown_issues": 0, "empty_issues": 35})
+               "completed": count("completed"), "unknown_issues": 0, "empty_issues": 35, "state": "none", "reason": null, "imported": 0})
     );
 
     // Not only the counts: every definition and every issue's sprints are the preview's.

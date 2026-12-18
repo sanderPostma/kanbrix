@@ -868,7 +868,7 @@ async fn run_json_has_every_field_of_a_run() {
     assert_eq!(json["renumbered_count"], 2);
     assert_eq!(
         json["sprints"],
-        json!({"known": false, "active": 0, "planned": 0, "completed": 0, "unknown_issues": 0, "empty_issues": 0})
+        json!({"known": false, "active": 0, "planned": 0, "completed": 0, "unknown_issues": 0, "empty_issues": 0, "state": "none", "reason": null, "imported": 0})
     );
     let text = json.to_string();
     for secret in [TOKEN, EMAIL, "token", "password"] {
@@ -924,7 +924,7 @@ async fn a_new_run_has_empty_values_for_the_later_phases() {
     assert_eq!(json["renumbered_count"], 0);
     assert_eq!(
         json["sprints"],
-        json!({"known": false, "active": 0, "planned": 0, "completed": 0, "unknown_issues": 0, "empty_issues": 0})
+        json!({"known": false, "active": 0, "planned": 0, "completed": 0, "unknown_issues": 0, "empty_issues": 0, "state": "none", "reason": null, "imported": 0})
     );
     assert_eq!(json["created_by_name"], Value::Null);
 

@@ -116,7 +116,7 @@ pub(super) struct Step<'a> {
     pub(super) jira: &'a JiraSource,
     pub(super) limits: &'a StepLimits,
     /// A Jira call that is still running at this time is cut off.
-    jira_deadline: Instant,
+    pub(super) jira_deadline: Instant,
     units: u32,
     /// Handled failures since the last unit that worked.
     failures: u32,
@@ -128,6 +128,8 @@ pub(super) struct Step<'a> {
     unproven: bool,
     /// A unit failed because the database could not write it, not because of Jira.
     pub(super) database_failed: bool,
+    /// A unit failed because the sprints could not be written (not an issue, and not Jira).
+    pub(super) sprints_failed: bool,
     pub(super) phase: Option<&'static str>,
 }
 
@@ -161,6 +163,7 @@ pub async fn run_step(
         cursor_resets: 0,
         unproven: false,
         database_failed: false,
+        sprints_failed: false,
         phase: None,
     };
     let mut wait: Option<(u32, &'static str)> = None;
@@ -227,7 +230,9 @@ pub async fn run_step(
         && matches!(status.as_str(), "listing" | "scanning" | "importing")
     {
         // Jira is not at fault when the database could not write: that is ours to report.
-        return Err(if step.database_failed {
+        return Err(if step.sprints_failed {
+            AppError::Internal("The sprints of the import could not be written".into())
+        } else if step.database_failed {
             AppError::Internal("The issues of the import could not be written".into())
         } else {
             AppError::SourceUnavailable

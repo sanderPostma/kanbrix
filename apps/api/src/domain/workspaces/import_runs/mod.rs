@@ -7,6 +7,7 @@
 
 pub mod issues;
 pub mod scan;
+pub mod sprints;
 pub mod start;
 pub mod store;
 

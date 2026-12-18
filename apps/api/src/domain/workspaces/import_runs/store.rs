@@ -24,8 +24,8 @@ macro_rules! run_columns {
         "id, workspace_id, created_by, started_by, provider, source_id, base_url, api_version,
          source_project_id, source_project_key, source_project_name, status, list_cursor,
          estimated_total, batch_size, project_id, status_ids, keep_source_ids,
-         import_attachments, import_sprints, sprints_state, sprints_reason, prepare_error,
-         sprint_field, sprint_field_known, created_at, finished_at"
+         import_attachments, import_sprints, sprints_state, sprints_reason, sprints_imported,
+         prepare_error, sprint_field, sprint_field_known, created_at, finished_at"
     };
 }
 
@@ -52,10 +52,13 @@ pub struct ImportRun {
     pub keep_source_ids: Option<bool>,
     pub import_attachments: Option<bool>,
     pub import_sprints: Option<bool>,
-    /// `none`, `pending`, `done`, `failed` or `skipped`; decided when the import starts.
+    /// `none`, `pending`, `done`, `failed` or `skipped`; decided when the import starts, and
+    /// settled by the step.
     pub sprints_state: String,
-    /// Why the sprints are skipped, or why they are not known.
+    /// Why the sprints are skipped or failed, or why they are not known.
     pub sprints_reason: Option<String>,
+    /// How many sprints were imported.
+    pub sprints_imported: i32,
     pub prepare_error: Option<String>,
     /// The id of the site's sprint field. `None` with `sprint_field_known`: the site has none.
     pub sprint_field: Option<String>,
@@ -640,6 +643,9 @@ pub async fn run_json(pool: &PgPool, runs: &[ImportRun]) -> Result<Vec<Value>, A
                     // Issues that Jira says are in no sprint at all, out of the same ones: the
                     // import takes them out of a sprint they were imported into before.
                     "empty_issues": if run.sprint_field.is_some() { counts.empty_sprints } else { 0 },
+                    "state": run.sprints_state,
+                    "reason": run.sprints_reason,
+                    "imported": run.sprints_imported,
                 },
             })
         })
@@ -686,11 +692,14 @@ pub(crate) struct StepState {
     pub batch_size: i16,
     /// The sprint field to ask for; `None` when the site has none or it is not known.
     pub sprint_field: Option<String>,
+    /// What the import does with the sprints: `pending` until the unit for them has run.
+    pub sprints_state: String,
 }
 
 pub(crate) async fn step_state(pool: &PgPool, run_id: Uuid) -> Result<StepState, AppError> {
     sqlx::query_as(
-        "SELECT workspace_id, status, source_id, source_project_id, batch_size, sprint_field
+        "SELECT workspace_id, status, source_id, source_project_id, batch_size, sprint_field,
+                sprints_state
          FROM import_runs WHERE id = $1",
     )
     .bind(run_id)
@@ -1601,6 +1610,16 @@ pub(crate) async fn finish_run(pool: &PgPool, run_id: Uuid) -> Result<bool, AppE
     .fetch_one(pool)
     .await?;
     Ok(finished > 0)
+}
+
+/// Whether some issue of the run still waits for its import. The sprints come after the last one.
+pub(crate) async fn has_pending_issues(pool: &PgPool, run_id: Uuid) -> Result<bool, AppError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM import_run_issues WHERE run_id = $1 AND state = 'pending')",
+    )
+    .bind(run_id)
+    .fetch_one(pool)
+    .await?)
 }
 
 /// Gives back the claimed issues that Jira could not read right now (`issueErrors`), to be read
