@@ -140,11 +140,44 @@ fn render(node: &Value, out: &mut String) {
                 link(url, url, out);
             }
         }
-        "mediaSingle" | "mediaGroup" => out.push_str("<p><em>[Attachment in Jira]</em></p>"),
-        "media" | "mediaInline" => out.push_str("<em>[Attachment in Jira]</em>"),
+        "mediaSingle" => media_single(node, out),
+        "mediaGroup" => out.push_str("<p><em>[Attachment in Jira]</em></p>"),
+        "media" | "mediaInline" => media(node, out),
         // Unknown and macro nodes: keep whatever readable content they carry.
         _ => children(node, out),
     }
+}
+
+const ATTACHMENT_PLACEHOLDER: &str = "<em>[Attachment in Jira]</em>";
+
+/// Jira attachments cannot be fetched, so they stay a placeholder. An external image is a
+/// link, never an embed: embedding would make every reader's browser call a third party.
+fn media(node: &Value, out: &mut String) {
+    let external = attr_str(node, "type") == Some("external");
+    match attr_str(node, "url").filter(|u| external && safe_href(u)) {
+        Some(url) => link(url, attr_str(node, "alt").unwrap_or(url), out),
+        None => out.push_str(ATTACHMENT_PLACEHOLDER),
+    }
+}
+
+fn media_single(node: &Value, out: &mut String) {
+    let content = node
+        .get("content")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    out.push_str("<p>");
+    let mut any = false;
+    for child in content {
+        if child.get("type").and_then(Value::as_str) == Some("media") {
+            media(child, out);
+            any = true;
+        }
+    }
+    if !any {
+        out.push_str(ATTACHMENT_PLACEHOLDER);
+    }
+    out.push_str("</p>");
 }
 
 fn text(node: &Value, out: &mut String) {
@@ -359,6 +392,34 @@ mod tests {
                 "<ul><li>☑ shipped</li><li>☐ pending</li></ul>"
             ))
         );
+    }
+
+    #[test]
+    fn external_images_become_links_not_embeds() {
+        let external = |attrs: serde_json::Value| json!({"type": "media", "attrs": attrs});
+        let adf = doc(json!([
+            {"type": "mediaSingle", "content": [external(json!({"type": "external", "url": "https://example.com/pic.png?a=1&b=2", "alt": "A <pic>"}))]},
+            {"type": "mediaSingle", "content": [external(json!({"type": "external", "url": "https://example.com/p.png"}))]},
+            {"type": "mediaSingle", "content": [external(json!({"type": "external", "url": "javascript:alert(1)", "alt": "x"}))]},
+            {"type": "mediaSingle", "content": [external(json!({"type": "external"}))]},
+            {"type": "paragraph", "content": [
+                {"type": "mediaInline", "attrs": {"type": "external", "url": "https://example.com/i.png", "alt": "inline"}},
+                text(" "),
+                {"type": "mediaInline", "attrs": {"type": "external", "url": "data:image/png;base64,AA"}},
+            ]},
+        ]));
+        let html = adf_to_html(&adf).expect("html");
+        assert_eq!(
+            html,
+            concat!(
+                "<p><a href=\"https://example.com/pic.png?a=1&amp;b=2\">A &lt;pic&gt;</a></p>",
+                "<p><a href=\"https://example.com/p.png\">https://example.com/p.png</a></p>",
+                "<p><em>[Attachment in Jira]</em></p>",
+                "<p><em>[Attachment in Jira]</em></p>",
+                "<p><a href=\"https://example.com/i.png\">inline</a> <em>[Attachment in Jira]</em></p>"
+            )
+        );
+        assert!(!html.contains("<img"));
     }
 
     #[test]
