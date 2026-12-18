@@ -164,6 +164,8 @@ fn text(node: &Value, out: &mut String) {
             "code" => "code",
             "strike" => "s",
             "underline" => "u",
+            // The highlight colour is dropped; text colour is ignored altogether.
+            "backgroundColor" => "mark",
             "subsup" => match attr_str(mark, "type") {
                 Some("sup") => "sup",
                 _ => "sub",
@@ -356,6 +358,21 @@ mod tests {
                 "<p><strong>Details</strong></p><p>hidden</p>",
                 "<ul><li>☑ shipped</li><li>☐ pending</li></ul>"
             ))
+        );
+    }
+
+    #[test]
+    fn highlight_becomes_mark_and_text_colour_is_ignored() {
+        let adf = doc(json!([{"type": "paragraph", "content": [
+            marked("lit", json!([{"type": "backgroundColor", "attrs": {"color": "#fedec8"}}])),
+            text(" "),
+            marked("red", json!([{"type": "textColor", "attrs": {"color": "#ff0000"}}])),
+            text(" "),
+            marked("both", json!([{"type": "strong"}, {"type": "backgroundColor", "attrs": {"color": "#fff"}}])),
+        ]}]));
+        assert_eq!(
+            adf_to_html(&adf).as_deref(),
+            Some("<p><mark>lit</mark> red <strong><mark>both</mark></strong></p>")
         );
     }
 
