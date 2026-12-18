@@ -277,7 +277,7 @@ pub async fn complete_sprint(
                     Some(tid)
                 } else {
                     sqlx::query_scalar(
-                        "SELECT id FROM sprints WHERE project_id = $1 AND id <> $2 AND status = 'planned' ORDER BY created_at ASC LIMIT 1",
+                        "SELECT id FROM sprints WHERE project_id = $1 AND id <> $2 AND status = 'planned' ORDER BY start_date ASC NULLS LAST, created_at ASC LIMIT 1",
                     )
                     .bind(project_id)
                     .bind(sprint_id)

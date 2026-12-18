@@ -643,6 +643,55 @@ async fn completing_a_sprint_waits_for_a_running_import() {
 }
 
 #[tokio::test]
+async fn unfinished_work_moves_to_the_sprint_that_starts_first() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let planned = |id: &str, start: &str| sprint(id, "planned", start, start);
+    let (project, _) = import(
+        &app,
+        &owner,
+        None,
+        json!([
+            active(),
+            planned("13", "2026-02-04T09:00:00Z"),
+            planned("14", "2026-02-18T09:00:00Z")
+        ]),
+        json!([issue("KEY-1", "Todo", json!(["12"]))]),
+    )
+    .await;
+    // Sprint 14 is moved forward in Jira.
+    import(
+        &app,
+        &owner,
+        Some(project),
+        json!([planned("14", "2026-02-03T09:00:00Z")]),
+        json!([]),
+    )
+    .await;
+    let id: Uuid =
+        sqlx::query_scalar("SELECT id FROM sprints WHERE project_id = $1 AND external_id = '12'")
+            .bind(project)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    json_request(
+        &app,
+        &owner.token,
+        Method::POST,
+        &format!("/api/v1/sprints/{id}/complete"),
+        json!({"move_incomplete_to": "next_sprint"}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        placement(&pool, project).await,
+        placed(&[("KEY-1", Some("Sprint 14"))])
+    );
+    cleanup(&pool, &[owner]).await;
+}
+
+#[tokio::test]
 async fn sprints_that_cannot_be_stored_are_refused_before_anything_is_imported() {
     let pool = test_pool().await;
     let owner = fixture(&pool, "Owner").await;
