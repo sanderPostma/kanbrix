@@ -34,7 +34,6 @@
 }
 
 :where(.board-card) {
-  border: 1px solid hsl(var(--border) / 0.85);
   border-radius: 10px;
   background: hsl(var(--card));
   box-shadow: var(--shadow-sm);
@@ -43,7 +42,6 @@
 
 @media (hover: hover) {
   :where(.board-card):hover {
-    border-color: hsl(var(--primary) / 0.45);
     box-shadow: var(--shadow-md);
     transform: translateY(-1px);
   }

@@ -21,6 +21,7 @@ import { type Label, LabelBadge } from "../components/ui/LabelBadge";
 import { SelectBox } from "../components/ui/SelectBox";
 import { cn, copyTextToClipboard, getPriorityColor } from "../lib/utils";
 import { type CategoryBucket, categoryColorClass } from "../lib/workflowCategories";
+import { BOARD_CARD_BORDER } from "../components/kanban/boardCardClasses";
 
 export type DemoGroupBy = "none" | "priority" | "assignee";
 
@@ -282,6 +283,7 @@ export function TaskCard({
         }
         className={cn(
           "board-card group relative flex flex-col cursor-grab active:cursor-grabbing",
+          BOARD_CARD_BORDER,
           compact ? "gap-1.5 p-2" : "gap-2 p-3",
           priorityAccent,
           task.flagged &&

@@ -8,6 +8,7 @@ import { issueAssignees } from "../issues/AssigneePicker";
 import { SelectBox } from "../ui/SelectBox";
 import { cn, copyTextToClipboard, formatDate, getPriorityColor } from "../../lib/utils";
 import { IssueTypeBadge } from "../issues/IssueTypeIcon";
+import { BOARD_CARD_BORDER } from "./boardCardClasses";
 import { Calendar, Check, CheckCircle2, Clock, Copy, Flag, GripVertical, ListChecks, UserRound } from "lucide-react";
 
 export type BoardDensity = "comfortable" | "compact";
@@ -163,6 +164,7 @@ export const IssueCard = memo(function IssueCard({
       aria-hidden={isOverlay || undefined}
       className={cn(
         "board-card group relative flex flex-col",
+        BOARD_CARD_BORDER,
         compact ? "gap-1.5 p-2" : "gap-2 p-3",
         priorityAccent,
         issue.flagged && "border-amber-500/60 bg-amber-500/[0.06] ring-1 ring-amber-500/25",
