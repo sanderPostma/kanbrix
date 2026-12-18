@@ -63,6 +63,22 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
   const [busy, setBusy] = useState(false);
   const [copyProgress, setCopyProgress] = useState<{ done: number; total: number } | null>(null);
   const jiraCredentials = useRef<JiraCredentials | null>(null);
+  // Set while comments are being copied; leaving the page aborts it.
+  const copying = useRef<AbortController | null>(null);
+  // Set while a preview is being fetched; leaving the page aborts it.
+  const previewing = useRef<AbortController | null>(null);
+  const left = useRef(false);
+  useEffect(() => {
+    left.current = false;
+    return () => {
+      left.current = true;
+      copying.current?.abort();
+      copying.current = null;
+      previewing.current?.abort();
+      previewing.current = null;
+      jiraCredentials.current = null;
+    };
+  }, []);
   const [lastResult, setLastResult] = useState<{
     projectKey: string;
     importedCount: number;
@@ -127,11 +143,14 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
     setImportError("");
     setPreview(null);
     setBusy(true);
+    const controller = new AbortController();
+    previewing.current = controller;
     try {
       const data = await request<SyncPreviewData>(
         `/workspaces/${workspaceId}/sync/preview`,
         {
           method: "POST",
+          signal: controller.signal,
           body: JSON.stringify({
             provider,
             base_url:
@@ -144,6 +163,8 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
           }),
         },
       );
+      // A preview that arrives after the page was left must not bring the token back.
+      if (left.current) return;
       applyPreview(data);
       if (provider === "jira") {
         jiraCredentials.current = {
@@ -155,6 +176,7 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
       }
       toast(`Fetched ${data.issues.length} tickets from ${provider}`, "success");
     } catch (err) {
+      if (left.current) return;
       const message = err instanceof Error ? err.message : "Could not fetch external project";
       setImportError(message);
       toast(
@@ -162,7 +184,8 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
         "error",
       );
     } finally {
-      setBusy(false);
+      if (previewing.current === controller) previewing.current = null;
+      if (!left.current) setBusy(false);
     }
   }
 
@@ -183,7 +206,7 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
     }
   }
 
-  async function copyContent(outcomes: ImportOutcome[]) {
+  async function copyContent(outcomes: ImportOutcome[], signal: AbortSignal) {
     const credentials = jiraCredentials.current;
     const items = outcomes.flatMap<ContentItem>(outcome =>
       (outcome.result === "created" || outcome.result === "updated") && outcome.issue_id
@@ -193,7 +216,10 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
       workspaceId,
       credentials,
       items,
-      onProgress: (done, total) => setCopyProgress({ done, total }),
+      signal,
+      onProgress: (done, total) => {
+        if (!signal.aborted) setCopyProgress({ done, total });
+      },
     });
   }
 
@@ -233,9 +259,15 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
       });
       await refreshProjects();
       await client.invalidateQueries();
+      if (left.current) return;
+      const controller = new AbortController();
+      copying.current = controller;
       const { failures: contentFailures, restricted, removed, empty } = copiesContent
-        ? await copyContent(res.outcomes ?? []) : { failures: [], restricted: [], removed: [], empty: [] };
+        ? await copyContent(res.outcomes ?? [], controller.signal)
+        : { failures: [], restricted: [], removed: [], empty: [] };
+      copying.current = null;
       if (copiesContent) await client.invalidateQueries();
+      if (left.current) return;
       setLastResult({
         projectKey: res.project_key,
         importedCount: res.imported_count,
@@ -259,6 +291,8 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
         "success",
       );
     } catch (err) {
+      // The page was left while copying: the work stopped, nobody is waiting for a message.
+      if (left.current || (err instanceof DOMException && err.name === "AbortError")) return;
       const reason = err instanceof Error ? err.message : "Import failed";
       setImportError(`Could not confirm the import of ${preview.issues.length} tickets. ${reason}`);
       toast(reason, "error");
@@ -271,7 +305,7 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
         }
       }
     } finally {
-      setBusy(false);
+      if (!left.current) setBusy(false);
     }
   }
 

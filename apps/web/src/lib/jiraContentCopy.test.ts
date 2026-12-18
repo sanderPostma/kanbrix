@@ -136,4 +136,26 @@ describe("copyIssueContent", () => {
     expect(request).not.toHaveBeenCalled();
     expect(progress).toEqual([]);
   });
+
+  describe("leaving the page", () => {
+    it("sends the signal with every request and starts nothing after an abort", async () => {
+      const controller = new AbortController();
+      vi.mocked(request).mockImplementation(async () => {
+        controller.abort();
+        return { imported: 1, updated: 0, restricted: 0 };
+      });
+      const list = Array.from({ length: 10 }, (_, i) => ({ issueId: `id-${i + 1}`, issueKey: `PLAT-${i + 1}` }));
+      await expect(copyIssueContent({
+        workspaceId: "ws-1", credentials, items: list, onProgress: () => {}, pool: noWait, signal: controller.signal,
+      })).rejects.toMatchObject({ name: "AbortError" });
+      const calls = vi.mocked(request).mock.calls;
+      expect(calls.length).toBeLessThanOrEqual(4);
+      expect(calls.every(([, options]) => options?.signal === controller.signal)).toBe(true);
+    });
+
+    it("returns normally without a signal", async () => {
+      vi.mocked(request).mockResolvedValue({ imported: 1, updated: 0, restricted: 0 });
+      await expect(copy(items)).resolves.toMatchObject({ failures: [] });
+    });
+  });
 });

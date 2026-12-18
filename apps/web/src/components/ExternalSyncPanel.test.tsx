@@ -13,8 +13,9 @@ vi.mock("../context/WorkspaceContext", () => ({
     refreshProjects: vi.fn().mockResolvedValue(undefined),
   }),
 }));
+const toast = vi.hoisted(() => vi.fn());
 vi.mock("./ui/Toast", () => ({
-  useToast: () => ({ toast: vi.fn() }),
+  useToast: () => ({ toast }),
 }));
 vi.mock("../lib/api", async importOriginal => ({
   ...await importOriginal<typeof import("../lib/api")>(),
@@ -542,5 +543,192 @@ describe("ExternalSyncPanel", () => {
     await previewJira({ sprints: [] });
     expect(screen.queryByText(/sprint field/)).not.toBeInTheDocument();
     expect(screen.queryByRole("checkbox", { name: /Import sprints/ })).not.toBeInTheDocument();
+  });
+
+  it("stops copying when the panel is closed: no new requests, no toast, nothing reported", async () => {
+    const issues = Array.from({ length: 6 }, (_, i) => ({
+      external_id: `PLAT-${i + 1}`, title: `Ticket ${i + 1}`, description: null, issue_type: "task",
+      priority: "medium", status: "Open", labels: [],
+    }));
+    let release: () => void = () => {};
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const signals: (AbortSignal | null | undefined)[] = [];
+    vi.mocked(request).mockReset();
+    toast.mockClear();
+    vi.mocked(request).mockImplementation(async (path, options) => {
+      if (path.endsWith("/sync/preview")) return {
+        provider: "jira", project_name: "Platform", project_key: "PLAT", statuses: ["Open"], content_copy: true, issues,
+      };
+      if (path === "/projects/p-1/workflow") return { revision: 1, columns: [{ id: "column-1", name: "Todo" }] };
+      if (path.endsWith("/sync/import")) return {
+        project_id: "p-1", project_key: "PLAT", imported_count: 6, updated_count: 0, skipped_count: 0,
+        outcomes: issues.map((it, i) => ({ row: i + 1, external_id: it.external_id, issue_id: `id-${i + 1}`, result: "created" })),
+      };
+      if (path.endsWith("/comments")) {
+        signals.push(options?.signal);
+        await gate;
+        return { imported: 1, updated: 0, restricted: 0 };
+      }
+      return { imported: 1, skipped: 0, failed: [] };
+    });
+    const { unmount } = render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter>
+          <ExternalSyncPanel workspaceId="ws-1" jiraOnly />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    fireEvent.change(screen.getByLabelText("Jira Base URL"), { target: { value: "https://example.atlassian.net" } });
+    fireEvent.change(screen.getByLabelText("Jira API Token"), { target: { value: "secret-token" } });
+    fireEvent.change(screen.getByLabelText("Jira Project Key"), { target: { value: "PLAT" } });
+    fireEvent.click(screen.getByRole("button", { name: /Fetch & Preview Tickets/ }));
+    await screen.findByText("6 Jira tickets in preview");
+    toast.mockClear();
+    fireEvent.change(screen.getByRole("combobox", { name: "Destination project" }), { target: { value: "p-1" } });
+    fireEvent.change(await screen.findByRole("combobox", { name: "Map status Open" }), { target: { value: "column-1" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sync 6 Tickets to Kanbrix" }));
+    // Four comment requests are in flight, two issues wait for a free slot.
+    await waitFor(() => expect(signals).toHaveLength(4));
+    const before = vi.mocked(request).mock.calls.length;
+
+    unmount();
+    expect(signals.every(signal => signal?.aborted)).toBe(true);
+    release();
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(vi.mocked(request).mock.calls.length).toBe(before);
+    expect(toast).not.toHaveBeenCalled();
+  });
+});
+
+describe("ExternalSyncPanel when the page is left", () => {
+  const issue = {
+    external_id: "PLAT-1", title: "Ticket 1", description: null, issue_type: "task",
+    priority: "medium", status: "Open", labels: [],
+  };
+  const deferred = () => {
+    let release: () => void = () => {};
+    let fail: (error: Error) => void = () => {};
+    const promise = new Promise<void>((resolve, reject) => { release = resolve; fail = reject; });
+    return { promise, release, fail };
+  };
+  const flush = () => new Promise(resolve => setTimeout(resolve, 20));
+
+  function mount(client = new QueryClient()) {
+    const view = render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <ExternalSyncPanel workspaceId="ws-1" jiraOnly />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    fireEvent.change(screen.getByLabelText("Jira Base URL"), { target: { value: "https://example.atlassian.net" } });
+    fireEvent.change(screen.getByLabelText("Jira API Token"), { target: { value: "secret-token" } });
+    fireEvent.change(screen.getByLabelText("Jira Project Key"), { target: { value: "PLAT" } });
+    return view;
+  }
+
+  async function startImport() {
+    await screen.findByText("1 Jira ticket in preview");
+    toast.mockClear();
+    fireEvent.change(screen.getByRole("combobox", { name: "Destination project" }), { target: { value: "p-1" } });
+    fireEvent.change(await screen.findByRole("combobox", { name: "Map status Open" }), { target: { value: "column-1" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sync 1 Ticket to Kanbrix" }));
+  }
+
+  const previewData = { provider: "jira", project_name: "Platform", project_key: "PLAT", statuses: ["Open"], content_copy: true, issues: [issue] };
+  const imported = {
+    project_id: "p-1", project_key: "PLAT", imported_count: 1, updated_count: 0, skipped_count: 0,
+    outcomes: [{ row: 1, external_id: "PLAT-1", issue_id: "id-1", result: "created" }],
+  };
+
+  it("shows nothing and keeps nothing for a preview that arrives after leaving", async () => {
+    const gate = deferred();
+    const signals: (AbortSignal | null | undefined)[] = [];
+    vi.mocked(request).mockReset();
+    toast.mockClear();
+    vi.mocked(request).mockImplementation(async (path, options) => {
+      if (path.endsWith("/sync/preview")) {
+        signals.push(options?.signal);
+        await gate.promise;
+        return previewData;
+      }
+      return {};
+    });
+    const { unmount } = mount();
+    fireEvent.click(screen.getByRole("button", { name: /Fetch & Preview Tickets/ }));
+    await waitFor(() => expect(signals).toHaveLength(1));
+    unmount();
+    expect(signals[0]?.aborted).toBe(true);
+    gate.release();
+    await flush();
+    expect(toast).not.toHaveBeenCalled();
+  });
+
+  it("shows nothing for a preview that fails after leaving", async () => {
+    const gate = deferred();
+    vi.mocked(request).mockReset();
+    toast.mockClear();
+    vi.mocked(request).mockImplementation(async path => {
+      if (path.endsWith("/sync/preview")) {
+        await gate.promise;
+      }
+      return {};
+    });
+    const { unmount } = mount();
+    fireEvent.click(screen.getByRole("button", { name: /Fetch & Preview Tickets/ }));
+    await waitFor(() => expect(vi.mocked(request)).toHaveBeenCalled());
+    unmount();
+    gate.fail(new Error("late failure"));
+    await flush();
+    expect(toast).not.toHaveBeenCalled();
+  });
+
+  it("shows no result and no toast when the page is left during the final refresh", async () => {
+    const refresh = deferred();
+    const client = new QueryClient();
+    let refreshes = 0;
+    client.invalidateQueries = vi.fn(async () => {
+      refreshes += 1;
+      if (refreshes === 2) await refresh.promise;
+    }) as unknown as QueryClient["invalidateQueries"];
+    vi.mocked(request).mockReset();
+    vi.mocked(request).mockImplementation(async path => {
+      if (path.endsWith("/sync/preview")) return previewData;
+      if (path === "/projects/p-1/workflow") return { revision: 1, columns: [{ id: "column-1", name: "Todo" }] };
+      if (path.endsWith("/sync/import")) return imported;
+      return { imported: 1, updated: 0, restricted: 0 };
+    });
+    const { unmount } = mount(client);
+    fireEvent.click(screen.getByRole("button", { name: /Fetch & Preview Tickets/ }));
+    await startImport();
+    // The copying is done; only the last refresh is pending.
+    await waitFor(() => expect(refreshes).toBe(2));
+    unmount();
+    refresh.release();
+    await flush();
+    expect(toast).not.toHaveBeenCalled();
+  });
+
+  it("shows no error toast for an import that fails after leaving", async () => {
+    const gate = deferred();
+    vi.mocked(request).mockReset();
+    vi.mocked(request).mockImplementation(async path => {
+      if (path.endsWith("/sync/preview")) return previewData;
+      if (path === "/projects/p-1/workflow") return { revision: 1, columns: [{ id: "column-1", name: "Todo" }] };
+      if (path.endsWith("/sync/import")) {
+        await gate.promise;
+        return imported;
+      }
+      return { imported: 1, updated: 0, restricted: 0 };
+    });
+    const { unmount } = mount();
+    fireEvent.click(screen.getByRole("button", { name: /Fetch & Preview Tickets/ }));
+    await startImport();
+    await waitFor(() => expect(vi.mocked(request).mock.calls.some(([path]) => path.endsWith("/sync/import"))).toBe(true));
+    unmount();
+    gate.fail(new ApiError(500, "INTERNAL", "Boom"));
+    await flush();
+    expect(toast).not.toHaveBeenCalled();
+    expect(vi.mocked(request).mock.calls.filter(([path]) => path.includes("/sync/jira/"))).toEqual([]);
   });
 });
