@@ -677,15 +677,17 @@ pub(crate) async fn step_state(pool: &PgPool, run_id: Uuid) -> Result<StepState,
     .ok_or_else(|| AppError::NotFound("Import run not found".into()))
 }
 
-/// The Jira id of an issue of this run that was scanned successfully, to find out whether issues
-/// can be read at all. It is picked at random, so that one that cannot be read any more does not
-/// decide every probe: the next such issue from a random `seq` between the first and the last of
-/// them. A plain read, no lock.
+/// The Jira id of an issue of this run that was read successfully before (and not one this lane
+/// holds), to find out whether issues can be read at all. It is picked at random, so that one that
+/// cannot be read any more does not decide every probe: the next such issue from a random `seq`
+/// between the first and the last of them. A plain read, no lock.
 pub(crate) async fn scanned_reference(
     pool: &PgPool,
     run_id: Uuid,
+    claim: Uuid,
 ) -> Result<Option<String>, AppError> {
-    const READ: &str = "run_id = $1 AND state = 'pending' AND source_issue_id IS NOT NULL";
+    const READ: &str = "run_id = $1 AND state IN ('pending', 'created', 'updated')
+                        AND source_issue_id IS NOT NULL AND claim IS DISTINCT FROM $2";
     let sql = format!(
         "SELECT source_issue_id FROM import_run_issues
          WHERE {READ} AND seq >= (
@@ -698,6 +700,7 @@ pub(crate) async fn scanned_reference(
     );
     Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(run_id)
+        .bind(claim)
         .fetch_optional(pool)
         .await?)
 }
@@ -857,6 +860,34 @@ pub(crate) async fn clear_cursor(
     Ok(())
 }
 
+/// What a lane works on: the status the run must have, and the state of the rows it takes.
+/// The scan and the import of issues claim, release, charge and size their reads by the same
+/// code, each with its own phase.
+#[derive(Clone, Copy, Debug)]
+pub struct Phase {
+    /// The run's status while the phase works; nothing is claimed or written in any other.
+    pub run_status: &'static str,
+    /// The state of the rows the phase takes, and the state a failed one leaves them in.
+    pub row_state: &'static str,
+    /// What a step reports as its phase.
+    pub name: &'static str,
+}
+
+impl Phase {
+    /// Reading the issues without their descriptions.
+    pub const SCAN: Phase = Phase {
+        run_status: "scanning",
+        row_state: "listed",
+        name: "scanning",
+    };
+    /// Reading the issues in full and writing them.
+    pub const ISSUES: Phase = Phase {
+        run_status: "importing",
+        row_state: "pending",
+        name: "issues",
+    };
+}
+
 /// The rows one lane claimed for a read.
 #[derive(Debug)]
 pub struct ScanClaim {
@@ -867,32 +898,33 @@ pub struct ScanClaim {
     pub alone: bool,
 }
 
-/// Claims up to `count` listed issues, in order, that nobody holds and that are
-/// not marked `alone`; when there are none, one `alone` issue. The claim is
-/// committed before the caller talks to Jira.
+/// Claims up to `count` open issues of the phase, in order, that nobody holds and that are
+/// not marked `alone`; when there are none, one `alone` issue. The claim is committed before
+/// the caller talks to Jira.
 ///
-/// The transaction first takes `FOR SHARE` on the run and requires `scanning`:
-/// after `cancel` has committed, nothing is claimed. Rows are taken with
-/// `SKIP LOCKED`, so the claim never waits for a row lock.
-pub async fn claim_scan_rows(
+/// The transaction first takes `FOR SHARE` on the run and requires the phase's status: after
+/// `cancel` has committed, nothing is claimed. Rows are taken with `SKIP LOCKED`, so the
+/// claim never waits for a row lock.
+pub async fn claim_rows(
     pool: &PgPool,
+    phase: Phase,
     run_id: Uuid,
     claim: Uuid,
     count: i64,
     ttl: std::time::Duration,
 ) -> Result<ScanClaim, AppError> {
     let mut tx = pool.begin().await?;
-    if !share_scanning_run(&mut tx, run_id).await? {
+    if !share_run(&mut tx, phase, run_id).await? {
         return Ok(ScanClaim {
             ids: Vec::new(),
             alone: false,
         });
     }
     let mut alone = false;
-    let mut rows = claim_rows(&mut tx, run_id, claim, ttl, false, count).await?;
+    let mut rows = take_rows(&mut tx, phase, run_id, claim, ttl, false, count).await?;
     if rows.is_empty() {
         alone = true;
-        rows = claim_rows(&mut tx, run_id, claim, ttl, true, 1).await?;
+        rows = take_rows(&mut tx, phase, run_id, claim, ttl, true, 1).await?;
     }
     tx.commit().await?;
     rows.sort_unstable_by_key(|row| row.0);
@@ -903,9 +935,10 @@ pub async fn claim_scan_rows(
 }
 
 /// Takes `FOR SHARE` on the run: `cancel` (which takes it `FOR UPDATE`) cannot
-/// commit while the caller's transaction is open. True when the run is `scanning`.
-async fn share_scanning_run(
+/// commit while the caller's transaction is open. True when the run has the phase's status.
+pub(crate) async fn share_run(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    phase: Phase,
     run_id: Uuid,
 ) -> Result<bool, AppError> {
     let status: Option<String> =
@@ -913,11 +946,12 @@ async fn share_scanning_run(
             .bind(run_id)
             .fetch_optional(&mut **tx)
             .await?;
-    Ok(status.as_deref() == Some("scanning"))
+    Ok(status.as_deref() == Some(phase.run_status))
 }
 
-async fn claim_rows(
+async fn take_rows(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    phase: Phase,
     run_id: Uuid,
     claim: Uuid,
     ttl: std::time::Duration,
@@ -927,10 +961,11 @@ async fn claim_rows(
     // The rows are chosen in a statement of their own that is run once (`MATERIALIZED`): in the
     // form `WHERE (..) IN (SELECT .. LIMIT n FOR UPDATE SKIP LOCKED)` the choice may be made again
     // for every row that the update looks at, and more rows than `n` are claimed.
-    Ok(sqlx::query_as(
+    // The state comes from the phase's constants, never from a request.
+    let sql = format!(
         "WITH next AS MATERIALIZED (
              SELECT run_id, seq FROM import_run_issues
-             WHERE run_id = $1 AND state = 'listed' AND source_issue_id IS NOT NULL
+             WHERE run_id = $1 AND state = '{}' AND source_issue_id IS NOT NULL
                AND alone = $5 AND (claimed_until IS NULL OR claimed_until < now())
              ORDER BY seq LIMIT $4
              FOR UPDATE SKIP LOCKED)
@@ -939,14 +974,16 @@ async fn claim_rows(
          FROM next
          WHERE i.run_id = next.run_id AND i.seq = next.seq
          RETURNING i.seq, i.source_issue_id",
-    )
-    .bind(run_id)
-    .bind(claim)
-    .bind(ttl.as_secs_f64())
-    .bind(limit)
-    .bind(alone)
-    .fetch_all(&mut **tx)
-    .await?)
+        phase.row_state
+    );
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(run_id)
+        .bind(claim)
+        .bind(ttl.as_secs_f64())
+        .bind(limit)
+        .bind(alone)
+        .fetch_all(&mut **tx)
+        .await?)
 }
 
 /// What a handled read error costs the issue that was read alone.
@@ -967,12 +1004,13 @@ pub(crate) enum Charge {
 /// transaction takes `FOR SHARE` on the run, then the rows by `seq`.
 pub(crate) async fn release_claim(
     pool: &PgPool,
+    phase: Phase,
     run_id: Uuid,
     claim: Uuid,
     charge: Charge,
 ) -> Result<(), AppError> {
     let mut tx = pool.begin().await?;
-    if !share_scanning_run(&mut tx, run_id).await? {
+    if !share_run(&mut tx, phase, run_id).await? {
         return Ok(());
     }
     // `spacing` is NULL when an attempt is charged at once.
@@ -981,13 +1019,13 @@ pub(crate) async fn release_claim(
         Charge::Now => (true, None),
         Charge::Spaced(spacing) => (true, Some(spacing.as_secs_f64())),
     };
-    sqlx::query(
+    let sql = format!(
         "WITH mine AS (
              SELECT seq, ($3 AND ($6::float8 IS NULL OR attempted_at IS NULL
                                   OR attempted_at <= now() - make_interval(secs => $6::float8)))
                          AS charged
              FROM import_run_issues
-             WHERE run_id = $1 AND claim = $2 AND state = 'listed' ORDER BY seq FOR UPDATE)
+             WHERE run_id = $1 AND claim = $2 AND state = '{}' ORDER BY seq FOR UPDATE)
          UPDATE import_run_issues i
          SET claim = NULL, claimed_until = NULL,
              attempts = i.attempts + mine.charged::int::smallint,
@@ -996,50 +1034,62 @@ pub(crate) async fn release_claim(
              state = CASE WHEN i.attempts + mine.charged::int >= $4 THEN 'failed' ELSE i.state END,
              reason = CASE WHEN i.attempts + mine.charged::int >= $4 THEN $5 ELSE i.reason END
          FROM mine WHERE i.run_id = $1 AND i.seq = mine.seq",
-    )
-    .bind(run_id)
-    .bind(claim)
-    .bind(charged)
-    .bind(MAX_ATTEMPTS)
-    .bind(UNREADABLE)
-    .bind(spacing)
-    .execute(&mut *tx)
-    .await?;
+        phase.row_state
+    );
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(run_id)
+        .bind(claim)
+        .bind(charged)
+        .bind(MAX_ATTEMPTS)
+        .bind(UNREADABLE)
+        .bind(spacing)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(())
 }
 
-/// Whether the run is still `scanning` and some listed issue still carries this claim: a lane
-/// that is not told so by this has been cancelled or taken over, and must not call Jira for it.
+/// Whether the run still has the phase's status and some open issue still carries this claim:
+/// a lane that is not told so by this has been cancelled or taken over, and must not call Jira
+/// for it.
 pub(crate) async fn claim_is_ours(
     pool: &PgPool,
+    phase: Phase,
     run_id: Uuid,
     claim: Uuid,
 ) -> Result<bool, AppError> {
-    Ok(sqlx::query_scalar(
+    let sql = format!(
         "SELECT EXISTS (
              SELECT 1 FROM import_run_issues i JOIN import_runs r ON r.id = i.run_id
-             WHERE i.run_id = $1 AND i.claim = $2 AND i.state = 'listed'
-               AND r.status = 'scanning')",
-    )
-    .bind(run_id)
-    .bind(claim)
-    .fetch_one(pool)
-    .await?)
+             WHERE i.run_id = $1 AND i.claim = $2 AND i.state = '{}'
+               AND r.status = '{}')",
+        phase.row_state, phase.run_status
+    );
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(run_id)
+        .bind(claim)
+        .fetch_one(pool)
+        .await?)
 }
 
-/// How many issues still wait for a scan, and how many of them another lane
-/// holds. Nothing waits in a run that is not scanning (cancelled meanwhile).
-pub(crate) async fn scan_backlog(pool: &PgPool, run_id: Uuid) -> Result<(i64, i64), AppError> {
-    Ok(sqlx::query_as(
+/// How many issues still wait for the phase, and how many of them another lane
+/// holds. Nothing waits in a run that has another status (cancelled meanwhile).
+pub(crate) async fn backlog(
+    pool: &PgPool,
+    phase: Phase,
+    run_id: Uuid,
+) -> Result<(i64, i64), AppError> {
+    let sql = format!(
         "SELECT count(*), count(*) FILTER (WHERE claimed_until >= now())
          FROM import_run_issues
-         WHERE run_id = $1 AND state = 'listed' AND source_issue_id IS NOT NULL
-           AND EXISTS (SELECT 1 FROM import_runs WHERE id = $1 AND status = 'scanning')",
-    )
-    .bind(run_id)
-    .fetch_one(pool)
-    .await?)
+         WHERE run_id = $1 AND state = '{}' AND source_issue_id IS NOT NULL
+           AND EXISTS (SELECT 1 FROM import_runs WHERE id = $1 AND status = '{}')",
+        phase.row_state, phase.run_status
+    );
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(run_id)
+        .fetch_one(pool)
+        .await?)
 }
 
 /// Moves a scanning run to `ready` once no issue waits for a scan. Failed and
@@ -1060,21 +1110,23 @@ pub(crate) async fn finish_scan(pool: &PgPool, run_id: Uuid) -> Result<bool, App
 }
 
 /// Halves the batch size after a failed batch of `used` issues (more than one),
-/// down to 1. Only while the run is scanning and its size is still the one the
+/// down to 1. Only while the run has the phase's status and its size is still the one the
 /// lane claimed with: another lane has halved it already otherwise.
 pub(crate) async fn shrink_batch(
     pool: &PgPool,
+    phase: Phase,
     run_id: Uuid,
     claimed_with: i16,
     used: i16,
 ) -> Result<(), AppError> {
     sqlx::query(
         "UPDATE import_runs SET batch_size = LEAST(batch_size, GREATEST(1, $3::smallint / 2))
-         WHERE id = $1 AND status = 'scanning' AND batch_size = $2",
+         WHERE id = $1 AND status = $4 AND batch_size = $2",
     )
     .bind(run_id)
     .bind(claimed_with)
     .bind(used)
+    .bind(phase.run_status)
     .execute(pool)
     .await?;
     Ok(())
@@ -1084,6 +1136,7 @@ pub(crate) async fn shrink_batch(
 /// after a batch that was not full, no statement runs at all.
 pub(crate) async fn grow_batch(
     pool: &PgPool,
+    phase: Phase,
     run_id: Uuid,
     claimed_with: i16,
     used: i16,
@@ -1093,11 +1146,12 @@ pub(crate) async fn grow_batch(
     }
     sqlx::query(
         "UPDATE import_runs SET batch_size = LEAST($3::smallint, $2::smallint * 2)
-         WHERE id = $1 AND status = 'scanning' AND batch_size = $2",
+         WHERE id = $1 AND status = $4 AND batch_size = $2",
     )
     .bind(run_id)
     .bind(claimed_with)
     .bind(MAX_BATCH_SIZE)
+    .bind(phase.run_status)
     .execute(pool)
     .await?;
     Ok(())
@@ -1159,7 +1213,7 @@ pub(crate) async fn write_scan(
     result: &ScanResult,
 ) -> Result<Written, AppError> {
     let mut tx = pool.begin().await?;
-    if !share_scanning_run(&mut tx, run_id).await? {
+    if !share_run(&mut tx, Phase::SCAN, run_id).await? {
         return Ok(Written::Discarded);
     }
     // The rows this lane claimed, locked in `seq` order. If one is no longer

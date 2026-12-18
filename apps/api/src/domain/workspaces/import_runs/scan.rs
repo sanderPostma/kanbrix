@@ -9,7 +9,7 @@
 //! written in a second transaction.
 
 use super::store::{
-    self, Charge, ScanResult, ScannedIssue, ScannedPerson, Written, MAX_ACCOUNT_ID_BYTES,
+    self, Charge, Phase, ScanResult, ScannedIssue, ScannedPerson, Written, MAX_ACCOUNT_ID_BYTES,
 };
 use crate::common::error::AppError;
 use crate::common::state::AppState;
@@ -339,8 +339,9 @@ impl Step<'_> {
             .as_deref()
             .ok_or_else(|| AppError::BadRequest("This run has no Jira project".into()))?;
         let claim = Uuid::new_v4();
-        let rows = store::claim_scan_rows(
+        let rows = store::claim_rows(
             self.pool,
+            Phase::SCAN,
             self.run_id,
             claim,
             i64::from(run.batch_size),
@@ -348,14 +349,14 @@ impl Step<'_> {
         )
         .await?;
         if rows.ids.is_empty() {
-            let (waiting, held) = store::scan_backlog(self.pool, self.run_id).await?;
+            let (waiting, held) = store::backlog(self.pool, Phase::SCAN, self.run_id).await?;
             if waiting == 0 {
                 store::finish_scan(self.pool, self.run_id).await?;
                 return Ok(Unit::Again);
             }
             return Ok(if held > 0 { Unit::Busy } else { Unit::Again });
         }
-        self.phase = Some("scanning");
+        self.phase = Some(Phase::SCAN.name);
         let used = rows.ids.len() as i16;
         let sprint_field = run.sprint_field.as_deref();
         let batch = match self
@@ -364,7 +365,9 @@ impl Step<'_> {
         {
             Ok(batch) => batch,
             Err(error) => {
-                return self.fetch_failed(run, project_id, used, claim, error).await;
+                return self
+                    .fetch_failed(Phase::SCAN, run, project_id, used, claim, error)
+                    .await;
             }
         };
         let result = scan_result(batch, project_id, run.source_id.as_deref());
@@ -372,7 +375,8 @@ impl Step<'_> {
             Written::Saved => {
                 // Issues read alone for being marked `alone` say nothing about batches.
                 if !rows.alone {
-                    store::grow_batch(self.pool, self.run_id, run.batch_size, used).await?;
+                    store::grow_batch(self.pool, Phase::SCAN, self.run_id, run.batch_size, used)
+                        .await?;
                 }
                 // The last batch ends the scan, even if the step's work time is over.
                 store::finish_scan(self.pool, self.run_id).await?;
@@ -397,8 +401,9 @@ impl Step<'_> {
     /// that the source is unavailable. A probe that fails is the outcome of the
     /// unit and nothing is charged; neither is anything when the run was cancelled
     /// or the claim taken over meanwhile, and then no probe is sent.
-    async fn fetch_failed(
+    pub(super) async fn fetch_failed(
         &mut self,
+        phase: Phase,
         run: &store::StepState,
         project_id: &str,
         used: i16,
@@ -409,31 +414,31 @@ impl Step<'_> {
         let single = used == 1;
         let mut fault = classify(&error);
         if single && matches!(fault, Fault::Failure) {
-            match self.prove_jira_works(run, project_id, claim).await? {
+            match self.prove_jira_works(phase, run, project_id, claim).await? {
                 Proof::Reads => {
-                    store::release_claim(self.pool, self.run_id, claim, Charge::Now).await?;
+                    store::release_claim(self.pool, phase, self.run_id, claim, Charge::Now).await?;
                     return Ok(Unit::Again);
                 }
                 Proof::ProjectOnly => {
                     let spaced = Charge::Spaced(self.limits.attempt_spacing);
-                    store::release_claim(self.pool, self.run_id, claim, spaced).await?;
+                    store::release_claim(self.pool, phase, self.run_id, claim, spaced).await?;
                     self.unproven = true;
                     return Ok(Unit::Failed);
                 }
                 Proof::NotOurs => {
-                    store::release_claim(self.pool, self.run_id, claim, Charge::No).await?;
+                    store::release_claim(self.pool, phase, self.run_id, claim, Charge::No).await?;
                     return Ok(Unit::Again);
                 }
                 Proof::Refused(probe) => fault = probe,
             }
         }
-        store::release_claim(self.pool, self.run_id, claim, Charge::No).await?;
+        store::release_claim(self.pool, phase, self.run_id, claim, Charge::No).await?;
         match fault {
             Fault::Credentials => Err(AppError::SourceCredentials),
             Fault::RateLimited(seconds) => Ok(Unit::RateLimited(seconds)),
             Fault::Failure => {
                 if !single {
-                    store::shrink_batch(self.pool, self.run_id, claimed_with, used).await?;
+                    store::shrink_batch(self.pool, phase, self.run_id, claimed_with, used).await?;
                 }
                 Ok(Unit::Failed)
             }
@@ -461,15 +466,16 @@ impl Step<'_> {
     /// request the run must still be scanning and the claim still be this lane's.
     async fn prove_jira_works(
         &self,
+        phase: Phase,
         run: &store::StepState,
         project_id: &str,
         claim: Uuid,
     ) -> Result<Proof, AppError> {
         // The reference is looked up first: ownership can change while it is, so it is checked
         // right before each request, not before the lookup.
-        let reference = store::scanned_reference(self.pool, self.run_id).await?;
+        let reference = store::scanned_reference(self.pool, self.run_id, claim).await?;
         if let Some(reference) = reference {
-            if !store::claim_is_ours(self.pool, self.run_id, claim).await? {
+            if !store::claim_is_ours(self.pool, phase, self.run_id, claim).await? {
                 return Ok(Proof::NotOurs);
             }
             match self
@@ -487,7 +493,7 @@ impl Step<'_> {
                 Err(error) => return Ok(Proof::Refused(classify(&error))),
             }
         }
-        if !store::claim_is_ours(self.pool, self.run_id, claim).await? {
+        if !store::claim_is_ours(self.pool, phase, self.run_id, claim).await? {
             return Ok(Proof::NotOurs);
         }
         Ok(match self.jira_call(self.jira.project(project_id)).await {
