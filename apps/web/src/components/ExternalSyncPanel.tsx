@@ -53,6 +53,7 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
     revision: number;
     statuses: Map<string, string>;
   } | null>(null);
+  const [keepSourceIds, setKeepSourceIds] = useState(true);
   const [importError, setImportError] = useState("");
   const [busy, setBusy] = useState(false);
   const [lastResult, setLastResult] = useState<{
@@ -62,6 +63,7 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
     updated: number;
     skipped: number;
     unknownSource: number;
+    renumbered: number;
   } | null>(null);
 
   const isJira = preview?.provider === "jira";
@@ -167,6 +169,7 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
         updated_count: number;
         skipped_count: number;
         unknown_source_count?: number;
+        renumbered?: { issue_id: string; from: number; to: number; reason: "jira_id" | "moved_for_jira_id" }[];
       }>(`/workspaces/${workspaceId}/sync/import`, {
         method: "POST",
         body: JSON.stringify({
@@ -180,9 +183,11 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
             workflow_revision: workflow.data!.revision,
             status_ids: jiraStatusMap,
           } : undefined,
+          keep_source_ids: isJira ? keepSourceIds : undefined,
           issues: preview.issues,
         }),
       });
+      const renumbered = res.renumbered ?? [];
       await refreshProjects();
       await client.invalidateQueries();
       setLastResult({
@@ -190,10 +195,11 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
         importedCount: res.imported_count,
         report: JSON.stringify({project:res.project_key, source:preview.provider,
           created:res.imported_count-res.updated_count, updated:res.updated_count, skipped:res.skipped_count,
-          excluded_fields:["attachments","comments","assignees"], outcomes:res.outcomes}, null, 2),
+          excluded_fields:["attachments","comments","assignees"], renumbered, outcomes:res.outcomes}, null, 2),
         updated: res.updated_count,
         skipped: res.skipped_count,
         unknownSource: res.unknown_source_count ?? 0,
+        renumbered: renumbered.length,
       });
       toast(
         `Synced ${res.imported_count} tickets into ${res.project_key}`,
@@ -514,6 +520,21 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
           </div>
 
           <p className="max-w-prose text-sm text-muted-foreground">Imports title, description, type, priority, status, labels and source ID. Attachments, comments and assignees are excluded.</p>
+          {isJira && <div className="max-w-prose space-y-1">
+            <label className="flex items-center gap-2 text-sm font-medium text-foreground">
+              <input
+                type="checkbox"
+                checked={keepSourceIds}
+                disabled={busy}
+                aria-describedby="keep-jira-ids-hint"
+                onChange={(e) => setKeepSourceIds(e.target.checked)}
+              />
+              Keep Jira IDs
+            </label>
+            <p id="keep-jira-ids-hint" className="text-sm text-muted-foreground">
+              Issues keep their Jira number; issues from earlier imports are renumbered to match. Other issues using those numbers move to the end.
+            </p>
+          </div>}
           {isJira && !destination && <p className="text-sm text-muted-foreground">
             {targetProjectId ? "This destination is no longer available. Choose another project." : "Choose a destination project to load its workflow columns."}
           </p>}
@@ -615,6 +636,9 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
             {lastResult && (
               <span role="status" className="text-xs font-medium text-emerald-600 dark:text-emerald-400">
                 {lastResult.projectKey}: {lastResult.importedCount - lastResult.updated} created, {lastResult.updated} updated, {lastResult.skipped} skipped.
+                {lastResult.renumbered > 0 && (
+                  <> {lastResult.renumbered === 1 ? "1 issue renumbered" : `${lastResult.renumbered} issues renumbered`}.</>
+                )}
                 {lastResult.unknownSource > 0 && (
                   <> {lastResult.unknownSource} matched existing issues with an unknown source. See the import report for details.</>
                 )}
