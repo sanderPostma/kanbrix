@@ -6,7 +6,8 @@ use axum::http::{Method, StatusCode};
 use kanbrix_api::common::error::AppError;
 use kanbrix_api::domain::workspaces::jira_adf::attachment_placeholder;
 use kanbrix_api::domain::workspaces::jira_attachments::{
-    copy_attachments_of_issue as copy_job, CopyJob, ImportAttachmentsResponse, SourceAttachment,
+    copy_attachments_of_issue as copy_job, CommentFiles, CopyJob, ImportAttachmentsResponse,
+    SourceAttachment,
 };
 use kanbrix_api::domain::workspaces::jira_content::JiraFetchError;
 use serde_json::json;
@@ -83,6 +84,7 @@ where
             importer,
             listed: if all.is_empty() { attachments } else { all },
             requested: &requested,
+            comment_files: &CommentFiles::default(),
             max_bytes,
         },
         download,
@@ -386,6 +388,7 @@ fn attachment_request(issue_id: Uuid) -> serde_json::Value {
         "token": "fixture",
         "issue_id": issue_id,
         "attachments": [{"id": "1", "filename": "a.png", "size": 3, "mime_type": "image/png"}],
+        "comment_files": {},
     })
 }
 
@@ -915,6 +918,8 @@ const AUTH: JiraAuth = JiraAuth {
 struct Jira {
     key: String,
     list: Vec<serde_json::Value>,
+    /// The comments of the issue, for tests that read them first.
+    comments: Vec<serde_json::Value>,
     /// Answer the issue request with this status.
     list_status: Option<u16>,
     /// Answer every download with this status.
@@ -937,6 +942,7 @@ impl Jira {
                     json!({"id": id, "filename": name, "size": 1, "mimeType": "image/png"})
                 })
                 .collect(),
+            comments: Vec::new(),
             list_status: None,
             content_status: None,
             content_type: "image/png",
@@ -1010,10 +1016,21 @@ async fn jira_content(
     ([("content-type", jira.content_type)], "DATA").into_response()
 }
 
+async fn jira_comments(State(jira): State<Arc<Jira>>) -> axum::response::Response {
+    Json(json!({
+        "startAt": 0,
+        "maxResults": jira.comments.len(),
+        "total": jira.comments.len(),
+        "comments": jira.comments,
+    }))
+    .into_response()
+}
+
 async fn serve_jira(jira: Jira) -> (String, Arc<Jira>) {
     let jira = Arc::new(jira);
     let app = Router::new()
         .route("/rest/api/3/issue/{key}", get(jira_issue))
+        .route("/rest/api/3/issue/{key}/comment", get(jira_comments))
         .route("/rest/api/3/attachment/content/{id}", get(jira_content))
         .with_state(jira.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1033,6 +1050,7 @@ async fn from_jira(
     fx: &Fixture,
     base: &str,
     requested: &[&str],
+    comment_files: &CommentFiles,
 ) -> Result<ImportAttachmentsResponse, AppError> {
     copy_attachments_from_jira(
         pool,
@@ -1043,12 +1061,17 @@ async fn from_jira(
             issue_key: "KEY-1",
         },
         &ids(requested),
+        comment_files,
         &reqwest::Client::new(),
         base,
         &AUTH,
         1024,
     )
     .await
+}
+
+fn nothing() -> CommentFiles {
+    CommentFiles::default()
 }
 
 #[tokio::test]
@@ -1062,7 +1085,7 @@ async fn only_files_on_the_issues_list_are_copied_with_name_size_and_type_from_t
     ))
     .await;
     // File 7 belongs to another issue; 3 is asked for before 1.
-    let result = from_jira(&pool, &fx, &base, &["3", "7", "1"])
+    let result = from_jira(&pool, &fx, &base, &["3", "7", "1"], &nothing())
         .await
         .unwrap();
     assert_eq!(result.imported, 2);
@@ -1099,7 +1122,9 @@ async fn an_issue_that_moved_in_jira_is_refused_and_nothing_is_stored() {
     let pool = test_pool().await;
     let fx = fixture(&pool, "Owner").await;
     let (base, jira) = serve_jira(Jira::new("OTHER-9", &[("1", "a.png")])).await;
-    let err = from_jira(&pool, &fx, &base, &["1"]).await.unwrap_err();
+    let err = from_jira(&pool, &fx, &base, &["1"], &nothing())
+        .await
+        .unwrap_err();
     let AppError::BadRequest(message) = err else {
         panic!("expected a bad request, got {err:?}");
     };
@@ -1117,7 +1142,9 @@ async fn a_rate_limited_list_request_is_a_429_with_the_retry_after() {
     let mut jira = Jira::new("KEY-1", &[("1", "a.png")]);
     jira.list_status = Some(429);
     let (base, _) = serve_jira(jira).await;
-    let err = from_jira(&pool, &fx, &base, &["1"]).await.unwrap_err();
+    let err = from_jira(&pool, &fx, &base, &["1"], &nothing())
+        .await
+        .unwrap_err();
     assert!(
         matches!(
             err,
@@ -1131,7 +1158,9 @@ async fn a_rate_limited_list_request_is_a_429_with_the_retry_after() {
     let mut jira = Jira::new("KEY-1", &[("1", "a.png")]);
     jira.list_status = Some(404);
     let (base, _) = serve_jira(jira).await;
-    let err = from_jira(&pool, &fx, &base, &["1"]).await.unwrap_err();
+    let err = from_jira(&pool, &fx, &base, &["1"], &nothing())
+        .await
+        .unwrap_err();
     assert!(matches!(err, AppError::BadRequest(_)), "{err:?}");
     cleanup(&pool, &[fx]).await;
 }
@@ -1144,7 +1173,9 @@ async fn a_rate_limited_download_aborts_the_call() {
     let mut jira = Jira::new("KEY-1", &[("1", "a.png"), ("2", "b.png")]);
     jira.content_status = Some(429);
     let (base, jira) = serve_jira(jira).await;
-    let err = from_jira(&pool, &fx, &base, &["1", "2"]).await.unwrap_err();
+    let err = from_jira(&pool, &fx, &base, &["1", "2"], &nothing())
+        .await
+        .unwrap_err();
     assert!(
         matches!(
             err,
@@ -1171,6 +1202,8 @@ fn an_older_request_with_all_attachments_and_file_details_is_still_understood() 
         .unwrap();
     assert_eq!(request.attachments.len(), 1);
     assert_eq!(request.attachments[0].id, "1");
+    // Nothing was said about restricted comments: not the same as "none".
+    assert!(request.comment_files.is_none());
 }
 
 async fn archive_sql(what: &str) -> &'static str {
@@ -1232,7 +1265,9 @@ async fn a_target_archived_after_the_check_is_refused_and_the_stored_file_is_rem
             jira.on_list = hook;
         }
         let (base, _) = serve_jira(jira).await;
-        let err = from_jira(&pool, &fx, &base, &["1"]).await.unwrap_err();
+        let err = from_jira(&pool, &fx, &base, &["1"], &nothing())
+            .await
+            .unwrap_err();
         assert!(
             matches!(err, AppError::NotFound(_)),
             "{what}/{when}: {err:?}"
@@ -1254,6 +1289,85 @@ async fn a_target_archived_after_the_check_is_refused_and_the_stored_file_is_rem
     }
 }
 
+// ---- Files of restricted comments ----
+
+fn names(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| name.to_string()).collect()
+}
+
+#[tokio::test]
+async fn files_named_in_restricted_comments_are_left_out_and_reported() {
+    let storage = ScratchStorage::new().await;
+    let pool = test_pool().await;
+    let fx = fixture(&pool, "Owner").await;
+    let (base, jira) = serve_jira(Jira::new(
+        "KEY-1",
+        &[
+            ("1", "plan.pdf"),   // only in a restricted comment: left out
+            ("2", "both.png"),   // also public, unique name: copied
+            ("3", "shared.png"), // also public, but two files share it: both left out
+            ("4", "shared.png"),
+            ("5", "unrelated.png"), // not mentioned: copied
+        ],
+    ))
+    .await;
+    let comment_files = CommentFiles {
+        restricted: names(&["plan.pdf"]),
+        also_public: names(&["both.png", "shared.png"]),
+        ..CommentFiles::default()
+    };
+    let result = from_jira(
+        &pool,
+        &fx,
+        &base,
+        &["1", "2", "3", "4", "5"],
+        &comment_files,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.imported, 2);
+    assert!(result.failed.is_empty(), "{:?}", result.failed);
+    assert_eq!(result.left_out, ["plan.pdf", "shared.png", "shared.png"]);
+    assert_eq!(*jira.downloads.lock().unwrap(), ["2", "5"]);
+    assert_eq!(storage.file_count(), 2);
+    cleanup(&pool, &[fx]).await;
+}
+
+#[tokio::test]
+async fn a_renamed_file_is_left_out_by_its_original_name_and_files_copied_earlier_stay() {
+    let _storage = ScratchStorage::new().await;
+    let pool = test_pool().await;
+    let fx = fixture(&pool, "Owner").await;
+    let renamed = "plan (6d48d3a4-96aa-455b-a9e4-7a4fa2f8326c).pdf";
+    let (base, jira) = serve_jira(Jira::new("KEY-1", &[("1", renamed), ("2", "old.pdf")])).await;
+    // File 2 was copied by an earlier run, before its name appeared in a restricted comment.
+    from_jira(&pool, &fx, &base, &["2"], &nothing())
+        .await
+        .unwrap();
+    let comment_files = CommentFiles {
+        restricted: names(&["plan.pdf", "old.pdf"]),
+        also_public: vec![],
+        ..CommentFiles::default()
+    };
+    let result = from_jira(&pool, &fx, &base, &["1", "2"], &comment_files)
+        .await
+        .unwrap();
+    assert_eq!((result.imported, result.skipped), (0, 1));
+    assert_eq!(result.left_out, [renamed]);
+    assert_eq!(
+        *jira.downloads.lock().unwrap(),
+        ["2"],
+        "only the first run downloaded"
+    );
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM attachments WHERE issue_id=$1")
+        .bind(fx.issue_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, 1);
+    cleanup(&pool, &[fx]).await;
+}
+
 // ---- SVG and mixed names ----
 
 #[tokio::test]
@@ -1270,7 +1384,9 @@ async fn an_svg_is_linked_not_embedded_as_an_image() {
     let mut jira = Jira::new("KEY-1", &[("1", "diagram.svg")]);
     jira.content_type = "image/svg+xml";
     let (base, _) = serve_jira(jira).await;
-    from_jira(&pool, &fx, &base, &["1"]).await.unwrap();
+    from_jira(&pool, &fx, &base, &["1"], &nothing())
+        .await
+        .unwrap();
     let id = stored_id(&pool, &fx, "1").await;
     assert_eq!(
         description(&pool, &fx).await,
@@ -1362,6 +1478,56 @@ async fn an_admin_whose_workspace_denies_manage_integrations_gets_403() {
     cleanup(&pool, &[admin]).await;
 }
 
+const OUT_OF_DATE: &str = "This page is out of date. Reload it and run the import again.";
+
+/// A request that does not say which files belong to restricted comments comes
+/// from a page that predates that rule; the server cannot tell, so it copies
+/// nothing and asks Jira nothing. `{}` is a valid answer: no restricted files.
+#[tokio::test]
+async fn a_request_without_comment_files_is_refused_before_jira_is_asked() {
+    let pool = test_pool().await;
+    let fx = fixture(&pool, "Owner").await;
+    approve_sites(&pool, &fx, &[SITE]).await;
+    mark_imported(
+        &pool,
+        &fx,
+        Some("KEY-1"),
+        Some(&format!("jira:{SITE}:10001")),
+    )
+    .await;
+    let post = |body: serde_json::Value, expected: StatusCode| {
+        let (pool, fx) = (pool.clone(), &fx);
+        async move {
+            json_request(
+                &test_router(pool),
+                &fx.token,
+                Method::POST,
+                &format!(
+                    "/api/v1/workspaces/{}/sync/jira/attachments",
+                    fx.workspace_id
+                ),
+                body,
+                expected,
+            )
+            .await
+        }
+    };
+    let mut without = attachment_request(fx.issue_id);
+    without["base_url"] = json!(SITE);
+    without.as_object_mut().unwrap().remove("comment_files");
+    without["all_attachments"] = json!([]);
+    let body = post(without.clone(), StatusCode::BAD_REQUEST).await;
+    assert!(body.to_string().contains(OUT_OF_DATE), "{body}");
+    // The same request with an empty answer goes on to the next check.
+    for present in [json!({}), json!({"restricted": [], "also_public": []})] {
+        let mut with = without.clone();
+        with["comment_files"] = present;
+        let body = post(with, StatusCode::FORBIDDEN).await;
+        assert!(body.to_string().contains("public addresses"), "{body}");
+    }
+    cleanup(&pool, &[fx]).await;
+}
+
 /// Two copies for one issue both reach the relink while a third transaction
 /// holds the issue, so both are granted their locks together afterwards. Neither
 /// may wait for the other in a circle.
@@ -1423,6 +1589,51 @@ async fn two_copies_for_one_issue_reach_the_relink_together_and_both_succeed() {
 }
 
 // ---- Restricted files without a name, and repeated names ----
+
+#[tokio::test]
+async fn with_a_nameless_restricted_file_only_uniquely_named_public_files_are_copied() {
+    let storage = ScratchStorage::new().await;
+    let pool = test_pool().await;
+    let fx = fixture(&pool, "Owner").await;
+    let (base, jira) = serve_jira(Jira::new(
+        "KEY-1",
+        &[
+            ("1", "public.png"),  // used publicly, unique: copied
+            ("2", "private.png"), // not used publicly: left out
+            ("3", "twice.png"),   // used publicly but two files share it: both left out
+            ("4", "twice.png"),
+            ("5", "restricted.png"), // named in a restricted comment: left out whatever
+            ("6", "earlier.png"),    // copied in an earlier run: stays
+        ],
+    ))
+    .await;
+    from_jira(&pool, &fx, &base, &["6"], &nothing())
+        .await
+        .unwrap();
+    let comment_files = CommentFiles {
+        restricted: names(&["restricted.png"]),
+        restricted_unnamed: true,
+        public: names(&["public.png", "twice.png", "restricted.png"]),
+        ..CommentFiles::default()
+    };
+    let result = from_jira(
+        &pool,
+        &fx,
+        &base,
+        &["1", "2", "3", "4", "5", "6"],
+        &comment_files,
+    )
+    .await
+    .unwrap();
+    assert_eq!((result.imported, result.skipped), (1, 1));
+    assert_eq!(
+        result.left_out,
+        ["private.png", "twice.png", "twice.png", "restricted.png"]
+    );
+    assert_eq!(*jira.downloads.lock().unwrap(), ["6", "1"]);
+    assert_eq!(storage.file_count(), 2);
+    cleanup(&pool, &[fx]).await;
+}
 
 #[tokio::test]
 async fn an_issue_without_a_jira_key_is_refused_before_anything_leaves_the_server() {
@@ -1517,9 +1728,15 @@ async fn an_entry_without_an_id_is_reported_as_failed_with_its_name() {
     ))
     .await;
     // The preview gives the entries without an id the ids "missing:<position>".
-    let result = from_jira(&pool, &fx, &base, &["1", "missing:1", "missing:2"])
-        .await
-        .unwrap();
+    let result = from_jira(
+        &pool,
+        &fx,
+        &base,
+        &["1", "missing:1", "missing:2"],
+        &nothing(),
+    )
+    .await
+    .unwrap();
     assert_eq!(result.imported, 1);
     assert_eq!(
         failure_texts(&result),
@@ -1556,7 +1773,9 @@ async fn an_id_listed_with_different_data_is_never_downloaded_whatever_the_order
         ))
         .await;
         let requested = ["1", "conflict:2", "conflict:3"];
-        let result = from_jira(&pool, &fx, &base, &requested).await.unwrap();
+        let result = from_jira(&pool, &fx, &base, &requested, &nothing())
+            .await
+            .unwrap();
         assert_eq!(result.imported, 1);
         let text = "Jira listed this file twice with different data".to_string();
         assert_eq!(
@@ -1585,7 +1804,9 @@ async fn an_entry_with_an_unusable_id_is_reported_like_one_without_an_id() {
     ))
     .await;
     let requested = ["301", "missing:1", "missing:2", "missing:3"];
-    let result = from_jira(&pool, &fx, &base, &requested).await.unwrap();
+    let result = from_jira(&pool, &fx, &base, &requested, &nothing())
+        .await
+        .unwrap();
     assert_eq!(result.imported, 1);
     let text = "Jira gave no id for this file".to_string();
     assert_eq!(
@@ -1605,7 +1826,9 @@ async fn a_download_answered_with_partial_content_fails_though_no_size_is_listed
     let mut jira = Jira::raw("KEY-1", vec![listed("1", "part.png", 0)]);
     jira.content_status = Some(206);
     let (base, _) = serve_jira(jira).await;
-    let result = from_jira(&pool, &fx, &base, &["1"]).await.unwrap();
+    let result = from_jira(&pool, &fx, &base, &["1"], &nothing())
+        .await
+        .unwrap();
     assert_eq!(result.imported, 0);
     assert_eq!(
         failure_texts(&result),
@@ -1635,7 +1858,7 @@ async fn a_download_shorter_than_the_listed_size_fails_and_stores_nothing() {
         ],
     ))
     .await;
-    let result = from_jira(&pool, &fx, &base, &["1", "2", "3", "4", "5"])
+    let result = from_jira(&pool, &fx, &base, &["1", "2", "3", "4", "5"], &nothing())
         .await
         .unwrap();
     assert_eq!(result.imported, 3);
@@ -1662,4 +1885,147 @@ async fn a_download_shorter_than_the_listed_size_fails_and_stores_nothing() {
     assert_eq!(stored, ["2", "3", "4"]);
     assert_eq!(storage.file_count(), 3);
     cleanup(&pool, &[fx]).await;
+}
+
+// ---- A restricted comment that names a file by text that matches no file ----
+
+fn media_comment(n: u32, restricted: bool, alt: &str) -> serde_json::Value {
+    let mut comment = json!({
+        "id": format!("{}", 10_000 + n),
+        "author": {"accountId": "acc-1", "displayName": "Jane Doe"},
+        "body": {"type": "doc", "version": 1, "content": [{
+            "type": "mediaSingle",
+            "content": [{"type": "media", "attrs": {"type": "file", "id": "f", "alt": alt}}]
+        }]},
+        "created": format!("2024-03-05T10:00:{n:02}.000+0000"),
+        "updated": format!("2024-03-05T10:00:{n:02}.000+0000"),
+    });
+    if restricted {
+        comment["visibility"] = json!({"type": "role", "value": "Developers"});
+    }
+    comment
+}
+
+/// What the import page does for one issue: read the comments, hand what they
+/// said about files on to the file request, then ask for every listed file.
+async fn copy_like_the_page(
+    pool: &PgPool,
+    fx: &Fixture,
+    base: &str,
+    requested: &[&str],
+) -> ImportAttachmentsResponse {
+    let counts = kanbrix_api::domain::workspaces::jira_content::copy_comments(
+        pool,
+        fx.workspace_id,
+        fx.user_id,
+        fx.issue_id,
+        "KEY-1",
+        &reqwest::Client::new(),
+        base,
+        &AUTH,
+        &kanbrix_api::domain::workspaces::jira_content::ReadLimits::default(),
+    )
+    .await
+    .unwrap();
+    let comment_files = CommentFiles {
+        restricted: counts.restricted_files,
+        also_public: counts.restricted_files_also_public,
+        restricted_unnamed: counts.restricted_unnamed,
+        public: counts.public_files,
+    };
+    from_jira(pool, fx, base, requested, &comment_files)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_restricted_comment_whose_alt_text_matches_no_file_keeps_the_file_out() {
+    let storage = ScratchStorage::new().await;
+    let pool = test_pool().await;
+    let fx = fixture(&pool, "Owner").await;
+    let mut jira = Jira::new("KEY-1", &[("1", "private.png")]);
+    jira.comments = vec![media_comment(1, true, "Quarterly numbers")];
+    let (base, jira) = serve_jira(jira).await;
+    let result = copy_like_the_page(&pool, &fx, &base, &["1"]).await;
+    assert_eq!(result.imported, 0);
+    assert_eq!(result.left_out, ["private.png"]);
+    assert!(jira.downloads.lock().unwrap().is_empty());
+    assert_eq!(storage.file_count(), 0);
+    cleanup(&pool, &[fx]).await;
+}
+
+#[tokio::test]
+async fn a_file_a_public_comment_embeds_is_still_copied_next_to_a_restricted_comment_with_an_unmatched_alt(
+) {
+    let storage = ScratchStorage::new().await;
+    let pool = test_pool().await;
+    let fx = fixture(&pool, "Owner").await;
+    let mut jira = Jira::new(
+        "KEY-1",
+        &[
+            ("1", "private.png"),
+            ("2", "public.png"),
+            ("3", "unmentioned.png"),
+        ],
+    );
+    jira.comments = vec![
+        media_comment(1, true, "Quarterly numbers"),
+        media_comment(2, false, "public.png"),
+        // A public node whose alt matches no file makes no file public.
+        media_comment(3, false, "no such file.png"),
+    ];
+    let (base, jira) = serve_jira(jira).await;
+    let result = copy_like_the_page(&pool, &fx, &base, &["1", "2", "3"]).await;
+    assert_eq!(result.imported, 1);
+    assert_eq!(result.left_out, ["private.png", "unmentioned.png"]);
+    assert_eq!(*jira.downloads.lock().unwrap(), ["2"]);
+    assert_eq!(storage.file_count(), 1);
+    cleanup(&pool, &[fx]).await;
+}
+
+#[tokio::test]
+async fn a_restricted_comment_that_names_its_file_still_leaves_out_only_that_file() {
+    let storage = ScratchStorage::new().await;
+    let pool = test_pool().await;
+    let fx = fixture(&pool, "Owner").await;
+    let mut jira = Jira::new("KEY-1", &[("1", "private.png"), ("2", "other.png")]);
+    jira.comments = vec![media_comment(1, true, "private.png")];
+    let (base, jira) = serve_jira(jira).await;
+    let result = copy_like_the_page(&pool, &fx, &base, &["1", "2"]).await;
+    assert_eq!(
+        (result.imported, result.left_out),
+        (1, vec!["private.png".to_string()])
+    );
+    assert_eq!(*jira.downloads.lock().unwrap(), ["2"]);
+    assert_eq!(storage.file_count(), 1);
+    cleanup(&pool, &[fx]).await;
+}
+
+#[tokio::test]
+async fn a_restricted_file_listed_under_two_names_is_not_copied_and_names_no_other_file() {
+    let storage = ScratchStorage::new().await;
+    let pool = test_pool().await;
+    for pair in [["other.png", "private.png"], ["private.png", "other.png"]] {
+        let fx = fixture(&pool, "Owner").await;
+        let mut jira = Jira::raw(
+            "KEY-1",
+            vec![
+                listed("1", pair[0], 1),
+                listed("1", pair[1], 1),
+                listed("2", "public.png", 1),
+                listed("3", "unknown.png", 1),
+            ],
+        );
+        jira.comments = vec![
+            media_comment(1, true, "private.png"),
+            media_comment(2, false, "public.png"),
+        ];
+        let (base, jira) = serve_jira(jira).await;
+        let requested = ["1", "conflict:0", "conflict:1", "2", "3"];
+        let result = copy_like_the_page(&pool, &fx, &base, &requested).await;
+        assert_eq!(*jira.downloads.lock().unwrap(), ["2"], "{pair:?}");
+        assert_eq!(result.left_out, ["unknown.png"], "{pair:?}");
+        cleanup(&pool, &[fx]).await;
+    }
+    assert_eq!(storage.file_count(), 2);
 }

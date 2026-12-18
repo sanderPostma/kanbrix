@@ -141,6 +141,23 @@ pub struct RequestedFile {
     pub id: String,
 }
 
+/// What the comments request reported about files embedded in restricted
+/// comments, passed on by the panel. See `CommentCounts`.
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct CommentFiles {
+    #[serde(default)]
+    pub restricted: Vec<String>,
+    #[serde(default)]
+    pub also_public: Vec<String>,
+    /// A restricted comment embeds a file without a usable name.
+    #[serde(default)]
+    pub restricted_unnamed: bool,
+    /// Names used publicly (description, public comments); only sent with
+    /// `restricted_unnamed`.
+    #[serde(default)]
+    pub public: Vec<String>,
+}
+
 /// Unknown fields (an older panel still sends `all_attachments`) are ignored.
 #[derive(Deserialize)]
 pub struct ImportJiraAttachmentsRequest {
@@ -149,6 +166,10 @@ pub struct ImportJiraAttachmentsRequest {
     pub token: String,
     pub issue_id: Uuid,
     pub attachments: Vec<RequestedFile>,
+    /// What the comments request said about files in restricted comments. A page
+    /// that does not send it cannot have asked, so nothing is copied for it; `{}`
+    /// means there are none.
+    pub comment_files: Option<CommentFiles>,
 }
 
 #[derive(Serialize, Debug)]
@@ -162,6 +183,8 @@ pub struct ImportAttachmentsResponse {
     pub imported: usize,
     pub skipped: usize,
     pub failed: Vec<AttachmentFailure>,
+    /// Files not copied because they are embedded in restricted comments.
+    pub left_out: Vec<String>,
 }
 
 /// Copies the Jira attachments of one imported issue into Kanbrix and links the
@@ -177,6 +200,11 @@ pub async fn import_attachments(
     if token.is_empty() {
         return Err(AppError::BadRequest("API token is required".into()));
     }
+    // Before anything is read or requested: without the answer of the comments
+    // request nobody has said which files belong to restricted comments.
+    let comment_files = req.comment_files.as_ref().ok_or_else(|| {
+        AppError::BadRequest("This page is out of date. Reload it and run the import again.".into())
+    })?;
     let source = load_issue_source(&state.pool, ws, req.issue_id).await?;
     // An issue without the Jira key it was imported under cannot be asked about:
     // refused here, before the destination is looked up or anything is requested.
@@ -215,6 +243,7 @@ pub async fn import_attachments(
             issue_key,
         },
         &req.attachments,
+        comment_files,
         &client,
         &base,
         &auth,
@@ -235,10 +264,12 @@ pub struct AttachmentTarget<'a> {
 
 /// Reads the issue's attachment list from Jira once, then copies the requested
 /// files that are on it.
+#[allow(clippy::too_many_arguments)]
 pub async fn copy_attachments_from_jira(
     pool: &PgPool,
     target: &AttachmentTarget<'_>,
     requested: &[RequestedFile],
+    comment_files: &CommentFiles,
     client: &reqwest::Client,
     base: &str,
     auth: &JiraAuth<'_>,
@@ -254,6 +285,7 @@ pub async fn copy_attachments_from_jira(
             importer: target.importer,
             listed: &listed,
             requested: &requested,
+            comment_files,
             max_bytes,
         },
         |id: String| async move { download_attachment(client, base, auth, &id, max_bytes).await },
@@ -331,6 +363,7 @@ pub struct CopyJob<'a> {
     pub listed: &'a [SourceAttachment],
     /// Ids of the files asked for.
     pub requested: &'a [String],
+    pub comment_files: &'a CommentFiles,
     pub max_bytes: usize,
 }
 
@@ -369,6 +402,7 @@ where
     let too_large = format!("File is larger than {} MiB", max_bytes / (1024 * 1024));
     let (mut imported, mut skipped) = (0, 0);
     let mut failed = Vec::new();
+    let mut left_out = Vec::new();
     let mut asked: HashSet<&str> = HashSet::new();
     for id in job.requested {
         if asked.insert(id) && !job.listed.iter().any(|file| file.id == *id) {
@@ -388,6 +422,10 @@ where
         }
         if known.contains(&attachment.id) {
             skipped += 1;
+            continue;
+        }
+        if in_restricted_comment(attachment, job.listed, job.comment_files) {
+            left_out.push(attachment.filename.clone());
             continue;
         }
         let mut fail = |reason: String| {
@@ -476,7 +514,70 @@ where
         imported,
         skipped,
         failed,
+        left_out,
     })
+}
+
+/// Whether the file may be embedded in a restricted comment and so is not
+/// copied. A name used only there leaves out every file with that name. A name a
+/// public comment or the description uses as well leaves out files only when
+/// several files of the issue share it: the name cannot tell them apart, and one
+/// of them may be the one the restricted comment embeds. A file counts under
+/// its listed name and under the original name Jira's text uses for it.
+///
+/// A restricted comment names its file by text that people can change in Jira.
+/// A name that matches none of the issue's files therefore counts like a file
+/// without a name: nobody knows which file it is, so any file might be it. The
+/// names of an id that is listed with different data match nothing: they do not
+/// say which file they belong to.
+///
+/// Not covered: when that text was changed to the exact name of another file of
+/// the issue, it names that other file and the embedded one is copied. The text
+/// is all Jira gives.
+fn in_restricted_comment(
+    file: &SourceAttachment,
+    listed: &[SourceAttachment],
+    comment_files: &CommentFiles,
+) -> bool {
+    let original = original_filename(&file.filename);
+    let named = |name: &&String| **name == file.filename || **name == original;
+    if comment_files.restricted.iter().any(|name| named(&name)) {
+        return true;
+    }
+    let shared = |name: &str| {
+        listed
+            .iter()
+            .filter(|other| other.filename == name || original_filename(&other.filename) == name)
+            .count()
+            > 1
+    };
+    let names_no_file = |name: &String| {
+        !listed
+            .iter()
+            .filter(|other| !other.id.starts_with(REPEATED_ID_PREFIX))
+            .any(|other| other.filename == *name || original_filename(&other.filename) == *name)
+    };
+    let unknown = comment_files.restricted_unnamed
+        || comment_files
+            .restricted
+            .iter()
+            .chain(&comment_files.also_public)
+            .any(names_no_file);
+    if unknown {
+        // A restricted comment embeds a file nobody can name, so any file might be
+        // that one. Only a file whose name is used publicly, and by it alone, is
+        // known to be shown there.
+        return !comment_files
+            .public
+            .iter()
+            .filter(named)
+            .any(|name| !shared(name));
+    }
+    comment_files
+        .also_public
+        .iter()
+        .filter(named)
+        .any(|name| shared(name))
 }
 
 /// The name a file is stored under: only the last path component, like an upload,
@@ -1208,6 +1309,175 @@ mod tests {
             );
         }
         assert!(media_element("a.png", &file("image/png")).starts_with("<img "));
+    }
+
+    #[test]
+    fn restricted_names_leave_out_files_by_listed_and_original_name() {
+        let file = |name: &str| source(name);
+        let listed = [
+            file("plan.pdf"),
+            file(RENAMED_PDF),
+            file("solo.png"),
+            file("dup.png"),
+            file("dup.png"),
+        ];
+        let files = |restricted: &[&str], also_public: &[&str]| CommentFiles {
+            restricted: restricted.iter().map(|n| n.to_string()).collect(),
+            also_public: also_public.iter().map(|n| n.to_string()).collect(),
+            ..CommentFiles::default()
+        };
+        let out = |cf: &CommentFiles| -> Vec<bool> {
+            listed
+                .iter()
+                .map(|f| in_restricted_comment(f, &listed, cf))
+                .collect()
+        };
+        // Restricted only: every file of that original name, renamed ones too.
+        assert_eq!(
+            out(&files(&["plan.pdf"], &[])),
+            [true, true, false, false, false]
+        );
+        // The renamed file's own name leaves out that file alone.
+        assert_eq!(
+            out(&files(&[RENAMED_PDF], &[])),
+            [false, true, false, false, false]
+        );
+        // Also public: a unique name is copied, a shared one is left out entirely.
+        assert_eq!(
+            out(&files(&[], &["solo.png", "dup.png"])),
+            [false, false, false, true, true]
+        );
+        assert_eq!(out(&files(&[], &[])), [false; 5]);
+    }
+
+    const RENAMED_PDF: &str = "plan (6d48d3a4-96aa-455b-a9e4-7a4fa2f8326c).pdf";
+
+    /// Which of `plan.pdf`, its renamed copy, `solo.png` and `other.png` are left out.
+    fn left_out(restricted: &[&str], also_public: &[&str], public: &[&str]) -> [bool; 4] {
+        let listed = [
+            source("plan.pdf"),
+            source(RENAMED_PDF),
+            source("solo.png"),
+            source("other.png"),
+        ];
+        let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect();
+        let comment_files = CommentFiles {
+            restricted: names(restricted),
+            also_public: names(also_public),
+            restricted_unnamed: false,
+            public: names(public),
+        };
+        let out: Vec<bool> = listed
+            .iter()
+            .map(|f| in_restricted_comment(f, &listed, &comment_files))
+            .collect();
+        out.try_into().unwrap()
+    }
+
+    #[test]
+    fn a_restricted_name_that_matches_no_file_counts_like_an_unnamed_file() {
+        // Nobody knows which file "Quarterly numbers" is, so any file might be it.
+        assert_eq!(
+            left_out(&["Quarterly numbers"], &[], &[]),
+            [true, true, true, true]
+        );
+        // The same when a public comment uses that text as well.
+        assert_eq!(
+            left_out(&[], &["Quarterly numbers"], &["Quarterly numbers"]),
+            [true, true, true, true]
+        );
+    }
+
+    #[test]
+    fn with_a_restricted_name_that_matches_no_file_only_files_known_to_be_public_are_copied() {
+        assert_eq!(
+            left_out(&["Quarterly numbers"], &[], &["solo.png"]),
+            [true, true, false, true]
+        );
+        // A public name that matches no file makes no file public.
+        assert_eq!(
+            left_out(
+                &["Quarterly numbers"],
+                &[],
+                &["ghost.png", "Quarterly numbers"]
+            ),
+            [true, true, true, true]
+        );
+        // A public name that two files share cannot tell them apart.
+        assert_eq!(
+            left_out(&["Quarterly numbers"], &[], &["plan.pdf"]),
+            [true, true, true, true]
+        );
+        // An older page sends no public names: nothing can be shown to be public.
+        assert_eq!(
+            left_out(&["Quarterly numbers"], &[], &[]),
+            [true, true, true, true]
+        );
+    }
+
+    #[test]
+    fn a_restricted_name_that_matches_a_file_does_not_change_the_other_files() {
+        // The listed name, the original name of a renamed file, and the name of
+        // another listed file are all names of the issue.
+        assert_eq!(
+            left_out(&["solo.png"], &[], &[]),
+            [false, false, true, false]
+        );
+        assert_eq!(
+            left_out(&["other.png"], &[], &[]),
+            [false, false, false, true]
+        );
+        assert_eq!(
+            left_out(&["plan.pdf"], &[], &[]),
+            [true, true, false, false]
+        );
+        assert_eq!(
+            left_out(&[RENAMED_PDF], &[], &[]),
+            [false, true, false, false]
+        );
+        assert_eq!(left_out(&[], &["other.png"], &["other.png"]), [false; 4]);
+    }
+
+    #[test]
+    fn a_name_that_matches_a_file_only_through_its_original_name_is_named() {
+        let listed = [source(RENAMED_PDF), source("other.png")];
+        let comment_files = CommentFiles {
+            restricted: vec!["plan.pdf".into()],
+            ..CommentFiles::default()
+        };
+        assert!(in_restricted_comment(&listed[0], &listed, &comment_files));
+        assert!(!in_restricted_comment(&listed[1], &listed, &comment_files));
+    }
+
+    #[test]
+    fn a_name_of_an_id_listed_with_different_data_names_no_file() {
+        for names in [["other.png", "private.png"], ["private.png", "other.png"]] {
+            let listed = jira_attachments(&serde_json::json!({"attachment": [
+                {"id": "1", "filename": names[0]},
+                {"id": "1", "filename": names[1]},
+                {"id": "2", "filename": "public.png"},
+                {"id": "3", "filename": "unknown.png"}
+            ]}));
+            let comment_files = CommentFiles {
+                restricted: vec!["private.png".into()],
+                public: vec!["public.png".into()],
+                ..CommentFiles::default()
+            };
+            let out: Vec<bool> = listed[2..]
+                .iter()
+                .map(|file| in_restricted_comment(file, &listed, &comment_files))
+                .collect();
+            assert_eq!(out, [false, true], "{names:?}");
+        }
+    }
+
+    fn source(name: &str) -> SourceAttachment {
+        SourceAttachment {
+            id: name.into(),
+            filename: name.into(),
+            size: 1,
+            mime_type: None,
+        }
     }
 
     #[test]
