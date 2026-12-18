@@ -12,7 +12,7 @@ Try the migration with one project first. Kanbrix previews the issues and lets y
 
 ## Check what transferred
 
-Jira rich-text descriptions transfer as plain text. Jira preview fetches up to 10,000 issues, subject to the request size limit. For an import you plan to repeat, use the same destination project and keep the original issue keys. Kanbrix uses source IDs to update previous imports in that project.
+Jira Cloud descriptions keep their formatting: headings, lists, task lists, bold, italic, inline code, links, code blocks, tables, quotes, panels and expand sections. Mentions, emoji and status lozenges become text. Images and files embedded in a description are not copied; they show as *[Attachment in Jira]*. Jira Server and Data Center descriptions (wiki markup) are imported as their source text. Jira preview fetches up to 10,000 issues, subject to the request size limit. Imported issues keep their number when the destination project uses the same key as the source: Jira `KEY-340` becomes Kanbrix `KEY-340`, whatever order Jira returns the issues in. Issues whose key belongs to another project, or whose number is already taken in the destination, get the next number after the highest imported one. For an import you plan to repeat, use the same destination project and keep the original issue keys. Kanbrix uses source IDs to update previous imports in that project.
 
 ![Example Kanbrix destination board with Backlog, To Do, In Progress, In Review, and Done columns](screenshots/kanban-board.png)
 

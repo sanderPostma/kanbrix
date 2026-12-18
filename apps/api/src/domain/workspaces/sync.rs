@@ -2,6 +2,7 @@ use crate::common::auth::{verify_workspace_membership, AuthenticatedUser};
 use crate::common::error::AppError;
 use crate::common::outbound::pin_public_destination;
 use crate::common::state::AppState;
+use crate::domain::workspaces::import_numbers::IssueNumbers;
 use axum::{
     extract::{Path, State},
     http::HeaderMap,
@@ -9,7 +10,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -173,29 +174,6 @@ pub async fn preview(
     };
 
     Ok(Json(result))
-}
-
-fn jira_description(value: &Value) -> Option<String> {
-    if let Some(text) = value.as_str() {
-        return Some(text.to_owned());
-    }
-    if let Some(text) = value.get("text").and_then(Value::as_str) {
-        return Some(text.to_owned());
-    }
-    if value.get("type").and_then(Value::as_str) == Some("hardBreak") {
-        return Some("\n".into());
-    }
-    let parts: Vec<_> = value
-        .get("content")?
-        .as_array()?
-        .iter()
-        .filter_map(jira_description)
-        .collect();
-    let separator = match value.get("type").and_then(Value::as_str) {
-        Some("paragraph" | "heading") => "",
-        _ => "\n",
-    };
-    Some(parts.join(separator))
 }
 
 async fn preview_jira(
@@ -409,7 +387,9 @@ async fn preview_jira_with_client(
                 .and_then(Value::as_str)
                 .unwrap_or("Untitled issue")
                 .to_string();
-            let description = fields.get("description").and_then(jira_description);
+            let description = fields
+                .get("description")
+                .and_then(super::jira_adf::adf_to_html);
             let status = fields
                 .pointer("/status/name")
                 .and_then(Value::as_str)
@@ -1084,7 +1064,7 @@ pub async fn import_project(
 
     let mut tx = state.pool.begin().await.map_err(AppError::DatabaseError)?;
 
-    let (project_id, final_key, mut issue_counter): (Uuid, String, i32) = if let Some(pid) =
+    let (project_id, final_key, issue_counter): (Uuid, String, i32) = if let Some(pid) =
         req.target_project_id
     {
         let (id, key, counter, revision, archived) = sqlx::query_as::<_, (Uuid, String, i32, i64, bool)>(
@@ -1205,6 +1185,21 @@ pub async fn import_project(
         .map(|(id, name)| (name.to_ascii_lowercase(), id))
         .collect();
 
+    let taken_numbers: HashSet<i32> =
+        sqlx::query_scalar::<_, i32>("SELECT issue_number FROM issues WHERE project_id = $1")
+            .bind(project_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(AppError::DatabaseError)?
+            .into_iter()
+            .collect();
+    let mut issue_numbers = IssueNumbers::new(
+        &final_key,
+        taken_numbers,
+        issue_counter,
+        req.issues.iter().map(|item| item.external_id.as_str()),
+    );
+
     let mut imported_count = 0usize;
     let mut updated_count = 0usize;
     let mut unknown_source_count = 0usize;
@@ -1278,7 +1273,7 @@ pub async fn import_project(
             .map_err(AppError::DatabaseError)?;
             eid
         } else {
-            issue_counter += 1;
+            let issue_number = issue_numbers.assign(ext_opt);
             let position = ((idx as f64) + 1.0) * 1000.0;
             sqlx::query_scalar::<_, Uuid>(
                 r#"
@@ -1288,7 +1283,7 @@ pub async fn import_project(
                 "#,
             )
             .bind(project_id)
-            .bind(issue_counter)
+            .bind(issue_number)
             .bind(title)
             .bind(&item.description)
             .bind(&norm_type)
@@ -1346,7 +1341,7 @@ pub async fn import_project(
     }
 
     sqlx::query("UPDATE projects SET issue_counter = $1 WHERE id = $2")
-        .bind(issue_counter)
+        .bind(issue_numbers.counter())
         .bind(project_id)
         .execute(&mut *tx)
         .await
@@ -2619,6 +2614,7 @@ pub async fn git_webhook(
     tx.commit().await?;
     Ok(Json(json!({ "linked_issues": linked })))
 }
+
 #[cfg(test)]
 mod sync_tests {
     use super::*;
@@ -2889,6 +2885,9 @@ mod sync_tests {
         server.abort();
         assert_eq!(result.issues.len(), 600);
         assert_eq!(result.issues[599].external_id, "SRC-600");
-        assert_eq!(result.issues[599].description.as_deref(), Some("Details"));
+        assert_eq!(
+            result.issues[599].description.as_deref(),
+            Some("<p>Details</p>")
+        );
     }
 }
