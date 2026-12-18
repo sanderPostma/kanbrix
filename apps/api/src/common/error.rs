@@ -19,6 +19,13 @@ pub struct ErrorDetails {
     pub details: Option<serde_json::Value>,
 }
 
+/// The code of the conflict when a column of the mapping of an import run is gone from the
+/// destination.
+pub const IMPORT_COLUMN_MISSING: &str = "IMPORT_COLUMN_MISSING";
+
+/// The code of the conflict when the destination of an import run was archived.
+pub const IMPORT_PROJECT_ARCHIVED: &str = "IMPORT_PROJECT_ARCHIVED";
+
 #[derive(Error, Debug)]
 pub enum AppError {
     #[error("Authentication service is busy")]
@@ -39,6 +46,14 @@ pub enum AppError {
     #[error("Conflict: {0}")]
     Conflict(String),
 
+    /// A conflict with a code of its own, for a client that tells it from other conflicts.
+    #[error("Conflict: {1}")]
+    CodedConflict(&'static str, String),
+
+    /// The import run was stopped, or the unit that writes lost its claim: nothing is written.
+    #[error("The import was stopped")]
+    ImportStopped,
+
     #[error("Validation failed")]
     ValidationError(String),
 
@@ -47,6 +62,14 @@ pub enum AppError {
 
     #[error("Internal server error")]
     Internal(String),
+
+    /// The import source refused the credentials (HTTP 401 or 403). Its own text is never passed on.
+    #[error("The source rejected the credentials")]
+    SourceCredentials,
+
+    /// The import source timed out, could not be reached or failed (5xx).
+    #[error("The source is unavailable")]
+    SourceUnavailable,
 
     #[error("Password hashing error")]
     PasswordHashError(String),
@@ -95,11 +118,29 @@ impl IntoResponse for AppError {
                     "Invalid issue assignment or project reference".into(),
                 )
             }
+            // Both are 400, as Jira failures are today, so that the web client does
+            // not take them for a Kanbrix sign-out.
+            AppError::SourceCredentials => (
+                StatusCode::BAD_REQUEST,
+                "SOURCE_CREDENTIALS",
+                "The source did not accept the credentials. Check the email, the API token and that the account may browse the project.".into(),
+            ),
+            AppError::SourceUnavailable => (
+                StatusCode::BAD_REQUEST,
+                "SOURCE_UNAVAILABLE",
+                "The source could not be reached or did not answer in time. Try again in a moment.".into(),
+            ),
             AppError::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, "UNAUTHORIZED", msg.clone()),
             AppError::Forbidden(msg) => (StatusCode::FORBIDDEN, "FORBIDDEN", msg.clone()),
             AppError::NotFound(msg) => (StatusCode::NOT_FOUND, "NOT_FOUND", msg.clone()),
             AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, "BAD_REQUEST", msg.clone()),
             AppError::Conflict(msg) => (StatusCode::CONFLICT, "CONFLICT", msg.clone()),
+            AppError::CodedConflict(code, msg) => (StatusCode::CONFLICT, *code, msg.clone()),
+            AppError::ImportStopped => (
+                StatusCode::CONFLICT,
+                "IMPORT_STOPPED",
+                "The import was stopped".into(),
+            ),
             AppError::ValidationError(msg) => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "VALIDATION_ERROR",
@@ -156,5 +197,40 @@ impl IntoResponse for AppError {
         });
 
         (status, body).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    async fn answer(error: AppError) -> (StatusCode, serde_json::Value) {
+        let response = error.into_response();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_conflict_with_a_code_of_its_own_keeps_its_message_and_is_a_409() {
+        for code in [IMPORT_COLUMN_MISSING, IMPORT_PROJECT_ARCHIVED] {
+            let (status, body) = answer(AppError::CodedConflict(code, "Say it.".into())).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(body["error"]["code"], code);
+            assert_eq!(body["error"]["message"], "Say it.");
+        }
+        let (status, body) = answer(AppError::Conflict("Say it.".into())).await;
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (StatusCode::CONFLICT, Some("CONFLICT"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stopped_import_is_a_409_with_its_own_code() {
+        let (status, body) = answer(AppError::ImportStopped).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "IMPORT_STOPPED");
     }
 }
