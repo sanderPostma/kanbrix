@@ -1,12 +1,16 @@
-//! Copies the attachments of a Jira issue into Kanbrix.
+//! Copies the attachments of a Jira issue into Kanbrix and links the embedded
+//! media of its description and comments to them.
 
 use crate::common::auth::AuthenticatedUser;
 use crate::common::error::AppError;
 use crate::common::state::AppState;
-use crate::domain::issues::attachments::{guess_content_type, store_attachment, MAX_BYTES};
+use crate::domain::issues::attachments::{
+    guess_content_type, is_active_content, store_attachment, MAX_BYTES,
+};
+use crate::domain::workspaces::jira_adf;
 use crate::domain::workspaces::jira_content::{
-    ensure_imported_from, jira_get, jira_get_accepting, load_issue_source, read_capped,
-    require_integration_admin, retry_after, transport_error, JiraAuth, JiraFetchError,
+    ensure_imported_from, jira_get, jira_get_accepting, load_issue_source, lock_active_issue,
+    read_capped, require_integration_admin, retry_after, transport_error, JiraAuth, JiraFetchError,
 };
 use crate::domain::workspaces::sync::{approved_jira_url, jira_base, pinned_jira_download_client};
 use axum::{
@@ -330,7 +334,8 @@ pub struct CopyJob<'a> {
     pub max_bytes: usize,
 }
 
-/// Downloads and stores the requested files that are not on the issue yet.
+/// Downloads and stores the requested files that are not on the issue yet, then
+/// links the placeholders in its description and imported comments.
 ///
 /// `download` fetches one Jira attachment by id. A failure to read or store a
 /// single file is reported in `failed` and the next file is tried; a Jira rate
@@ -466,6 +471,7 @@ where
             }
         }
     }
+    relink_placeholders(pool, job.workspace_id, issue_id, job.listed).await?;
     Ok(ImportAttachmentsResponse {
         imported,
         skipped,
@@ -475,7 +481,8 @@ where
 
 /// The name a file is stored under: only the last path component, like an upload,
 /// with control characters replaced and at most the 255 characters the
-/// `attachments.filename` column holds.
+/// `attachments.filename` column holds. Placeholders are still matched by the
+/// name Jira lists.
 fn stored_filename(filename: &str) -> String {
     let cleaned: String = filename
         .rsplit(['/', '\\'])
@@ -509,6 +516,255 @@ fn stored_content_type(filename: &str, served: Option<&str>, listed: Option<&str
         "application/octet-stream".into()
     } else {
         chosen
+    }
+}
+
+/// Rewrites the description and imported comments of the issue so placeholders of
+/// attachments that exist on the issue become links. `attachments` is the issue's
+/// list in the order Jira gave it.
+async fn relink_placeholders(
+    pool: &PgPool,
+    workspace_id: Uuid,
+    issue_id: Uuid,
+    attachments: &[SourceAttachment],
+) -> Result<(), AppError> {
+    let ids: Vec<&str> = attachments.iter().map(|a| a.id.as_str()).collect();
+    let rows: Vec<(String, Uuid, String)> = sqlx::query_as(
+        "SELECT external_id, id, content_type FROM attachments
+         WHERE issue_id = $1 AND external_id = ANY($2)",
+    )
+    .bind(issue_id)
+    .bind(&ids)
+    .fetch_all(pool)
+    .await?;
+    let stored: HashMap<&str, (Uuid, &str)> = rows
+        .iter()
+        .map(|(external, id, content_type)| (external.as_str(), (*id, content_type.as_str())))
+        .collect();
+    if stored.is_empty() {
+        return Ok(());
+    }
+    let files: Vec<ListedFile> = attachments
+        .iter()
+        .map(|a| ListedFile {
+            filename: a.filename.clone(),
+            stored: stored
+                .get(a.id.as_str())
+                .map(|(id, content_type)| StoredFile {
+                    url: format!("/api/v1/issues/{issue_id}/attachments/{id}?inline=true"),
+                    content_type: (*content_type).to_owned(),
+                }),
+        })
+        .collect();
+
+    let mut tx = pool.begin().await?;
+    lock_active_issue(&mut tx, workspace_id, issue_id).await?;
+    let description: Option<String> =
+        sqlx::query_scalar("SELECT description FROM issues WHERE id = $1")
+            .bind(issue_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten();
+    let comments: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, body FROM comments
+         WHERE issue_id = $1 AND external_id IS NOT NULL
+         ORDER BY created_at, id FOR NO KEY UPDATE",
+    )
+    .bind(issue_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    // Description first, then the comments oldest first: the order Jira shows them.
+    let original: Vec<String> = description
+        .iter()
+        .cloned()
+        .chain(comments.iter().map(|(_, body)| body.clone()))
+        .collect();
+    let mut linked = original.clone();
+    link_placeholders(&mut linked, &files);
+    let mut rows = linked.iter().zip(&original);
+    if description.is_some() {
+        let (new, old) = rows.next().expect("description row");
+        if new != old {
+            sqlx::query("UPDATE issues SET description = $2 WHERE id = $1")
+                .bind(issue_id)
+                .bind(new)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    for ((id, _), (new, old)) in comments.iter().zip(rows) {
+        if new != old {
+            sqlx::query("UPDATE comments SET body = $2 WHERE id = $1")
+                .bind(id)
+                .bind(new)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Where a copied attachment can be read and how to show it.
+pub(crate) struct StoredFile {
+    pub url: String,
+    pub content_type: String,
+}
+
+/// One file the Jira issue lists, in Jira's order, and its copy if there is one.
+pub(crate) struct ListedFile {
+    pub filename: String,
+    pub stored: Option<StoredFile>,
+}
+
+/// Replaces the "[Attachment in Jira: name]" placeholders with the stored media.
+///
+/// `bodies` are the description and then the imported comments, in reading order.
+/// `files` is every attachment Jira lists, in Jira's order, whether or not it was
+/// copied.
+///
+/// A filename with a single file links every placeholder of that name, in all
+/// bodies: Jira often shows the same file in the description and again in a
+/// comment. When several files share a name, the n-th placeholder of that name
+/// in reading order belongs to the n-th file of that name. A file that was not
+/// copied leaves its placeholder as text for a later run. Links made by an
+/// earlier run count as used slots, so the placeholders never shift, and a file
+/// already linked somewhere is not linked again. Placeholders beyond the number
+/// of files stay as text. Images and videos are embedded; other types become a
+/// link.
+///
+/// A file that Jira renamed because its name was taken counts under its original
+/// name; a placeholder with the new name is unique and links that file directly.
+///
+/// Such an exact-name placeholder belongs to its own file and is linked first. A
+/// renamed file that has one in the text, or a link made for it earlier, is
+/// claimed by it: it takes no slot of the shared original name, whether or not
+/// the file was copied, so the order in which the files arrive does not change
+/// where any of them ends up.
+pub(crate) fn link_placeholders(bodies: &mut [String], files: &[ListedFile]) {
+    let names: Vec<String> = files
+        .iter()
+        .map(|file| original_filename(&file.filename))
+        .collect();
+    let claimed: Vec<bool> = files
+        .iter()
+        .zip(&names)
+        .map(|(file, name)| {
+            file.filename != *name
+                && bodies.iter().any(|body| {
+                    body.contains(&jira_adf::attachment_placeholder(&file.filename))
+                        || file
+                            .stored
+                            .as_ref()
+                            .is_some_and(|stored| body.contains(&stored.url))
+                })
+        })
+        .collect();
+    for (file, name) in files.iter().zip(&names) {
+        if file.filename != *name {
+            link_everywhere(bodies, &file.filename, file);
+        }
+    }
+    let mut done: HashSet<&str> = HashSet::new();
+    for name in &names {
+        if !done.insert(name) {
+            continue;
+        }
+        let group: Vec<usize> = (0..files.len()).filter(|&i| names[i] == *name).collect();
+        match group.as_slice() {
+            [only] => link_everywhere(bodies, name, &files[*only]),
+            _ => {
+                let takers: Vec<&ListedFile> = group
+                    .iter()
+                    .filter(|&&i| !claimed[i])
+                    .map(|&i| &files[i])
+                    .collect();
+                link_shared_name(bodies, &jira_adf::attachment_placeholder(name), &takers);
+            }
+        }
+    }
+}
+
+/// Links every placeholder with this name to the file, if it was copied.
+fn link_everywhere(bodies: &mut [String], name: &str, file: &ListedFile) {
+    if let Some(stored) = &file.stored {
+        let placeholder = jira_adf::attachment_placeholder(name);
+        let element = media_element(&file.filename, stored);
+        for body in bodies.iter_mut() {
+            *body = body.replace(&placeholder, &element);
+        }
+    }
+}
+
+/// The name a file had when it was added. When an issue already has a file of that
+/// name, Jira stores the new one as `name (uuid).ext`, while the text that embeds it
+/// keeps `name.ext`.
+pub(crate) fn original_filename(filename: &str) -> String {
+    let (stem, extension) = match filename.rfind('.') {
+        Some(dot) if !filename[dot..].contains(')') => filename.split_at(dot),
+        _ => (filename, ""),
+    };
+    let original = stem
+        .strip_suffix(')')
+        .and_then(|rest| rest.rsplit_once(" ("))
+        .filter(|(name, id)| !name.is_empty() && id.len() == 36 && Uuid::try_parse(id).is_ok());
+    match original {
+        Some((name, _)) => format!("{name}{extension}"),
+        None => filename.to_owned(),
+    }
+}
+
+/// Gives the n-th placeholder of a filename several files share to the n-th file.
+fn link_shared_name(bodies: &mut [String], placeholder: &str, same: &[&ListedFile]) {
+    // Every placeholder and every link already made for one of the files, as
+    // (body, offset, is a placeholder), in reading order.
+    let urls: Vec<&str> = same
+        .iter()
+        .filter_map(|file| file.stored.as_ref().map(|stored| stored.url.as_str()))
+        .collect();
+    let mut slots: Vec<(usize, usize, bool)> = Vec::new();
+    for (index, body) in bodies.iter().enumerate() {
+        slots.extend(
+            body.match_indices(placeholder)
+                .map(|(at, _)| (index, at, true)),
+        );
+        for url in &urls {
+            slots.extend(body.match_indices(url).map(|(at, _)| (index, at, false)));
+        }
+    }
+    slots.sort_unstable();
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for (position, (index, at, is_placeholder)) in slots.into_iter().enumerate() {
+        let Some(file) = same.get(position) else {
+            break;
+        };
+        let Some(stored) = file.stored.as_ref().filter(|_| is_placeholder) else {
+            continue;
+        };
+        if bodies.iter().any(|body| body.contains(&stored.url)) {
+            continue;
+        }
+        edits.push((index, at, media_element(&file.filename, stored)));
+    }
+    // Later offsets first, so earlier ones stay valid.
+    for (index, at, element) in edits.into_iter().rev() {
+        bodies[index].replace_range(at..at + placeholder.len(), &element);
+    }
+}
+
+fn media_element(filename: &str, stored: &StoredFile) -> String {
+    let url = &stored.url;
+    let name = jira_adf::escape_html(filename);
+    let kind = stored.content_type.to_ascii_lowercase();
+    if is_active_content(&kind) {
+        // Served as a download, never inline, so it cannot be an image.
+        format!("<a href=\"{url}\">{name}</a>")
+    } else if kind.starts_with("video/") {
+        format!("<video controls src=\"{url}\"></video>")
+    } else if kind.starts_with("image/") {
+        format!("<img src=\"{url}\" alt=\"{name}\">")
+    } else {
+        format!("<a href=\"{url}\">{name}</a>")
     }
 }
 
@@ -710,6 +966,96 @@ mod tests {
         assert!(matches!(err, JiraFetchError::Http(400, _)));
     }
 
+    fn link(name: &str, url: &str, content_type: &str) -> ListedFile {
+        ListedFile {
+            filename: name.into(),
+            stored: Some(StoredFile {
+                url: url.into(),
+                content_type: content_type.into(),
+            }),
+        }
+    }
+
+    /// A file Jira lists that was not copied.
+    fn missing(name: &str) -> ListedFile {
+        ListedFile {
+            filename: name.into(),
+            stored: None,
+        }
+    }
+
+    fn link_one(html: &str, files: &[ListedFile]) -> String {
+        let mut bodies = [html.to_owned()];
+        link_placeholders(&mut bodies, files);
+        let [body] = bodies;
+        body
+    }
+
+    #[test]
+    fn link_placeholders_embeds_images_videos_and_links() {
+        let html = format!(
+            "<p>{}</p><p>{}</p><p>{}</p><p>{}</p>",
+            jira_adf::attachment_placeholder("a.png"),
+            jira_adf::attachment_placeholder("clip.mp4"),
+            jira_adf::attachment_placeholder("spec.pdf"),
+            jira_adf::attachment_placeholder("gone.png"),
+        );
+        let out = link_one(
+            &html,
+            &[
+                link("a.png", "/u/1?inline=true", "image/png"),
+                link("clip.mp4", "/u/2?inline=true", "video/mp4"),
+                link("spec.pdf", "/u/3?inline=true", "application/pdf"),
+            ],
+        );
+        assert_eq!(
+            out,
+            format!(
+                "<p><img src=\"/u/1?inline=true\" alt=\"a.png\"></p>\
+                 <p><video controls src=\"/u/2?inline=true\"></video></p>\
+                 <p><a href=\"/u/3?inline=true\">spec.pdf</a></p>\
+                 <p>{}</p>",
+                jira_adf::attachment_placeholder("gone.png")
+            )
+        );
+    }
+
+    #[test]
+    fn link_placeholders_replaces_in_order_for_duplicate_filenames() {
+        let ph = jira_adf::attachment_placeholder("shot.png");
+        let html = format!("<p>{ph}</p><p>{ph}</p><p>{ph}</p>");
+        let out = link_one(
+            &html,
+            &[
+                link("shot.png", "/u/1", "image/png"),
+                link("shot.png", "/u/2", "image/png"),
+            ],
+        );
+        assert_eq!(
+            out,
+            format!(
+                "<p><img src=\"/u/1\" alt=\"shot.png\"></p>\
+                 <p><img src=\"/u/2\" alt=\"shot.png\"></p><p>{ph}</p>"
+            )
+        );
+    }
+
+    #[test]
+    fn link_placeholders_handles_filenames_with_special_characters() {
+        let name = "Q&A <draft> \"v2\" $1.png";
+        let html = format!("<p>{}</p>", jira_adf::attachment_placeholder(name));
+        let out = link_one(&html, &[link(name, "/u/1", "image/png")]);
+        assert_eq!(
+            out,
+            "<p><img src=\"/u/1\" alt=\"Q&amp;A &lt;draft&gt; &quot;v2&quot; $1.png\"></p>"
+        );
+        let out = link_one(&html, &[link(name, "/u/1", "application/zip")]);
+        assert_eq!(
+            out,
+            "<p><a href=\"/u/1\">Q&amp;A &lt;draft&gt; &quot;v2&quot; $1.png</a></p>"
+        );
+    }
+
     #[tokio::test]
     async fn download_attachment_tolerates_slow_chunks_but_not_a_stall() {
         use std::time::Duration;
@@ -770,6 +1116,100 @@ mod tests {
         ));
     }
 
+    const RENAMED: &str = "clip 1 (6d48d3a4-96aa-455b-a9e4-7a4fa2f8326c).mp4";
+
+    #[test]
+    fn a_file_jira_renamed_is_linked_by_its_original_name() {
+        // Jira adds a UUID when the name is taken, but the text keeps the original name.
+        let original = jira_adf::attachment_placeholder("clip 1.mp4");
+        let full = jira_adf::attachment_placeholder(RENAMED);
+        let video = "<video controls src=\"/u/1\"></video>";
+        let files = [link(RENAMED, "/u/1", "video/mp4")];
+        assert_eq!(link_one(&original, &files), video);
+        assert_eq!(link_one(&full, &files), video);
+    }
+
+    #[test]
+    fn a_renamed_file_shares_the_name_with_the_file_it_collided_with() {
+        let ph = jira_adf::attachment_placeholder("clip 1.mp4");
+        let out = link_one(
+            &format!("{ph}{ph}"),
+            &[
+                link("clip 1.mp4", "/u/1", "video/mp4"),
+                link(RENAMED, "/u/2", "video/mp4"),
+            ],
+        );
+        assert_eq!(
+            out,
+            "<video controls src=\"/u/1\"></video><video controls src=\"/u/2\"></video>"
+        );
+    }
+
+    #[test]
+    fn exact_name_placeholders_take_no_slot_of_the_shared_name() {
+        let original = jira_adf::attachment_placeholder("clip 1.mp4");
+        let exact = jira_adf::attachment_placeholder(RENAMED);
+        let a = |stored: bool| {
+            if stored {
+                link("clip 1.mp4", "/u/1", "video/mp4")
+            } else {
+                missing("clip 1.mp4")
+            }
+        };
+        let b = |stored: bool| {
+            if stored {
+                link(RENAMED, "/u/2", "video/mp4")
+            } else {
+                missing(RENAMED)
+            }
+        };
+        let video = |n: u8| format!("<video controls src=\"/u/{n}\"></video>");
+        for exact_first in [true, false] {
+            let text = if exact_first {
+                format!("{exact}{original}")
+            } else {
+                format!("{original}{exact}")
+            };
+            let want = if exact_first {
+                format!("{}{}", video(2), video(1))
+            } else {
+                format!("{}{}", video(1), video(2))
+            };
+            // Both succeed at once, either succeeds first, or the other fails
+            // every time before it finally arrives: the result is the same.
+            assert_eq!(link_one(&text, &[a(true), b(true)]), want);
+            let mut bodies = [text.clone()];
+            link_placeholders(&mut bodies, &[a(false), b(true)]);
+            link_placeholders(&mut bodies, &[a(true), b(true)]);
+            assert_eq!(bodies[0], want, "A arrives second");
+            let mut bodies = [text.clone()];
+            link_placeholders(&mut bodies, &[a(true), b(false)]);
+            link_placeholders(&mut bodies, &[a(true), b(true)]);
+            assert_eq!(bodies[0], want, "B arrives second");
+        }
+    }
+
+    #[test]
+    fn an_svg_or_other_active_content_becomes_a_link_not_an_image() {
+        let file = |content_type: &str| StoredFile {
+            url: "/u/1?inline=true".into(),
+            content_type: content_type.into(),
+        };
+        for kind in [
+            "image/svg+xml",
+            "IMAGE/SVG+XML; charset=utf-8",
+            "text/html",
+            "application/xml",
+        ] {
+            assert_eq!(
+                media_element("d<1>.svg", &file(kind)),
+                "<a href=\"/u/1?inline=true\">d&lt;1&gt;.svg</a>",
+                "{kind}"
+            );
+        }
+        assert!(media_element("a.png", &file("image/png")).starts_with("<img "));
+    }
+
     #[test]
     fn a_preview_entry_without_a_filename_is_kept_under_a_name_made_from_its_id() {
         let fields = serde_json::json!({"attachment": [
@@ -820,6 +1260,87 @@ mod tests {
                 ("missing:4", "a file without a name", 9),
                 ("13", "b.png", 0)
             ]
+        );
+    }
+
+    #[test]
+    fn only_a_uuid_in_brackets_counts_as_a_jira_rename() {
+        assert_eq!(original_filename(RENAMED), "clip 1.mp4");
+        assert_eq!(
+            original_filename("notes (6D48D3A4-96AA-455B-A9E4-7A4FA2F8326C)"),
+            "notes"
+        );
+        for name in [
+            "clip (1).mp4",
+            "clip (6d48d3a4).mp4",
+            "clip(6d48d3a4-96aa-455b-a9e4-7a4fa2f8326c).mp4",
+            " (6d48d3a4-96aa-455b-a9e4-7a4fa2f8326c).mp4",
+            "é (6d48d3a496aa455ba9e47a4fa2f8326c).mp4",
+            "plain.png",
+            "",
+        ] {
+            assert_eq!(original_filename(name), name);
+        }
+    }
+
+    #[test]
+    fn link_placeholders_uses_one_cursor_across_description_and_comments() {
+        let ph = jira_adf::attachment_placeholder("shot.png");
+        let mut bodies = [
+            format!("<p>{ph}</p>"),
+            format!("<p>{ph}</p><p>{ph}</p>"),
+            "<p>none</p>".to_owned(),
+        ];
+        link_placeholders(
+            &mut bodies,
+            &[
+                link("shot.png", "/u/1", "image/png"),
+                link("shot.png", "/u/2", "image/png"),
+            ],
+        );
+        assert_eq!(bodies[0], "<p><img src=\"/u/1\" alt=\"shot.png\"></p>");
+        assert_eq!(
+            bodies[1],
+            format!("<p><img src=\"/u/2\" alt=\"shot.png\"></p><p>{ph}</p>")
+        );
+        assert_eq!(bodies[2], "<p>none</p>");
+    }
+
+    #[test]
+    fn link_placeholders_links_a_unique_filename_everywhere() {
+        let ph = jira_adf::attachment_placeholder("a.png");
+        let mut bodies = [format!("<p>{ph}</p>"), format!("<p>{ph}</p><p>{ph}</p>")];
+        link_placeholders(&mut bodies, &[link("a.png", "/u/1", "image/png")]);
+        let img = "<p><img src=\"/u/1\" alt=\"a.png\"></p>";
+        assert_eq!(bodies[0], img);
+        assert_eq!(bodies[1], format!("{img}{img}"));
+    }
+
+    #[test]
+    fn a_missing_file_keeps_its_placeholder_and_later_ones_keep_their_place() {
+        let ph = jira_adf::attachment_placeholder("shot.png");
+        let mut bodies = [format!("<p>{ph}</p><p>{ph}</p>")];
+        link_placeholders(
+            &mut bodies,
+            &[missing("shot.png"), link("shot.png", "/u/2", "image/png")],
+        );
+        assert_eq!(
+            bodies[0],
+            format!("<p>{ph}</p><p><img src=\"/u/2\" alt=\"shot.png\"></p>")
+        );
+        // The later run: the first file is there now and takes the first slot,
+        // the second file's link counts as its used slot.
+        link_placeholders(
+            &mut bodies,
+            &[
+                link("shot.png", "/u/1", "image/png"),
+                link("shot.png", "/u/2", "image/png"),
+            ],
+        );
+        assert_eq!(
+            bodies[0],
+            "<p><img src=\"/u/1\" alt=\"shot.png\"></p>\
+             <p><img src=\"/u/2\" alt=\"shot.png\"></p>"
         );
     }
 
@@ -885,6 +1406,44 @@ mod tests {
     }
 
     #[test]
+    fn links_made_as_video_or_file_links_also_count_as_used_slots() {
+        let ph = jira_adf::attachment_placeholder("clip.mp4");
+        let mut bodies = [
+            "<p><video controls src=\"/u/1\"></video></p>".to_owned(),
+            format!("<p>{ph}</p>"),
+        ];
+        link_placeholders(
+            &mut bodies,
+            &[
+                link("clip.mp4", "/u/1", "video/mp4"),
+                link("clip.mp4", "/u/2", "video/mp4"),
+            ],
+        );
+        assert_eq!(bodies[0], "<p><video controls src=\"/u/1\"></video></p>");
+        assert_eq!(bodies[1], "<p><video controls src=\"/u/2\"></video></p>");
+    }
+
+    #[test]
+    fn placeholders_beyond_the_number_of_same_named_files_stay_text() {
+        let ph = jira_adf::attachment_placeholder("shot.png");
+        let mut bodies = [format!("<p>{ph}</p><p>{ph}</p><p>{ph}</p>")];
+        link_placeholders(
+            &mut bodies,
+            &[
+                link("shot.png", "/u/1", "image/png"),
+                link("shot.png", "/u/2", "image/png"),
+            ],
+        );
+        assert_eq!(
+            bodies[0],
+            format!(
+                "<p><img src=\"/u/1\" alt=\"shot.png\"></p>\
+                 <p><img src=\"/u/2\" alt=\"shot.png\"></p><p>{ph}</p>"
+            )
+        );
+    }
+
+    #[test]
     fn a_generated_id_is_a_problem_and_never_a_valid_id() {
         assert_eq!(
             listing_problem("missing:3"),
@@ -907,6 +1466,24 @@ mod tests {
         assert!(!is_partial(2, 4));
         assert!(!is_partial(0, 0));
         assert!(!is_partial(-1, 0));
+    }
+
+    #[test]
+    fn a_file_linked_out_of_order_by_an_earlier_version_is_not_linked_again() {
+        // File 2 once took the first placeholder. Its link counts as slot 1 and
+        // stays; file 2 is not handed the second slot as well, and no guess is
+        // made for file 1.
+        let ph = jira_adf::attachment_placeholder("shot.png");
+        let before = format!("<img src=\"/u/2\" alt=\"shot.png\"><p>{ph}</p>");
+        let mut bodies = [before.clone()];
+        link_placeholders(
+            &mut bodies,
+            &[
+                link("shot.png", "/u/1", "image/png"),
+                link("shot.png", "/u/2", "image/png"),
+            ],
+        );
+        assert_eq!(bodies[0], before);
     }
 
     #[test]

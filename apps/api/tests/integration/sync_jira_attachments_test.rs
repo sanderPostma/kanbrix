@@ -1,6 +1,6 @@
 use super::support::{
-    approve_sites, cleanup, fixture, json_request, mark_imported, test_pool, test_router, Fixture,
-    ScratchStorage,
+    approve_sites, cleanup, fixture, json_request, mark_imported, test_pool, test_router,
+    wait_until_blocked_by, Fixture, ScratchStorage,
 };
 use axum::http::{Method, StatusCode};
 use kanbrix_api::common::error::AppError;
@@ -20,6 +20,28 @@ fn source(id: &str, filename: &str, size: i64) -> SourceAttachment {
         size,
         mime_type: None,
     }
+}
+
+async fn insert_comment(pool: &PgPool, fx: &Fixture, external_id: Option<&str>, body: &str) {
+    sqlx::query("INSERT INTO comments(issue_id, author_id, body, external_id) VALUES($1,$2,$3,$4)")
+        .bind(fx.issue_id)
+        .bind(fx.user_id)
+        .bind(body)
+        .bind(external_id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn comment_body(pool: &PgPool, fx: &Fixture, external_id: Option<&str>) -> String {
+    sqlx::query_scalar(
+        "SELECT body FROM comments WHERE issue_id=$1 AND external_id IS NOT DISTINCT FROM $2",
+    )
+    .bind(fx.issue_id)
+    .bind(external_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
 }
 
 async fn description(pool: &PgPool, fx: &Fixture) -> String {
@@ -78,11 +100,27 @@ fn ok_file(content: &'static [u8], content_type: Option<&str>) -> Download {
 }
 
 #[tokio::test]
-async fn attachments_are_stored_once() {
+async fn attachments_are_stored_once_and_linked() {
     let _storage = ScratchStorage::new().await;
     let pool = test_pool().await;
     let fx = fixture(&pool, "Owner").await;
     let special = "Q&A <1>.png";
+    let placeholder = |name: &str| format!("<p>{}</p>", attachment_placeholder(name));
+    sqlx::query("UPDATE issues SET description=$2 WHERE id=$1")
+        .bind(fx.issue_id)
+        .bind(format!(
+            "{}{}{}{}",
+            placeholder("a.png"),
+            placeholder("spec.pdf"),
+            placeholder(special),
+            placeholder("unknown.png")
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+    insert_comment(&pool, &fx, Some("1"), &placeholder("a.png")).await;
+    insert_comment(&pool, &fx, None, &placeholder("a.png")).await;
+
     let attachments = vec![
         source("10", "a.png", 3),
         source("11", "spec.pdf", 3),
@@ -127,6 +165,29 @@ async fn attachments_are_stored_once() {
     assert_eq!(stored[2].2, "image/png");
     assert_eq!(stored[0].3, 3);
 
+    let url = |i: usize| {
+        format!(
+            "/api/v1/issues/{}/attachments/{}?inline=true",
+            fx.issue_id, stored[i].0
+        )
+    };
+    let expected_description = format!(
+        "<p><img src=\"{}\" alt=\"a.png\"></p>\
+         <p><a href=\"{}\">spec.pdf</a></p>\
+         <p><img src=\"{}\" alt=\"Q&amp;A &lt;1&gt;.png\"></p>{}",
+        url(0),
+        url(1),
+        url(2),
+        placeholder("unknown.png")
+    );
+    assert_eq!(description(&pool, &fx).await, expected_description);
+    assert_eq!(
+        comment_body(&pool, &fx, Some("1")).await,
+        format!("<p><img src=\"{}\" alt=\"a.png\"></p>", url(0))
+    );
+    // Comments written in Kanbrix are not touched.
+    assert_eq!(comment_body(&pool, &fx, None).await, placeholder("a.png"));
+
     // A second run copies nothing and changes nothing.
     let never = |_: String| async { panic!("already copied files must not be downloaded") };
     let second = copy_attachments_of_issue(
@@ -144,6 +205,7 @@ async fn attachments_are_stored_once() {
         (second.imported, second.skipped, second.failed.len()),
         (0, 4, 0)
     );
+    assert_eq!(description(&pool, &fx).await, expected_description);
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM attachments WHERE issue_id=$1")
         .bind(fx.issue_id)
         .fetch_one(&pool)
@@ -151,6 +213,68 @@ async fn attachments_are_stored_once() {
         .unwrap();
     assert_eq!(count, 4);
 
+    // A placeholder left over from an earlier run is linked on a re-run.
+    insert_comment(&pool, &fx, Some("2"), &placeholder("c.png")).await;
+    let third = copy_attachments_of_issue(
+        &pool,
+        fx.issue_id,
+        fx.user_id,
+        &attachments,
+        &[],
+        1024,
+        never,
+    )
+    .await
+    .unwrap();
+    assert_eq!(third.skipped, 4);
+    assert_eq!(
+        comment_body(&pool, &fx, Some("2")).await,
+        format!("<p><img src=\"{}\" alt=\"c.png\"></p>", url(3))
+    );
+    cleanup(&pool, &[fx]).await;
+}
+
+#[tokio::test]
+async fn duplicate_filenames_are_linked_in_order() {
+    let _storage = ScratchStorage::new().await;
+    let pool = test_pool().await;
+    let fx = fixture(&pool, "Owner").await;
+    let ph = attachment_placeholder("shot.png");
+    sqlx::query("UPDATE issues SET description=$2 WHERE id=$1")
+        .bind(fx.issue_id)
+        .bind(format!("<p>{ph}</p><p>{ph}</p>"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let attachments = vec![source("1", "shot.png", 1), source("2", "shot.png", 1)];
+    let result = copy_attachments_of_issue(
+        &pool,
+        fx.issue_id,
+        fx.user_id,
+        &attachments,
+        &[],
+        1024,
+        |_: String| async { ok_file(b"x", Some("image/png")) },
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.imported, 2);
+    let ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM attachments WHERE issue_id=$1 ORDER BY external_id")
+            .bind(fx.issue_id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let img = |id: Uuid| {
+        format!(
+            "<p><img src=\"/api/v1/issues/{}/attachments/{id}?inline=true\" alt=\"shot.png\"></p>",
+            fx.issue_id
+        )
+    };
+    assert_eq!(
+        description(&pool, &fx).await,
+        format!("{}{}", img(ids[0]), img(ids[1]))
+    );
     cleanup(&pool, &[fx]).await;
 }
 
@@ -383,6 +507,277 @@ async fn attachment_route_accepts_an_issue_imported_from_that_site_under_any_key
     cleanup(&pool, &[fx]).await;
 }
 
+async fn attachment_ids(pool: &PgPool, fx: &Fixture) -> Vec<Uuid> {
+    sqlx::query_scalar("SELECT id FROM attachments WHERE issue_id=$1 ORDER BY external_id")
+        .bind(fx.issue_id)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+fn img(fx: &Fixture, id: Uuid) -> String {
+    format!(
+        "<img src=\"/api/v1/issues/{}/attachments/{id}?inline=true\" alt=\"shot.png\">",
+        fx.issue_id
+    )
+}
+
+#[tokio::test]
+async fn duplicate_filenames_are_shared_out_across_description_and_comments() {
+    let _storage = ScratchStorage::new().await;
+    let pool = test_pool().await;
+    let fx = fixture(&pool, "Owner").await;
+    let ph = format!("<p>{}</p>", attachment_placeholder("shot.png"));
+    sqlx::query("UPDATE issues SET description=$2 WHERE id=$1")
+        .bind(fx.issue_id)
+        .bind(&ph)
+        .execute(&pool)
+        .await
+        .unwrap();
+    insert_comment(&pool, &fx, Some("1"), &ph).await;
+    let attachments = vec![source("1", "shot.png", 1), source("2", "shot.png", 1)];
+    let result = copy_attachments_of_issue(
+        &pool,
+        fx.issue_id,
+        fx.user_id,
+        &attachments,
+        &[],
+        1024,
+        |_: String| async { ok_file(b"x", Some("image/png")) },
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.imported, 2);
+    let ids = attachment_ids(&pool, &fx).await;
+    assert_eq!(
+        description(&pool, &fx).await,
+        format!("<p>{}</p>", img(&fx, ids[0]))
+    );
+    assert_eq!(
+        comment_body(&pool, &fx, Some("1")).await,
+        format!("<p>{}</p>", img(&fx, ids[1]))
+    );
+    cleanup(&pool, &[fx]).await;
+}
+
+#[tokio::test]
+async fn rerun_after_a_partial_failure_does_not_link_a_file_twice() {
+    let _storage = ScratchStorage::new().await;
+    let pool = test_pool().await;
+    let fx = fixture(&pool, "Owner").await;
+    let ph = format!("<p>{}</p>", attachment_placeholder("shot.png"));
+    sqlx::query("UPDATE issues SET description=$2 WHERE id=$1")
+        .bind(fx.issue_id)
+        .bind(format!("{ph}{ph}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let attachments = vec![source("1", "shot.png", 1), source("2", "shot.png", 1)];
+    let first = copy_attachments_of_issue(
+        &pool,
+        fx.issue_id,
+        fx.user_id,
+        &attachments,
+        &[],
+        1024,
+        |id: String| async move {
+            if id == "1" {
+                Err(JiraFetchError::Http(404, "gone".into()))
+            } else {
+                ok_file(b"x", Some("image/png"))
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!((first.imported, first.failed.len()), (1, 1));
+    let second = copy_attachments_of_issue(
+        &pool,
+        fx.issue_id,
+        fx.user_id,
+        &attachments,
+        &[],
+        1024,
+        |_: String| async { ok_file(b"x", Some("image/png")) },
+    )
+    .await
+    .unwrap();
+    assert_eq!((second.imported, second.skipped), (1, 1));
+    let ids = attachment_ids(&pool, &fx).await;
+    let text = description(&pool, &fx).await;
+    // Each file is linked exactly once and no placeholder is left.
+    for id in &ids {
+        assert_eq!(text.matches(&img(&fx, *id)).count(), 1, "{text}");
+    }
+    assert!(!text.contains("Attachment in Jira"), "{text}");
+    cleanup(&pool, &[fx]).await;
+}
+
+#[tokio::test]
+async fn same_named_files_copied_one_per_call_each_get_their_own_placeholder() {
+    let _storage = ScratchStorage::new().await;
+    let pool = test_pool().await;
+    let fx = fixture(&pool, "Owner").await;
+    let ph = format!("<p>{}</p>", attachment_placeholder("shot.png"));
+    sqlx::query("UPDATE issues SET description=$2 WHERE id=$1")
+        .bind(fx.issue_id)
+        .bind(&ph)
+        .execute(&pool)
+        .await
+        .unwrap();
+    insert_comment(&pool, &fx, Some("1"), &ph).await;
+    let all = vec![source("1", "shot.png", 1), source("2", "shot.png", 1)];
+    for file in &all {
+        let result = copy_attachments_of_issue(
+            &pool,
+            fx.issue_id,
+            fx.user_id,
+            std::slice::from_ref(file),
+            &all,
+            1024,
+            |_: String| async { ok_file(b"x", Some("image/png")) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.imported, 1);
+    }
+    let ids = attachment_ids(&pool, &fx).await;
+    assert_eq!(
+        description(&pool, &fx).await,
+        format!("<p>{}</p>", img(&fx, ids[0]))
+    );
+    assert_eq!(
+        comment_body(&pool, &fx, Some("1")).await,
+        format!("<p>{}</p>", img(&fx, ids[1]))
+    );
+    cleanup(&pool, &[fx]).await;
+}
+
+/// Copies `files` for the fixture's issue; those named in `missing` are gone from Jira.
+async fn copy_listed(pool: &PgPool, fx: &Fixture, files: &[SourceAttachment], missing: &[&str]) {
+    let missing: Vec<String> = missing.iter().map(|id| id.to_string()).collect();
+    copy_attachments_of_issue(
+        pool,
+        fx.issue_id,
+        fx.user_id,
+        files,
+        &[],
+        1024,
+        move |id: String| {
+            let gone = missing.contains(&id);
+            async move {
+                if gone {
+                    Err(JiraFetchError::Http(404, String::new()))
+                } else {
+                    ok_file(b"x", Some("image/png"))
+                }
+            }
+        },
+    )
+    .await
+    .unwrap();
+}
+
+/// A description and one imported comment, each with one `shot.png` placeholder.
+async fn set_bodies(pool: &PgPool, fx: &Fixture, comment_exists: bool) -> String {
+    let ph = format!("<p>{}</p>", attachment_placeholder("shot.png"));
+    sqlx::query("UPDATE issues SET description=$2 WHERE id=$1")
+        .bind(fx.issue_id)
+        .bind(&ph)
+        .execute(pool)
+        .await
+        .unwrap();
+    if comment_exists {
+        sqlx::query("UPDATE comments SET body=$2 WHERE issue_id=$1 AND external_id='1'")
+            .bind(fx.issue_id)
+            .bind(&ph)
+            .execute(pool)
+            .await
+            .unwrap();
+    } else {
+        insert_comment(pool, fx, Some("1"), &ph).await;
+    }
+    ph
+}
+
+async fn stored_id(pool: &PgPool, fx: &Fixture, external_id: &str) -> Uuid {
+    sqlx::query_scalar("SELECT id FROM attachments WHERE issue_id=$1 AND external_id=$2")
+        .bind(fx.issue_id)
+        .bind(external_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_failed_same_named_file_keeps_its_placeholder_until_a_later_run() {
+    let _storage = ScratchStorage::new().await;
+    let pool = test_pool().await;
+    let fx = fixture(&pool, "Owner").await;
+    let ph = set_bodies(&pool, &fx, false).await;
+    let files = vec![source("1", "shot.png", 1), source("2", "shot.png", 1)];
+
+    // The first file fails: the second belongs to the second placeholder, and
+    // the first placeholder stays as text.
+    copy_listed(&pool, &fx, &files, &["1"]).await;
+    let second = stored_id(&pool, &fx, "2").await;
+    assert_eq!(description(&pool, &fx).await, ph);
+    assert_eq!(
+        comment_body(&pool, &fx, Some("1")).await,
+        format!("<p>{}</p>", img(&fx, second))
+    );
+
+    // A later run stores the first file, which fills the first placeholder; the
+    // second file's link counts as its used slot and is not touched.
+    copy_listed(&pool, &fx, &files, &[]).await;
+    let first = stored_id(&pool, &fx, "1").await;
+    assert_eq!(
+        description(&pool, &fx).await,
+        format!("<p>{}</p>", img(&fx, first))
+    );
+    assert_eq!(
+        comment_body(&pool, &fx, Some("1")).await,
+        format!("<p>{}</p>", img(&fx, second))
+    );
+    cleanup(&pool, &[fx]).await;
+}
+
+#[tokio::test]
+async fn same_named_files_keep_their_place_after_the_bodies_are_imported_again() {
+    let _storage = ScratchStorage::new().await;
+    let pool = test_pool().await;
+    let fx = fixture(&pool, "Owner").await;
+    let ph = set_bodies(&pool, &fx, false).await;
+    let files = vec![source("1", "shot.png", 1), source("2", "shot.png", 1)];
+    copy_listed(&pool, &fx, &files, &["1"]).await;
+    let second = stored_id(&pool, &fx, "2").await;
+
+    // Importing again resets both bodies to their placeholders. With the first
+    // file still missing, only the second placeholder may be filled.
+    set_bodies(&pool, &fx, true).await;
+    copy_listed(&pool, &fx, &files, &["1"]).await;
+    assert_eq!(description(&pool, &fx).await, ph);
+    assert_eq!(
+        comment_body(&pool, &fx, Some("1")).await,
+        format!("<p>{}</p>", img(&fx, second))
+    );
+
+    // Once the first file is stored, a run after another re-import places both.
+    copy_listed(&pool, &fx, &files, &[]).await;
+    let first = stored_id(&pool, &fx, "1").await;
+    set_bodies(&pool, &fx, true).await;
+    copy_listed(&pool, &fx, &files, &[]).await;
+    assert_eq!(
+        description(&pool, &fx).await,
+        format!("<p>{}</p>", img(&fx, first))
+    );
+    assert_eq!(
+        comment_body(&pool, &fx, Some("1")).await,
+        format!("<p>{}</p>", img(&fx, second))
+    );
+    cleanup(&pool, &[fx]).await;
+}
+
 #[tokio::test]
 async fn a_requested_file_that_is_not_on_the_issues_list_is_refused() {
     let _storage = ScratchStorage::new().await;
@@ -427,6 +822,37 @@ async fn a_requested_file_that_is_not_on_the_issues_list_is_refused() {
     assert_eq!(
         stored,
         [("shot.png".to_string(), 1, "image/png".to_string())]
+    );
+    cleanup(&pool, &[fx]).await;
+}
+
+#[tokio::test]
+async fn a_path_in_the_jira_filename_is_not_stored_but_still_matches_the_placeholder() {
+    let _storage = ScratchStorage::new().await;
+    let pool = test_pool().await;
+    let fx = fixture(&pool, "Owner").await;
+    let name = "docs/images/shot.png";
+    sqlx::query("UPDATE issues SET description=$2 WHERE id=$1")
+        .bind(fx.issue_id)
+        .bind(format!("<p>{}</p>", attachment_placeholder(name)))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let files = vec![source("1", name, 1)];
+    copy_listed(&pool, &fx, &files, &[]).await;
+    let stored: String = sqlx::query_scalar("SELECT filename FROM attachments WHERE issue_id=$1")
+        .bind(fx.issue_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, "shot.png");
+    let id = stored_id(&pool, &fx, "1").await;
+    assert_eq!(
+        description(&pool, &fx).await,
+        format!(
+            "<p><img src=\"/api/v1/issues/{}/attachments/{id}?inline=true\" alt=\"{name}\"></p>",
+            fx.issue_id
+        )
     );
     cleanup(&pool, &[fx]).await;
 }
@@ -828,6 +1254,93 @@ async fn a_target_archived_after_the_check_is_refused_and_the_stored_file_is_rem
     }
 }
 
+// ---- SVG and mixed names ----
+
+#[tokio::test]
+async fn an_svg_is_linked_not_embedded_as_an_image() {
+    let _storage = ScratchStorage::new().await;
+    let pool = test_pool().await;
+    let fx = fixture(&pool, "Owner").await;
+    sqlx::query("UPDATE issues SET description=$2 WHERE id=$1")
+        .bind(fx.issue_id)
+        .bind(format!("<p>{}</p>", attachment_placeholder("diagram.svg")))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut jira = Jira::new("KEY-1", &[("1", "diagram.svg")]);
+    jira.content_type = "image/svg+xml";
+    let (base, _) = serve_jira(jira).await;
+    from_jira(&pool, &fx, &base, &["1"]).await.unwrap();
+    let id = stored_id(&pool, &fx, "1").await;
+    assert_eq!(
+        description(&pool, &fx).await,
+        format!(
+            "<p><a href=\"/api/v1/issues/{}/attachments/{id}?inline=true\">diagram.svg</a></p>",
+            fx.issue_id
+        )
+    );
+    cleanup(&pool, &[fx]).await;
+}
+
+#[tokio::test]
+async fn exact_name_and_original_name_placeholders_end_up_the_same_in_both_completion_orders() {
+    const RENAMED: &str = "shot (6d48d3a4-96aa-455b-a9e4-7a4fa2f8326c).png";
+    let original = format!("<p>{}</p>", attachment_placeholder("shot.png"));
+    let exact = format!("<p>{}</p>", attachment_placeholder(RENAMED));
+    // Either placeholder may come first in the text.
+    for exact_first in [true, false] {
+        let mut finals = Vec::new();
+        for a_first in [true, false] {
+            let _storage = ScratchStorage::new().await;
+            let pool = test_pool().await;
+            let fx = fixture(&pool, "Owner").await;
+            let body = if exact_first {
+                format!("{exact}{original}")
+            } else {
+                format!("{original}{exact}")
+            };
+            sqlx::query("UPDATE issues SET description=$2 WHERE id=$1")
+                .bind(fx.issue_id)
+                .bind(&body)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let files = vec![source("1", "shot.png", 1), source("2", RENAMED, 1)];
+            let (first, second) = if a_first { ("1", "2") } else { ("2", "1") };
+            // The first file succeeds while the other one fails, then the other follows.
+            copy_listed(&pool, &fx, &files, &[second]).await;
+            copy_listed(&pool, &fx, &files, &[]).await;
+            let _ = first;
+            let a = stored_id(&pool, &fx, "1").await;
+            let b = stored_id(&pool, &fx, "2").await;
+            let link = |id: Uuid, name: &str| {
+                format!(
+                    "<p><img src=\"/api/v1/issues/{}/attachments/{id}?inline=true\" alt=\"{name}\"></p>",
+                    fx.issue_id
+                )
+            };
+            let expected = if exact_first {
+                format!("{}{}", link(b, RENAMED), link(a, "shot.png"))
+            } else {
+                format!("{}{}", link(a, "shot.png"), link(b, RENAMED))
+            };
+            assert_eq!(
+                description(&pool, &fx).await,
+                expected,
+                "exact_first={exact_first} a_first={a_first}"
+            );
+            finals.push(
+                expected
+                    .replace(&fx.issue_id.to_string(), "ISSUE")
+                    .replace(&a.to_string(), "A")
+                    .replace(&b.to_string(), "B"),
+            );
+            cleanup(&pool, &[fx]).await;
+        }
+        assert_eq!(finals[0], finals[1]);
+    }
+}
+
 #[tokio::test]
 async fn an_admin_whose_workspace_denies_manage_integrations_gets_403() {
     let pool = test_pool().await;
@@ -849,6 +1362,66 @@ async fn an_admin_whose_workspace_denies_manage_integrations_gets_403() {
     cleanup(&pool, &[admin]).await;
 }
 
+/// Two copies for one issue both reach the relink while a third transaction
+/// holds the issue, so both are granted their locks together afterwards. Neither
+/// may wait for the other in a circle.
+#[tokio::test]
+async fn two_copies_for_one_issue_reach_the_relink_together_and_both_succeed() {
+    let _storage = ScratchStorage::new().await;
+    let pool = test_pool().await;
+    let fx = fixture(&pool, "Owner").await;
+    let ph = format!("<p>{}</p>", attachment_placeholder("a.png"));
+    sqlx::query("UPDATE issues SET description=$2 WHERE id=$1")
+        .bind(fx.issue_id)
+        .bind(&ph)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let files = vec![source("1", "a.png", 1)];
+    copy_attachments_of_issue(
+        &pool,
+        fx.issue_id,
+        fx.user_id,
+        &files,
+        &[],
+        1024,
+        |_: String| async { ok_file(b"x", Some("image/png")) },
+    )
+    .await
+    .unwrap();
+
+    let mut holder = pool.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    sqlx::query("SELECT id FROM issues WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(fx.issue_id)
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    // The file is on the issue already: nothing is downloaded, both go to the relink.
+    let copy = || {
+        copy_attachments_of_issue(
+            &pool,
+            fx.issue_id,
+            fx.user_id,
+            &files,
+            &[],
+            1024,
+            |_: String| async { panic!("an already copied file must not be downloaded") },
+        )
+    };
+    let release = async {
+        wait_until_blocked_by(&pool, pid, 2).await;
+        holder.commit().await.unwrap();
+    };
+    let (first, second, ()) = tokio::join!(copy(), copy(), release);
+    assert_eq!(first.unwrap().skipped, 1);
+    assert_eq!(second.unwrap().skipped, 1);
+    cleanup(&pool, &[fx]).await;
+}
+
 // ---- Restricted files without a name, and repeated names ----
 
 #[tokio::test]
@@ -865,6 +1438,53 @@ async fn an_issue_without_a_jira_key_is_refused_before_anything_leaves_the_serve
         .await
         .unwrap();
     copy_attachments_is_refused(&pool, &fx).await;
+    cleanup(&pool, &[fx]).await;
+}
+
+/// The relink needs no stronger lock than the one `lock_active_issue` took: a
+/// session that holds a key share on the issue, as an insert of a comment or
+/// attachment does, must not hold it up.
+#[tokio::test]
+async fn relinking_does_not_wait_for_a_key_share_on_the_issue() {
+    let _storage = ScratchStorage::new().await;
+    let pool = test_pool().await;
+    let fx = fixture(&pool, "Owner").await;
+    let files = vec![source("1", "a.png", 1)];
+    copy_attachments_of_issue(
+        &pool,
+        fx.issue_id,
+        fx.user_id,
+        &files,
+        &[],
+        1024,
+        |_: String| async { ok_file(b"x", Some("image/png")) },
+    )
+    .await
+    .unwrap();
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM issues WHERE id = $1 FOR KEY SHARE")
+        .bind(fx.issue_id)
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    // A wait for the holder would last until the bound; no sleeping is involved.
+    let copied = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        copy_attachments_of_issue(
+            &pool,
+            fx.issue_id,
+            fx.user_id,
+            &files,
+            &[],
+            1024,
+            |_: String| async { panic!("an already copied file must not be downloaded") },
+        ),
+    )
+    .await
+    .expect("the relink waited for a key share on the issue")
+    .unwrap();
+    assert_eq!(copied.skipped, 1);
+    holder.commit().await.unwrap();
     cleanup(&pool, &[fx]).await;
 }
 
