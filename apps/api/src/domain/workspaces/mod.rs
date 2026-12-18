@@ -10,6 +10,7 @@ pub mod import_people;
 pub mod integrations;
 pub mod jira_adf;
 pub mod jira_content;
+pub mod jira_sprints;
 pub mod my_work;
 pub mod portfolio;
 pub mod search;
