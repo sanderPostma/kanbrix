@@ -7,6 +7,8 @@ import StarterKit from "@tiptap/starter-kit";
 import { TableKit } from "@tiptap/extension-table";
 import { Highlight } from "@tiptap/extension-highlight";
 import { Image } from "@tiptap/extension-image";
+import { TaskItem } from "@tiptap/extension-task-item";
+import { TaskList } from "@tiptap/extension-task-list";
 import { CharacterCount, Placeholder } from "@tiptap/extensions";
 import { CodeBlockLowlight } from "@tiptap/extension-code-block-lowlight";
 import { common, createLowlight } from "lowlight";
@@ -147,6 +149,14 @@ const SuperscriptMark = Mark.create({
   },
 });
 
+// Stored as a plain <li data-type="taskItem" data-checked>: the checkbox is drawn by the editor's
+// node view (and, in the read view, added when the content is shown), never saved.
+const TaskItemNode = TaskItem.extend({
+  renderHTML({ HTMLAttributes }) {
+    return ["li", mergeAttributes(this.options.HTMLAttributes, HTMLAttributes, { "data-type": this.name }), 0];
+  },
+});
+
 const MAX_INLINE_MEDIA_BYTES = 10 * 1024 * 1024;
 
 function readFileAsDataUrl(file: File): Promise<string> {
@@ -195,6 +205,8 @@ export default function RichText({
       Highlight,
       SubscriptMark,
       SuperscriptMark,
+      TaskList,
+      TaskItemNode.configure({ nested: true }),
       Image.configure({ allowBase64: true }),
       VideoNode,
       MentionNode,

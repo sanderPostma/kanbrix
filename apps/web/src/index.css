@@ -776,6 +776,49 @@ hr {
 .rich-editor-content pre :is(.hljs-number, .hljs-literal) { color: #fcd34d; }
 .rich-editor-content pre .hljs-comment { color: #cbd5e1; }
 
+/* Action items (task lists). Read view: a disabled checkbox is added as the first child of each
+   item. Editor: Tiptap's node view draws a label > input before the content. Both line up with
+   the first text line and use the app-wide checkbox style, which follows light and dark mode. */
+.prose ul[data-type="taskList"],
+.rich-editor-content ul[data-type="taskList"] {
+  list-style: none;
+  padding-inline-start: 0;
+}
+.prose ul[data-type="taskList"] ul[data-type="taskList"],
+.rich-editor-content ul[data-type="taskList"] ul[data-type="taskList"] {
+  padding-inline-start: 1.6em;
+}
+.prose li[data-type="taskItem"] {
+  position: relative;
+  list-style: none;
+  padding-inline-start: 1.6em;
+}
+.prose li[data-type="taskItem"] > p:first-of-type { margin-top: 0; }
+.prose li[data-type="taskItem"] > :last-child { margin-bottom: 0; }
+/* The checkbox itself uses the app-wide checkbox style; read-only items stay fully opaque. */
+.prose li[data-type="taskItem"] > input[type="checkbox"] {
+  position: absolute;
+  inset-inline-start: 0;
+  top: 0.4em;
+  top: calc((1lh - 1.125rem) / 2);
+  margin: 0;
+  font: inherit;
+  opacity: 1;
+}
+.rich-editor-content li[data-checked] { display: flex; align-items: flex-start; gap: 0.5em; padding-inline-start: 0; }
+.rich-editor-content li[data-checked] > label {
+  display: flex;
+  flex: none;
+  align-items: center;
+  height: 1.714em;
+  height: 1lh;
+  user-select: none;
+}
+.rich-editor-content li[data-checked] > label > input { margin: 0; cursor: pointer; }
+.rich-editor-content li[data-checked] > div { flex: 1; min-width: 0; }
+.rich-editor-content li[data-checked] > div > :first-child { margin-top: 0; }
+.rich-editor-content li[data-checked] > div > :last-child { margin-bottom: 0; }
+
 /* Shared interaction timing; motion never blocks input or delays a state change. */
 @media (prefers-reduced-motion: no-preference) {
   :root {
