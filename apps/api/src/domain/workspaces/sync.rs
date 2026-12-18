@@ -70,6 +70,10 @@ pub struct SyncPreviewResponse {
     pub issues: Vec<SyncIssueItem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub people: Vec<PersonMatch>,
+    /// True when Kanbrix can copy issue content (comments) from the source after
+    /// the import: only a Jira Cloud preview (REST API v3). Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub content_copy: bool,
 }
 
 #[derive(Deserialize)]
@@ -571,6 +575,8 @@ async fn preview_jira_with_client(
             .iter()
             .map(|person| import_people::resolve(person, &[]))
             .collect(),
+        // Comments are copied through the Cloud (v3) API only.
+        content_copy: api_ver == "3",
     })
 }
 
@@ -765,6 +771,7 @@ async fn preview_forgejo(
         statuses: statuses.into_iter().collect(),
         issues,
         people: Vec::new(),
+        content_copy: false,
     })
 }
 
@@ -927,6 +934,7 @@ async fn preview_github_with_client(
         statuses: statuses.into_iter().collect(),
         issues,
         people: Vec::new(),
+        content_copy: false,
     })
 }
 
@@ -1107,6 +1115,7 @@ async fn preview_linear_with_client(
                 statuses: statuses.into_iter().collect(),
                 issues,
                 people: Vec::new(),
+                content_copy: false,
             });
         }
         let cursor = team
@@ -3102,6 +3111,61 @@ mod sync_tests {
             result.issues[599].description.as_deref(),
             Some("<p>Details</p>")
         );
+    }
+
+    async fn serve_jira(app: Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, server)
+    }
+
+    #[tokio::test]
+    async fn cloud_preview_can_copy_content_and_says_so() {
+        let app = Router::new()
+            .route(
+                "/rest/api/3/project/SRC",
+                get(|| async { Json(json!({"name":"Pilot", "key":"SRC"})) }),
+            )
+            .route(
+                "/rest/api/3/search/jql",
+                get(|| async { Json(json!({"issues": [{"key": "SRC-1", "fields": {}}]})) }),
+            );
+        let (base, server) = serve_jira(app).await;
+        let result =
+            preview_jira_with_client(&reqwest::Client::new(), &base, None, "fixture", "SRC")
+                .await
+                .unwrap();
+        server.abort();
+        assert!(result.content_copy);
+        assert_eq!(serde_json::to_value(&result).unwrap()["content_copy"], true);
+    }
+
+    #[tokio::test]
+    async fn server_preview_cannot_copy_content_and_omits_the_flag() {
+        let app = Router::new()
+            .route(
+                "/rest/api/2/project/SRC",
+                get(|| async { Json(json!({"name":"Pilot", "key":"SRC"})) }),
+            )
+            .route(
+                "/rest/api/2/search",
+                get(|| async {
+                    Json(json!({"total": 1, "issues": [{"key": "SRC-1", "fields": {}}]}))
+                }),
+            );
+        let (base, server) = serve_jira(app).await;
+        let result =
+            preview_jira_with_client(&reqwest::Client::new(), &base, None, "fixture", "SRC")
+                .await
+                .unwrap();
+        server.abort();
+        assert_eq!(result.issues.len(), 1);
+        assert!(!result.content_copy);
+        assert!(serde_json::to_value(&result)
+            .unwrap()
+            .get("content_copy")
+            .is_none());
     }
 
     #[tokio::test]
