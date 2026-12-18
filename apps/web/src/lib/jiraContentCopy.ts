@@ -1,5 +1,5 @@
 import { request } from "./api";
-import { retryRateLimited, runPool, type PoolOptions } from "./importPool";
+import { abortError, retryRateLimited, runPool, type PoolOptions } from "./importPool";
 
 /** What the preview was fetched with; the copy needs it again for every request. */
 export type JiraCredentials = { baseUrl?: string; email?: string; token: string };
@@ -33,8 +33,10 @@ export async function copyOneIssue(
   { issueId, issueKey }: ContentItem,
   pool?: PoolOptions,
 ): Promise<{ restricted: number; removed: number; empty: number }> {
+  const signal = pool?.signal;
   const comments = await retryRateLimited(() => request<CommentsResponse>(`/workspaces/${workspaceId}/sync/jira/comments`, {
     method: "POST",
+    signal,
     body: JSON.stringify({
       base_url: credentials.baseUrl,
       email: credentials.email,
@@ -51,23 +53,28 @@ export async function copyOneIssue(
  * issue never stops the rest. `restricted`, `removed` and `empty` list the issues
  * that had comments left out, copies removed or empty comments, in item order.
  */
-export async function copyIssueContent({ workspaceId, credentials, items, onProgress, pool }: {
+export async function copyIssueContent({ workspaceId, credentials, items, onProgress, pool, signal }: {
   workspaceId: string;
   credentials: JiraCredentials;
   items: ContentItem[];
   onProgress: (done: number, total: number) => void;
   pool?: PoolOptions;
+  /** Stops the copy: nothing new is requested and the call rejects with an AbortError. */
+  signal?: AbortSignal;
 }): Promise<CopyResult> {
   if (!items.length) return { failures: [], restricted: [], removed: [], empty: [] };
+  const options: PoolOptions = { ...pool, signal };
   const outcomes = new Map<ContentItem, { restricted: number; removed: number; empty: number }>();
   const failures = await runPool(
     items,
     CONTENT_POOL_SIZE,
     async item => {
-      outcomes.set(item, await copyOneIssue(workspaceId, credentials, item, pool));
+      outcomes.set(item, await copyOneIssue(workspaceId, credentials, item, options));
     },
     onProgress,
+    signal,
   );
+  if (signal?.aborted) throw abortError();
   const perIssue = (field: "restricted" | "removed" | "empty"): IssueCount[] => items.flatMap(item => {
     const count = outcomes.get(item)?.[field] ?? 0;
     return count > 0 ? [{ issue_key: item.issueKey, count }] : [];

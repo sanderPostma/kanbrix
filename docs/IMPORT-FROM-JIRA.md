@@ -36,6 +36,8 @@ After the issues are imported, Kanbrix copies the Jira comments of every issue t
 - **Re-runs.** Kanbrix identifies each comment by its Jira ID, so running the import again updates the comments it copied before instead of adding duplicates. Changes you made to those comments in Kanbrix are overwritten by the Jira text, and a copied comment you deleted in Kanbrix comes back.
 - **Failures.** If an issue's comments cannot be copied, the import status says how many issues are affected, and the downloaded import report lists them under `content_failures` with the issue key and the reason, for example `{"issue_key": "KEY-12", "error": "..."}`. Run the import again to retry them.
 
+Copying stops when you leave the page: nothing new is requested, no message is shown and the token is dropped. Run the import again to finish; comments that were copied are not duplicated.
+
 Your Jira API token is only kept in the page while you work with the preview. Fetch & Preview Tickets again if you reload the page.
 
 ![Example Kanbrix destination board with Backlog, To Do, In Progress, In Review, and Done columns](screenshots/kanban-board.png)
