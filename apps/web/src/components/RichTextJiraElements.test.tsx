@@ -29,6 +29,15 @@ describe("Jira rich text elements in the editor", () => {
     expect(saved).toContain("<code>IN PROGRESS</code>");
   }, 15_000);
 
+  it("keeps merged table cells when the text is edited", async () => {
+    const { saved } = await editAndSave(
+      '<table><tbody><tr><th colspan="2"><p>wide</p></th></tr><tr><td rowspan="2"><p>tall</p></td><td><p>b</p></td></tr><tr><td><p>c</p></td></tr></tbody></table>',
+    );
+    const doc = parse(saved);
+    expect(doc.querySelector("th")?.getAttribute("colspan")).toBe("2");
+    expect(doc.querySelector("td")?.getAttribute("rowspan")).toBe("2");
+  }, 15_000);
+
   it("keeps image captions and external image links when the text is edited", async () => {
     const { saved } = await editAndSave(
       '<p><a href="https://example.com/pic.png">A picture</a></p><p><em>Figure 1 <strong>caption</strong></em></p>',
