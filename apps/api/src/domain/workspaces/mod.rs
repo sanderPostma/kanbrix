@@ -7,6 +7,7 @@ pub mod email;
 pub mod handlers;
 pub mod import_numbers;
 pub mod import_people;
+pub mod import_runs;
 pub mod import_write;
 pub mod integrations;
 pub mod jira_adf;
@@ -111,6 +112,15 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/{workspace_id}/sync/jira/attachments",
             post(jira_attachments::import_attachments),
+        )
+        .route(
+            "/{workspace_id}/sync/runs",
+            get(import_runs::list).post(import_runs::create),
+        )
+        .route("/{workspace_id}/sync/runs/{run_id}", get(import_runs::get))
+        .route(
+            "/{workspace_id}/sync/runs/{run_id}/cancel",
+            post(import_runs::cancel),
         )
         .route("/{workspace_id}/sync/seed-demo", post(sync::seed_demo))
         .route(

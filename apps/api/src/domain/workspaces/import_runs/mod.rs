@@ -1,0 +1,235 @@
+//! Import runs: a large import as saved state in the database, so that it can be
+//! done in many short requests and continued after any of them fails.
+//!
+//! The Jira token and the login email exist only in the request that carries
+//! them. Nothing here stores or logs them, and no type that holds the token
+//! derives `Debug`.
+
+pub mod store;
+
+use crate::common::auth::AuthenticatedUser;
+use crate::common::error::AppError;
+use crate::common::state::AppState;
+use crate::domain::workspaces::jira_content::{
+    require_integration_admin, JiraAuth, JiraFetchError,
+};
+use crate::domain::workspaces::jira_source::{is_numeric_id, JiraApi, JiraSource};
+use crate::domain::workspaces::sync::{approved_jira_url, jira_base, pinned_jira_client};
+use axum::{
+    extract::{Path, Query, State},
+    http::StatusCode,
+    Json,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use store::{ImportRun, NewRun};
+use uuid::Uuid;
+
+pub use crate::domain::workspaces::jira_source::JiraProject;
+
+/// Jira's answer to the project lookup, as an error that never carries Jira's text.
+fn lookup_error(error: JiraFetchError) -> AppError {
+    match error {
+        JiraFetchError::Http(401 | 403, _) => AppError::SourceCredentials,
+        JiraFetchError::Http(404, _) => {
+            AppError::BadRequest("Jira project not found, or not visible to this account".into())
+        }
+        JiraFetchError::Http(408 | 500..=599, _)
+        | JiraFetchError::RateLimited { .. }
+        | JiraFetchError::Network(_)
+        | JiraFetchError::Timeout => AppError::SourceUnavailable,
+        JiraFetchError::Http(200..=299, _) => {
+            AppError::BadRequest("Invalid Jira project response".into())
+        }
+        JiraFetchError::Http(code, _) => {
+            AppError::BadRequest(format!("Jira rejected the project lookup (HTTP {code})"))
+        }
+        other => other.into(),
+    }
+}
+
+/// The project lookup and count against one Jira site: API v3, then v2 when v3
+/// does not know the project, as the preview does. A project without a numeric
+/// id is refused with 400. A missing estimate never fails the creation of a run.
+pub async fn lookup_jira_project(
+    client: &reqwest::Client,
+    base: &str,
+    auth: &JiraAuth<'_>,
+    target: &str,
+) -> Result<JiraProject, AppError> {
+    let source = |api| {
+        JiraSource::new(
+            client.clone(),
+            base,
+            api,
+            auth.email.map(str::to_string),
+            auth.token.to_string(),
+        )
+    };
+    let mut project = source(JiraApi::Cloud)
+        .project(target)
+        .await
+        .map_err(lookup_error)?;
+    // A run lists by the project's numeric id: without one it could never list.
+    // `JiraSource::project` leaves that to the caller, as the preview has its own
+    // fallback.
+    let Some(project_id) = project.project_id.clone().filter(|id| is_numeric_id(id)) else {
+        return Err(AppError::BadRequest("Invalid Jira project response".into()));
+    };
+    // The API version that answered decides which count to ask for.
+    let counter = source(if project.api_version == 3 {
+        JiraApi::Cloud
+    } else {
+        JiraApi::Server
+    });
+    project.estimated_total = counter
+        .count(&project_id)
+        .await
+        .ok()
+        .map(|count| count.min(i32::MAX as u64) as i32);
+    Ok(project)
+}
+
+/// Looks the project up and, only when that works, stores the run.
+pub async fn create_jira_run(
+    pool: &PgPool,
+    ws: Uuid,
+    user: Uuid,
+    client: &reqwest::Client,
+    base: &str,
+    auth: &JiraAuth<'_>,
+    target: &str,
+) -> Result<ImportRun, AppError> {
+    let project = lookup_jira_project(client, base, auth, target).await?;
+    store::insert_run(
+        pool,
+        ws,
+        user,
+        &NewRun {
+            provider: "jira".into(),
+            source_id: project.source_id,
+            base_url: base.to_string(),
+            api_version: project.api_version,
+            source_project_id: project.project_id,
+            source_project_key: project.project_key,
+            source_project_name: project.project_name,
+            estimated_total: project.estimated_total,
+        },
+    )
+    .await
+}
+
+/// A Jira project key as the import accepts it: `[A-Za-z][A-Za-z0-9_]*`.
+fn valid_target(target: &str) -> bool {
+    let mut chars = target.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Holds the token, so it has no `Debug`.
+#[derive(Deserialize)]
+pub struct CreateRunRequest {
+    pub provider: String,
+    pub base_url: Option<String>,
+    pub email: Option<String>,
+    pub token: String,
+    pub target: String,
+}
+
+#[derive(Deserialize)]
+pub struct ListQuery {
+    pub open: Option<bool>,
+}
+
+async fn one(pool: &PgPool, run: &ImportRun) -> Result<Json<Value>, AppError> {
+    let mut json = store::run_json(pool, std::slice::from_ref(run)).await?;
+    json.pop()
+        .map(Json)
+        .ok_or_else(|| AppError::Internal("Run JSON missing".into()))
+}
+
+pub async fn create(
+    user: AuthenticatedUser,
+    State(state): State<AppState>,
+    Path(ws): Path<Uuid>,
+    Json(req): Json<CreateRunRequest>,
+) -> Result<(StatusCode, Json<Value>), AppError> {
+    require_integration_admin(&state, ws, user.id).await?;
+    if !req.provider.trim().eq_ignore_ascii_case("jira") {
+        return Err(AppError::BadRequest(
+            "Import runs support Jira only. Use provider jira.".into(),
+        ));
+    }
+    let target = req.target.trim();
+    if !valid_target(target) {
+        return Err(AppError::BadRequest(
+            "The project key must start with a letter and contain only letters, digits and underscores"
+                .into(),
+        ));
+    }
+    let token = req.token.trim();
+    if token.is_empty() {
+        return Err(AppError::BadRequest("An API token is required".into()));
+    }
+    let allowed_origins: Vec<String> = sqlx::query_scalar(
+        "SELECT jira_allowed_origins FROM integration_settings WHERE workspace_id = $1",
+    )
+    .bind(ws)
+    .fetch_optional(&state.pool)
+    .await?
+    .unwrap_or_default();
+    // Both checks end before any request leaves the server.
+    let url = approved_jira_url(req.base_url.as_deref(), &allowed_origins)?;
+    let client = pinned_jira_client(&url).await?;
+    let auth = JiraAuth {
+        email: req.email.as_deref(),
+        token,
+    };
+    let run = create_jira_run(
+        &state.pool,
+        ws,
+        user.id,
+        &client,
+        &jira_base(&url),
+        &auth,
+        target,
+    )
+    .await?;
+    Ok((StatusCode::CREATED, one(&state.pool, &run).await?))
+}
+
+pub async fn list(
+    user: AuthenticatedUser,
+    State(state): State<AppState>,
+    Path(ws): Path<Uuid>,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<Value>, AppError> {
+    require_integration_admin(&state, ws, user.id).await?;
+    let runs = store::list_runs(&state.pool, ws, query.open.unwrap_or(false)).await?;
+    Ok(Json(
+        json!({"runs": store::run_json(&state.pool, &runs).await?}),
+    ))
+}
+
+pub async fn get(
+    user: AuthenticatedUser,
+    State(state): State<AppState>,
+    Path((ws, run_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<Value>, AppError> {
+    require_integration_admin(&state, ws, user.id).await?;
+    let run = store::load_run(&state.pool, ws, run_id).await?;
+    one(&state.pool, &run).await
+}
+
+pub async fn cancel(
+    user: AuthenticatedUser,
+    State(state): State<AppState>,
+    Path((ws, run_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<Value>, AppError> {
+    require_integration_admin(&state, ws, user.id).await?;
+    let run = store::cancel_run(&state.pool, ws, run_id).await?;
+    one(&state.pool, &run).await
+}
