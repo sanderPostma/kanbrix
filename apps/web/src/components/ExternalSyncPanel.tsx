@@ -7,6 +7,7 @@ import type { Workflow } from "../context/useWorkflow";
 import { useWorkspace } from "../context/WorkspaceContext";
 import { useToast } from "./ui/Toast";
 import { Button } from "./ui/Button";
+import { ImportPeopleWarning } from "./ImportPeopleWarning";
 import { Input } from "./ui/Input";
 import { SelectBox } from "./ui/SelectBox";
 import {
@@ -190,7 +191,7 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
         importedCount: res.imported_count,
         report: JSON.stringify({project:res.project_key, source:preview.provider,
           created:res.imported_count-res.updated_count, updated:res.updated_count, skipped:res.skipped_count,
-          excluded_fields:["attachments","comments","assignees"], outcomes:res.outcomes}, null, 2),
+          excluded_fields:isJira?["attachments","comments"]:["attachments","comments","assignees"], outcomes:res.outcomes}, null, 2),
         updated: res.updated_count,
         skipped: res.skipped_count,
         unknownSource: res.unknown_source_count ?? 0,
@@ -513,7 +514,9 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
             )}
           </div>
 
-          <p className="max-w-prose text-sm text-muted-foreground">Imports title, description, type, priority, status, labels and source ID. Attachments, comments and assignees are excluded.</p>
+          <p className="max-w-prose text-sm text-muted-foreground">{isJira
+            ? "Imports title, description, type, priority, status, labels, reporter, assignee and source ID. Attachments and comments are excluded."
+            : "Imports title, description, type, priority, status, labels and source ID. Attachments, comments and assignees are excluded."}</p>
           {isJira && !destination && <p className="text-sm text-muted-foreground">
             {targetProjectId ? "This destination is no longer available. Choose another project." : "Choose a destination project to load its workflow columns."}
           </p>}
@@ -570,6 +573,8 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
               </div>
             </fieldset>
           )}
+
+          {isJira && !!preview.people?.length && <ImportPeopleWarning people={preview.people} />}
 
           <div className="max-h-48 overflow-y-auto rounded-lg border border-border/60 bg-card divide-y divide-border/50 text-xs">
             {preview.issues.slice(0, 10).map((issue) => (

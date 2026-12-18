@@ -1,0 +1,105 @@
+use std::collections::HashSet;
+
+/// Number of a source issue key such as `KEY-340` when its prefix is the destination project key.
+pub(crate) fn key_issue_number(project_key: &str, external_id: &str) -> Option<i32> {
+    let (prefix, number) = external_id.trim().rsplit_once('-')?;
+    let digits_only = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+    if !prefix.eq_ignore_ascii_case(project_key) || !digits_only {
+        return None;
+    }
+    number.parse::<i32>().ok().filter(|n| *n > 0)
+}
+
+/// Assigns issue numbers for an import so imported issues keep their source keys
+/// (Jira `KEY-340` stays `KEY-340`). Issues without a usable key, or whose number is
+/// already in use, are numbered after every number the import reserves.
+pub(crate) struct IssueNumbers {
+    project_key: String,
+    taken: HashSet<i32>,
+    next_free: i32,
+    counter: i32,
+}
+
+impl IssueNumbers {
+    pub(crate) fn new<'a>(
+        project_key: &str,
+        taken: HashSet<i32>,
+        counter: i32,
+        external_ids: impl Iterator<Item = &'a str>,
+    ) -> Self {
+        let highest_reserved = external_ids
+            .filter_map(|id| key_issue_number(project_key, id))
+            .chain(taken.iter().copied())
+            .fold(counter, i32::max);
+        Self {
+            project_key: project_key.to_owned(),
+            taken,
+            next_free: highest_reserved + 1,
+            counter,
+        }
+    }
+
+    pub(crate) fn assign(&mut self, external_id: Option<&str>) -> i32 {
+        let preferred = external_id
+            .and_then(|id| key_issue_number(&self.project_key, id))
+            .filter(|n| !self.taken.contains(n));
+        let number = preferred.unwrap_or_else(|| {
+            while self.taken.contains(&self.next_free) {
+                self.next_free += 1;
+            }
+            self.next_free
+        });
+        self.taken.insert(number);
+        self.counter = self.counter.max(number);
+        number
+    }
+
+    pub(crate) fn counter(&self) -> i32 {
+        self.counter
+    }
+}
+
+#[cfg(test)]
+mod issue_number_tests {
+    use super::{key_issue_number, IssueNumbers};
+    use std::collections::HashSet;
+
+    #[test]
+    fn source_key_number_is_used_when_project_keys_match() {
+        assert_eq!(key_issue_number("KEY", "KEY-340"), Some(340));
+        assert_eq!(key_issue_number("KEY", "key-7"), Some(7));
+        assert_eq!(key_issue_number("KEY", " KEY-12 "), Some(12));
+    }
+
+    #[test]
+    fn foreign_or_malformed_keys_have_no_number() {
+        assert_eq!(key_issue_number("KEY", "ENG-340"), None);
+        assert_eq!(key_issue_number("KEY", "KEYX-1"), None);
+        assert_eq!(key_issue_number("KEY", "KEY-0"), None);
+        assert_eq!(key_issue_number("KEY", "KEY-12a"), None);
+        assert_eq!(key_issue_number("KEY", "20170"), None);
+        assert_eq!(key_issue_number("KEY", ""), None);
+    }
+
+    #[test]
+    fn imported_issues_keep_their_source_numbers_in_any_order() {
+        // Jira returns newest first and keys have gaps; numbers must not follow row order.
+        let ext = ["KEY-499", "KEY-340", "KEY-160", "KEY-1"];
+        let mut numbers = IssueNumbers::new("KEY", HashSet::new(), 0, ext.iter().copied());
+        let got: Vec<i32> = ext.iter().map(|e| numbers.assign(Some(e))).collect();
+        assert_eq!(got, vec![499, 340, 160, 1]);
+        assert_eq!(numbers.counter(), 499);
+    }
+
+    #[test]
+    fn unkeyed_and_conflicting_issues_get_numbers_after_every_reserved_one() {
+        let taken: HashSet<i32> = [3].into_iter().collect();
+        let ext = ["KEY-5", "ENG-1", "KEY-3", "KEY-2"];
+        let mut numbers = IssueNumbers::new("KEY", taken, 3, ext.iter().copied());
+        // ENG-1 has no usable number, KEY-3 is already taken: both go after the highest reserved (5).
+        let got: Vec<i32> = ext.iter().map(|e| numbers.assign(Some(e))).collect();
+        assert_eq!(got, vec![5, 6, 7, 2]);
+        assert_eq!(numbers.assign(None), 8);
+        assert_eq!(numbers.counter(), 8);
+    }
+}

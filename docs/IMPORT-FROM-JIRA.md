@@ -12,7 +12,17 @@ Try the migration with one project first. Kanbrix previews the issues and lets y
 
 ## Check what transferred
 
-Jira rich-text descriptions transfer as plain text. Jira preview fetches up to 10,000 issues, subject to the request size limit. For an import you plan to repeat, use the same destination project and keep the original issue keys. Kanbrix uses source IDs to update previous imports in that project.
+Jira Cloud descriptions keep their formatting: headings, lists, task lists, bold, italic, inline code, links, code blocks, tables, quotes, panels and expand sections. Mentions, emoji and status lozenges become text. Images and files embedded in a description are not copied; they show as *[Attachment in Jira]*. Jira Server and Data Center descriptions (wiki markup) are imported as their source text. Jira preview fetches up to 10,000 issues, subject to the request size limit. Imported issues keep their number when the destination project uses the same key as the source: Jira `KEY-340` becomes Kanbrix `KEY-340`, whatever order Jira returns the issues in. Issues whose key belongs to another project, or whose number is already taken in the destination, get the next number after the highest imported one. For an import you plan to repeat, use the same destination project and keep the original issue keys. Kanbrix uses source IDs to update previous imports in that project.
+
+## People
+
+Kanbrix imports each Jira issue's reporter and assignee and matches them to members of your workspace:
+
+1. **By email.** When Jira shares a person's email, it must equal a member's email (ignoring case). A person with an email but no matching member is not matched; Kanbrix does not guess by name. Jira Cloud only shares an email address when the person allows it.
+2. **By name.** When Jira hides the email, a display name that matches exactly one member (ignoring case) is used. If two members have the same name, the person counts as no match. The preview lists these under *Matched by name* so you can check them.
+3. **No match.** The reporter falls back to the person running the import, and the issue description starts with an *Originally reported by Jane Doe in Jira* note. The assignee is left unassigned. A description that is plain text (Jira Server and Data Center wiki markup) stays plain text: the note is added as a line of Markdown in front of it and the text itself is not changed.
+
+Before you import, the preview shows a warning such as *2 people from Jira could not be matched to a workspace member*. It groups them under *No matching member* (with their email), *Email hidden by Jira* (Jira did not share an email, and either no member or more than one member has that name) and *Matched by name*. Use **Invite people** (it opens the Members page in a new tab) to add the missing people. Once they have joined, meaning they accepted the invitation, run **Fetch & Preview Tickets** and the import again: because Kanbrix uses source IDs to update previous imports, a re-import replaces the fallbacks with the right reporter and assignee. People who have not accepted yet still count as not matched. Jira shortens long comment lists in search results, so the warning can miss someone who only commented on a heavily commented issue.
 
 ![Example Kanbrix destination board with Backlog, To Do, In Progress, In Review, and Done columns](screenshots/kanban-board.png)
 
