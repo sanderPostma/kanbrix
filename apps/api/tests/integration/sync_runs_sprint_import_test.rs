@@ -9,7 +9,7 @@ use super::support::{
     mock_jira::{sprint_json, MockJira, SprintRule, SPRINT_FIELD, TOKEN},
     test_pool, wait_until_blocked_by,
 };
-use super::sync_runs_issues_test::{app_of, column_of, Holder, World, WAIT};
+use super::sync_runs_issues_test::{app_of, column_of, Holder, ThreadHeld, World, WAIT};
 use super::sync_runs_start_test::{destination, destination_keyed};
 use super::sync_runs_step_test::{add_run_with, get_run, limits, run_path, state_of};
 use axum::http::{Method, StatusCode};
@@ -740,11 +740,13 @@ async fn a_run_without_sprints_never_enters_the_unit() {
 
 #[tokio::test]
 async fn the_sprints_come_before_the_threads_that_are_still_open() {
-    // KEY-20 and KEY-21 have threads that a later phase reads, so the run stays open.
+    // KEY-20 and KEY-21 have threads that are read once the issues and the sprints are done:
+    // when the first read is under way, the sprints are done and the run is open.
     let mut world = World::bare(21, |mock| configure(mock, true, quarters())).await;
     world.read(JiraApi::Cloud).await;
     world.start(false).await;
-    world.settle().await;
+    assert_eq!(state_name(&world.pool, world.run).await, "pending");
+    let held = ThreadHeld::start(&world).await;
     assert_eq!(state_name(&world.pool, world.run).await, "done");
     assert_eq!(
         world.run_status().await,
@@ -760,6 +762,8 @@ async fn the_sprints_come_before_the_threads_that_are_still_open() {
     .unwrap();
     assert!(open > 0);
     assert!(sprint_count(&world.pool, world.dest.id).await > 0);
+    held.release().await;
+    assert_eq!(world.settle().await.status, "finished");
     world.finish().await;
 }
 
@@ -846,6 +850,7 @@ async fn a_step_answers_busy_when_the_task_outlasts_its_deadline() {
         total: Duration::from_secs(2),
         claim: Duration::from_secs(90),
         attempt_spacing: Duration::ZERO,
+        ..StepLimits::default()
     };
     let started = Instant::now();
     let result = run_step(
@@ -967,13 +972,15 @@ async fn cancel_after_the_unit_keeps_the_sprints() {
     let mut world = World::bare(21, |mock| configure(mock, true, quarters())).await;
     world.read(JiraApi::Cloud).await;
     world.start(false).await;
-    world.settle().await;
+    // The run is open while the first long thread is read (held): the sprints are done.
+    let held = ThreadHeld::start(&world).await;
     assert_eq!(state_name(&world.pool, world.run).await, "done");
     assert_eq!(world.run_status().await, "importing");
     let before = placement(&world.pool, world.dest.id).await;
     let sprints = sprint_rows(&world.pool, world.dest.id).await;
     assert!(!sprints.is_empty());
     cancel(&world, StatusCode::OK).await;
+    held.release().await;
     assert_eq!(world.run_status().await, "cancelled");
     assert_eq!(state_name(&world.pool, world.run).await, "done");
     assert_eq!(sprint_rows(&world.pool, world.dest.id).await, sprints);

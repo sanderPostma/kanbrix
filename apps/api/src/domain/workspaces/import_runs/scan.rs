@@ -15,7 +15,7 @@ use super::store::{
 use crate::common::error::AppError;
 use crate::common::state::AppState;
 use crate::domain::workspaces::import_people::SourcePerson;
-use crate::domain::workspaces::jira_content::JiraFetchError;
+use crate::domain::workspaces::jira_content::{JiraFetchError, ReadLimits};
 use crate::domain::workspaces::jira_source::{Detail, FetchedBatch, FetchedIssue, JiraSource};
 use crate::domain::workspaces::jira_sprints::{self, SyncSprint};
 use chrono::Datelike;
@@ -51,6 +51,14 @@ pub struct StepLimits {
     /// Least time between two attempts charged to an issue when only the project call
     /// shows that Jira is up.
     pub attempt_spacing: Duration,
+    /// How often a background job renews its claim.
+    pub job_renewal: Duration,
+    /// The longest a background job may run.
+    pub job_total: Duration,
+    /// Most background jobs of one kind in progress for one run.
+    pub jobs_per_run: u32,
+    /// How a long comment thread is read, and how patiently.
+    pub thread_read: ReadLimits,
 }
 
 impl Default for StepLimits {
@@ -60,6 +68,21 @@ impl Default for StepLimits {
             total: Duration::from_secs(50),
             claim: Duration::from_secs(90),
             attempt_spacing: Duration::from_secs(60),
+            job_renewal: Duration::from_secs(20),
+            job_total: Duration::from_secs(600),
+            jobs_per_run: 4,
+            // Starting a thread over costs everything read so far, so a rate limit inside a job
+            // is waited for: up to a minute at a time, five minutes in all (ten waits of that
+            // length would be more, so the total is what ends it). A page that does not come
+            // within 30 seconds ends the read as a timeout, instead of holding the job for its
+            // whole ten minutes.
+            thread_read: ReadLimits {
+                max_wait_secs: 60,
+                max_waits: 10,
+                total_wait_secs: 300,
+                request_timeout: Some(Duration::from_secs(30)),
+                ..ReadLimits::default()
+            },
         }
     }
 }
@@ -125,12 +148,47 @@ pub(super) struct Step<'a> {
     /// An issue could not be read and only the project call showed that Jira is up: an outage
     /// of reading cannot be told from the issue's own trouble. What the step listed before does
     /// not make this good news.
-    unproven: bool,
+    pub(super) unproven: bool,
     /// A unit failed because the database could not write it, not because of Jira.
     pub(super) database_failed: bool,
     /// A unit failed because the sprints could not be written (not an issue, and not Jira).
     pub(super) sprints_failed: bool,
+    /// A unit failed because a thread could not be written, or its job ended abnormally.
+    pub(super) comments_failed: bool,
     pub(super) phase: Option<&'static str>,
+    /// A thread or a file was settled in this step: the endpoints of the comments and of the
+    /// downloads work, whatever the issues did earlier in the step.
+    pub(super) content_worked: bool,
+}
+
+impl<'a> Step<'a> {
+    /// A step that began at `started`.
+    pub(super) fn new(
+        pool: &'a PgPool,
+        run_id: Uuid,
+        caller: Uuid,
+        jira: &'a JiraSource,
+        limits: &'a StepLimits,
+        started: Instant,
+    ) -> Self {
+        Self {
+            pool,
+            run_id,
+            caller,
+            jira,
+            limits,
+            jira_deadline: started + limits.total.saturating_sub(RESERVE.min(limits.total / 4)),
+            units: 0,
+            failures: 0,
+            cursor_resets: 0,
+            unproven: false,
+            database_failed: false,
+            sprints_failed: false,
+            comments_failed: false,
+            phase: None,
+            content_worked: false,
+        }
+    }
 }
 
 /// Does the next pieces of work for a run: lists the project, scans its issues, then imports
@@ -151,21 +209,7 @@ pub async fn run_step(
 ) -> Result<StepResult, AppError> {
     let started = Instant::now();
     let total_deadline = started + limits.total;
-    let mut step = Step {
-        pool: &state.pool,
-        run_id,
-        caller,
-        jira,
-        limits,
-        jira_deadline: started + limits.total.saturating_sub(RESERVE.min(limits.total / 4)),
-        units: 0,
-        failures: 0,
-        cursor_resets: 0,
-        unproven: false,
-        database_failed: false,
-        sprints_failed: false,
-        phase: None,
-    };
+    let mut step = Step::new(&state.pool, run_id, caller, jira, limits, started);
     let mut wait: Option<(u32, &'static str)> = None;
     // Reading the run is bound by the step's deadline like everything else: a
     // database that does not answer must not hold the request open.
@@ -224,7 +268,7 @@ pub async fn run_step(
     // Jira trouble is only news while the run still wants Jira: a run cancelled
     // meanwhile answers with its status. Units that only listed pages do not hide it when an
     // issue could not be read.
-    if (step.units == 0 || step.unproven)
+    if (step.units == 0 || (step.unproven && !step.content_worked))
         && step.failures > 0
         && wait.is_none()
         && matches!(status.as_str(), "listing" | "scanning" | "importing")
@@ -232,6 +276,8 @@ pub async fn run_step(
         // Jira is not at fault when the database could not write: that is ours to report.
         return Err(if step.sprints_failed {
             AppError::Internal("The sprints of the import could not be written".into())
+        } else if step.comments_failed {
+            AppError::Internal("The comments of the import could not be written".into())
         } else if step.database_failed {
             AppError::Internal("The issues of the import could not be written".into())
         } else {
@@ -372,7 +418,7 @@ impl Step<'_> {
         )
         .await?;
         if rows.ids.is_empty() {
-            let (waiting, held) = store::backlog(self.pool, Phase::SCAN, self.run_id).await?;
+            let (waiting, held) = store::backlog(self.pool, Phase::SCAN, self.run_id, None).await?;
             if waiting == 0 {
                 store::finish_scan(self.pool, self.run_id).await?;
                 return Ok(Unit::Again);
@@ -423,7 +469,10 @@ impl Step<'_> {
     /// counts as a failure, so that three in a row end the step, which then answers
     /// that the source is unavailable. A probe that fails is the outcome of the
     /// unit and nothing is charged; neither is anything when the run was cancelled
-    /// or the claim taken over meanwhile, and then no probe is sent.
+    /// or the claim taken over meanwhile, and then no probe is sent. In the phases of threads and
+    /// files (`Phase::reads_prove` is false) reading an issue proves nothing about their
+    /// endpoints: the probe still reads, but an attempt is charged with the spacing whatever it
+    /// shows.
     pub(super) async fn fetch_failed(
         &mut self,
         phase: Phase,
@@ -438,13 +487,22 @@ impl Step<'_> {
         let mut fault = classify(&error);
         if single && matches!(fault, Fault::Failure) {
             match self.prove_jira_works(phase, run, project_id, claim).await? {
-                Proof::Reads => {
+                Proof::Reads if phase.reads_prove => {
                     store::release_claim(self.pool, phase, self.run_id, claim, Charge::Now).await?;
                     return Ok(Unit::Again);
                 }
-                Proof::ProjectOnly => {
+                // Reading an issue says nothing of the endpoint of the phase: only the spacing
+                // keeps a short outage from failing a row.
+                Proof::Reads | Proof::ProjectOnly => {
                     let spaced = Charge::Spaced(self.limits.attempt_spacing);
-                    store::release_claim(self.pool, phase, self.run_id, claim, spaced).await?;
+                    let failed =
+                        store::release_claim(self.pool, phase, self.run_id, claim, spaced).await?;
+                    // A thread whose last attempt this was is settled: the step has worked, and
+                    // the others go on. Otherwise the thread rests for the spacing (the claim
+                    // leaves it alone), so the next unit takes another one.
+                    if failed && !phase.reads_prove {
+                        return Ok(Unit::Done);
+                    }
                     self.unproven = true;
                     return Ok(Unit::Failed);
                 }

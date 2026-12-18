@@ -42,6 +42,7 @@ pub(super) fn limits() -> StepLimits {
         total: Duration::from_secs(50),
         claim: Duration::from_secs(90),
         attempt_spacing: Duration::ZERO,
+        ..StepLimits::default()
     }
 }
 
@@ -1525,6 +1526,7 @@ async fn step_returns_within_its_time_limit_when_jira_hangs() {
         total: Duration::from_millis(900),
         claim: Duration::from_secs(60),
         attempt_spacing: Duration::ZERO,
+        ..StepLimits::default()
     };
 
     // Listing hangs.
@@ -1567,6 +1569,7 @@ async fn no_unit_starts_after_the_work_limit() {
         total: Duration::from_secs(10),
         claim: Duration::from_secs(60),
         attempt_spacing: Duration::ZERO,
+        ..StepLimits::default()
     };
 
     let started = Instant::now();

@@ -15,8 +15,8 @@
 use crate::domain::workspaces::import_people::{self, SourcePerson};
 use crate::domain::workspaces::jira_attachments;
 use crate::domain::workspaces::jira_content::{
-    check_status, comment_is_restricted, jira_get, jira_post, parse_comment, read_capped,
-    transport_error, JiraAuth, JiraComment, JiraFetchError,
+    check_status, comment_is_restricted, fetch_comments_with_limits, jira_get, jira_post,
+    parse_comment, read_capped, transport_error, JiraAuth, JiraComment, JiraFetchError, ReadLimits,
 };
 use crate::domain::workspaces::jira_sprints::{self, SyncSprint};
 use crate::domain::workspaces::sync::{
@@ -71,7 +71,9 @@ pub struct JiraProject {
 }
 
 /// A client for one Jira site and one login. The token and the email exist only
-/// here and in the requests; `Debug` hides both.
+/// here and in the requests; `Debug` hides both. A background job owns a copy: the login
+/// lives in the memory of the task and nowhere else.
+#[derive(Clone)]
 pub struct JiraSource {
     /// Already pinned to a public address by the caller.
     pub client: reqwest::Client,
@@ -612,6 +614,20 @@ impl JiraSource {
             JiraApi::Cloud => self.fetch_cloud(ids, detail, sprint_field).await,
             JiraApi::Server => self.fetch_server(ids, detail, sprint_field).await,
         }
+    }
+
+    /// Every comment of one issue, by Jira's numeric id (Jira takes the id where it takes the
+    /// key), with the reader and the limits of the comments endpoint. A thread is never returned
+    /// in part. Cloud only: Server runs have no comments.
+    pub async fn comments(
+        &self,
+        issue_id: &str,
+        limits: &ReadLimits,
+    ) -> Result<Vec<JiraComment>, JiraFetchError> {
+        if !is_numeric_id(issue_id) {
+            return Err(refuse("issue id"));
+        }
+        fetch_comments_with_limits(&self.client, &self.base, &self.auth(), issue_id, limits).await
     }
 
     async fn fetch_cloud(

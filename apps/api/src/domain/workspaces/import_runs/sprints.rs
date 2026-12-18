@@ -73,18 +73,19 @@ impl From<sqlx::Error> for Fail {
     }
 }
 
-/// What a failed transaction means for the sprints.
+/// What a failed transaction means for the unit that ran it: the sprints, or a thread. The
+/// classes are shared by every phase that writes in a transaction of its own.
 #[derive(Debug, PartialEq, Eq)]
-enum Trouble {
-    /// The data or the workflow refuses the sprints.
+pub(super) enum Trouble {
+    /// The data or the workflow refuses what was written.
     Refused,
-    /// A deadlock, a serialization failure, a lost connection or a timeout: not the sprints' fault.
+    /// A deadlock, a serialization failure, a lost connection or a timeout: not the unit's fault.
     Passing,
     /// Anything else.
     Unexpected,
 }
 
-fn trouble_of(error: &AppError) -> Trouble {
+pub(super) fn trouble_of(error: &AppError) -> Trouble {
     if own_reason(error).is_some() {
         return Trouble::Refused;
     }

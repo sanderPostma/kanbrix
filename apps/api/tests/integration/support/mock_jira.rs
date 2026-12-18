@@ -35,6 +35,10 @@
 //! Server search. Requests are counted per route, the largest response is
 //! recorded, and faults can be switched on through `MockJira::set`.
 //!
+//! Comments of one issue are read by key (`KEY-n`) or by Jira's numeric id; `GET /issue/{key}/comment`
+//! can fail for chosen issues (`comment_failures`) or once at a chosen page (`comment_page_faults`),
+//! and `comment_totals` gives an issue a thread of another length.
+//!
 //! Order-dependent tests do not sleep: `MockJira::hold(route)` stops the next
 //! request on that route when it arrives, `Held::arrived` waits for it and
 //! `Held::release` lets it go on. Its answer is computed after the release.
@@ -162,6 +166,15 @@ pub struct Settings {
     pub comment_texts: HashMap<(u64, u64), String>,
     /// The files comment `(n, c)` embeds, by name.
     pub comment_media: HashMap<(u64, u64), Vec<String>>,
+    /// The number of comments of issue `n`, instead of the rule in the module documentation.
+    pub comment_totals: HashMap<u64, u64>,
+    /// Issue numbers whose comment list answers 503, every time.
+    pub comment_failures: HashSet<u64>,
+    /// The next request for the comments of issue `n` at page `startAt` answers this status
+    /// (with a `Retry-After` for a 429); the fault is used up by that request.
+    pub comment_page_faults: HashMap<(u64, u64), (u16, Option<u64>)>,
+    /// The id of comment `(n, c)`, instead of `n * 10000 + c`.
+    pub comment_ids: HashMap<(u64, u64), String>,
 }
 
 impl Default for Settings {
@@ -207,6 +220,10 @@ impl Default for Settings {
             status_names: HashMap::new(),
             comment_texts: HashMap::new(),
             comment_media: HashMap::new(),
+            comment_totals: HashMap::new(),
+            comment_failures: HashSet::new(),
+            comment_page_faults: HashMap::new(),
+            comment_ids: HashMap::new(),
         }
     }
 }
@@ -216,15 +233,21 @@ impl Default for Settings {
 pub struct Seen {
     /// `POST /rest/api/3/issue/bulkfetch`, with the route's pattern.
     pub route: String,
+    /// The path as requested (`/rest/api/3/issue/100021/comment`).
+    pub path: String,
     pub query: String,
     pub body: String,
     pub authorization: Option<String>,
 }
 
+/// Tells whether a request is the one a hold waits for. It gets the body and the path with the
+/// query.
+type Matcher = Box<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
 /// One request that the mock stops until the test lets it go on.
 struct Hold {
     route: String,
-    matches: Box<dyn Fn(&str) -> bool + Send + Sync>,
+    matches: Matcher,
     taken: bool,
     arrived: Arc<Semaphore>,
     release: Arc<Semaphore>,
@@ -249,6 +272,11 @@ impl Held {
     /// Lets the held request go on.
     pub fn release(&self) {
         self.release.add_permits(1);
+    }
+
+    /// Whether the held request has reached the mock, without waiting for it.
+    pub fn has_arrived(&self) -> bool {
+        self.arrived.available_permits() > 0
     }
 }
 
@@ -349,6 +377,16 @@ impl MockJira {
         route: &str,
         matches: impl Fn(&str) -> bool + Send + Sync + 'static,
     ) -> Held {
+        self.hold_uri(route, move |body, _| matches(body))
+    }
+
+    /// Like `hold`, for the next request that satisfies `matches`, which gets the body and the
+    /// path with the query (`/rest/api/3/issue/100020/comment?startAt=0&maxResults=100`).
+    pub fn hold_uri(
+        &self,
+        route: &str,
+        matches: impl Fn(&str, &str) -> bool + Send + Sync + 'static,
+    ) -> Held {
         let (arrived, release) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
         self.shared.holds.lock().unwrap().push(Hold {
             route: route.to_string(),
@@ -433,6 +471,14 @@ pub fn comment_is_restricted(n: u64, c: u64) -> bool {
 /// Id of comment `c` of issue `n`.
 pub fn comment_id(n: u64, c: u64) -> String {
     (n * 10_000 + c).to_string()
+}
+
+/// The number of comments issue `n` has under these settings.
+fn total_of(s: &Settings, n: u64) -> u64 {
+    s.comment_totals
+        .get(&n)
+        .copied()
+        .unwrap_or_else(|| comment_total(n))
 }
 
 fn person(p: u64) -> Value {
@@ -521,7 +567,7 @@ fn comment_json(s: &Settings, n: u64, c: u64, with_visibility: bool) -> Value {
         }));
     }
     let mut value = json!({
-        "id": comment_id(n, c),
+        "id": s.comment_ids.get(&(n, c)).cloned().unwrap_or_else(|| comment_id(n, c)),
         "author": person((n + c) % 5),
         "body": body,
         "created": timestamp(c),
@@ -667,7 +713,7 @@ fn issue_json(s: &Settings, n: u64, wanted: &Wanted, bulk: bool) -> Value {
                     .collect(),
             ),
         );
-        let total = comment_total(n);
+        let total = total_of(s, n);
         let shown = total.min(20);
         let visibility = !bulk || s.bulk_visibility;
         let mut comment = json!({
@@ -712,11 +758,16 @@ async fn gate(State(shared): Sh, request: Request, next: Next) -> Response {
             .unwrap_or_else(|| parts.uri.path())
     );
     let body_text = String::from_utf8_lossy(&bytes).into_owned();
+    let uri = parts
+        .uri
+        .path_and_query()
+        .map(|uri| uri.as_str().to_string())
+        .unwrap_or_default();
     let held = {
         let mut holds = shared.holds.lock().unwrap();
         holds
             .iter_mut()
-            .find(|hold| !hold.taken && hold.route == route && (hold.matches)(&body_text))
+            .find(|hold| !hold.taken && hold.route == route && (hold.matches)(&body_text, &uri))
             .map(|hold| {
                 hold.taken = true;
                 (hold.arrived.clone(), hold.release.clone())
@@ -724,6 +775,7 @@ async fn gate(State(shared): Sh, request: Request, next: Next) -> Response {
     };
     shared.seen.lock().unwrap().push(Seen {
         route,
+        path: parts.uri.path().to_string(),
         query: parts.uri.query().unwrap_or_default().to_string(),
         body: body_text,
         authorization: parts
@@ -1066,10 +1118,12 @@ async fn comments(
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     let s = settings_of(&shared);
+    // By key, or by Jira's numeric id.
     let n = key
         .strip_prefix("KEY-")
         .or_else(|| key.strip_prefix("OTHER-"))
-        .and_then(|n| n.parse::<u64>().ok());
+        .and_then(|n| n.parse::<u64>().ok())
+        .or_else(|| issue_number_of_id(&key));
     let Some(n) = n.filter(|n| exists(&s, shared.count, *n)) else {
         return text_error(StatusCode::NOT_FOUND);
     };
@@ -1077,12 +1131,30 @@ async fn comments(
         .get("startAt")
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
+    if s.comment_failures.contains(&n) {
+        return text_error(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let fault = shared
+        .settings
+        .lock()
+        .unwrap()
+        .comment_page_faults
+        .remove(&(n, start));
+    if let Some((status, retry_after)) = fault {
+        let mut response = text_error(StatusCode::from_u16(status).unwrap());
+        if let Some(seconds) = retry_after {
+            response
+                .headers_mut()
+                .insert("Retry-After", HeaderValue::from(seconds));
+        }
+        return response;
+    }
     let size = query
         .get("maxResults")
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(50)
         .min(100);
-    let total = comment_total(n);
+    let total = total_of(&s, n);
     let end = (start + size).min(total);
     let list: Vec<Value> = (start..end)
         .map(|i| comment_json(&s, n, i + 1, true))

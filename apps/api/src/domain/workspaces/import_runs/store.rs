@@ -676,6 +676,9 @@ pub(crate) const ACCOUNT_ID_TOO_LONG: &str =
 /// ids could become one.
 pub(crate) const MAX_ACCOUNT_ID_BYTES: usize = 255;
 
+/// Why a thread is `failed` when Jira could not deliver it three times.
+pub(crate) const THREAD_UNDELIVERED: &str = "Jira could not deliver all comments of this issue";
+
 /// An issue fails after this many attempts: reads of it alone that failed for its own sake.
 const MAX_ATTEMPTS: i16 = 3;
 
@@ -683,7 +686,7 @@ const MAX_ATTEMPTS: i16 = 3;
 const MAX_BATCH_SIZE: i16 = 100;
 
 /// The part of a run that a step decides on.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Clone, Debug, sqlx::FromRow)]
 pub(crate) struct StepState {
     pub workspace_id: Uuid,
     pub status: String,
@@ -898,10 +901,21 @@ pub(crate) async fn clear_cursor(
 pub struct Phase {
     /// The run's status while the phase works; nothing is claimed or written in any other.
     pub run_status: &'static str,
-    /// The state of the rows the phase takes, and the state a failed one leaves them in.
+    /// The column that holds the state of the unit of work: `state`, or `comments_state` for
+    /// a thread.
+    pub state_column: &'static str,
+    /// The value of that column while the unit is open.
     pub row_state: &'static str,
+    /// The column that holds why a unit failed.
+    pub reason_column: &'static str,
+    /// Why a unit fails when Jira could not read it three times.
+    pub unreadable: &'static str,
     /// What a step reports as its phase.
     pub name: &'static str,
+    /// Whether reading an issue of the run shows that the phase's own reads work. It does for the
+    /// scan and the import of issues, which read issues; it says nothing of the endpoint of a
+    /// thread, so there an attempt is charged with the spacing whatever the probe shows.
+    pub reads_prove: bool,
     /// How much of an issue the probe reads: what the phase itself reads of one, because Jira may
     /// be unable to give some field of any issue while the others can be read.
     pub probe: Detail,
@@ -911,16 +925,35 @@ impl Phase {
     /// Reading the issues without their descriptions.
     pub const SCAN: Phase = Phase {
         run_status: "scanning",
+        state_column: "state",
         row_state: "listed",
+        reason_column: "reason",
+        unreadable: UNREADABLE,
         name: "scanning",
+        reads_prove: true,
         probe: Detail::Scan,
     };
     /// Reading the issues in full and writing them.
     pub const ISSUES: Phase = Phase {
         run_status: "importing",
+        state_column: "state",
         row_state: "pending",
+        reason_column: "reason",
+        unreadable: UNREADABLE,
         name: "issues",
+        reads_prove: true,
         probe: Detail::Full,
+    };
+    /// Reading the whole thread of an imported issue.
+    pub const COMMENTS: Phase = Phase {
+        run_status: "importing",
+        state_column: "comments_state",
+        row_state: "pending",
+        reason_column: "comments_error",
+        unreadable: THREAD_UNDELIVERED,
+        name: "comments",
+        reads_prove: false,
+        probe: Detail::Scan,
     };
 }
 
@@ -1026,7 +1059,7 @@ async fn take_rows(
     let sql = format!(
         "WITH next AS MATERIALIZED (
              SELECT run_id, seq FROM import_run_issues
-             WHERE run_id = $1 AND state = '{}' AND source_issue_id IS NOT NULL
+             WHERE run_id = $1 AND {} = '{}' AND source_issue_id IS NOT NULL
                AND alone = $5 AND (claimed_until IS NULL OR claimed_until < now())
              ORDER BY seq LIMIT $4
              FOR UPDATE SKIP LOCKED)
@@ -1035,7 +1068,7 @@ async fn take_rows(
          FROM next
          WHERE i.run_id = next.run_id AND i.seq = next.seq
          RETURNING i.seq, i.source_issue_id",
-        phase.row_state
+        phase.state_column, phase.row_state
     );
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(run_id)
@@ -1060,19 +1093,20 @@ pub(crate) enum Charge {
 }
 
 /// Gives back a claim after a handled error, and counts an attempt as `charge` says. A
-/// charged issue is read alone from now on and fails on the third attempt. Nothing happens
-/// unless the run is still `scanning` (`cancel` has cleared the claims otherwise); the
-/// transaction takes `FOR SHARE` on the run, then the rows by `seq`.
+/// charged issue is read alone from now on and fails on the third attempt; the answer is true
+/// when a row failed on this one. Nothing happens unless the run is still `scanning` (`cancel`
+/// has cleared the claims otherwise); the transaction takes `FOR SHARE` on the run, then the rows
+/// by `seq`.
 pub(crate) async fn release_claim(
     pool: &PgPool,
     phase: Phase,
     run_id: Uuid,
     claim: Uuid,
     charge: Charge,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     let mut tx = pool.begin().await?;
     if !share_run(&mut tx, phase, run_id).await? {
-        return Ok(());
+        return Ok(false);
     }
     // `spacing` is NULL when an attempt is charged at once.
     let (charged, spacing) = match charge {
@@ -1086,28 +1120,31 @@ pub(crate) async fn release_claim(
                                   OR attempted_at <= now() - make_interval(secs => $6::float8)))
                          AS charged
              FROM import_run_issues
-             WHERE run_id = $1 AND claim = $2 AND state = '{}' ORDER BY seq FOR UPDATE)
+             WHERE run_id = $1 AND claim = $2 AND {state} = '{open}' ORDER BY seq FOR UPDATE)
          UPDATE import_run_issues i
          SET claim = NULL, claimed_until = NULL,
              attempts = i.attempts + mine.charged::int::smallint,
              attempted_at = CASE WHEN mine.charged THEN now() ELSE i.attempted_at END,
              alone = i.alone OR mine.charged,
-             state = CASE WHEN i.attempts + mine.charged::int >= $4 THEN 'failed' ELSE i.state END,
-             reason = CASE WHEN i.attempts + mine.charged::int >= $4 THEN $5 ELSE i.reason END
-         FROM mine WHERE i.run_id = $1 AND i.seq = mine.seq",
-        phase.row_state
+             {state} = CASE WHEN i.attempts + mine.charged::int >= $4 THEN 'failed' ELSE i.{state} END,
+             {reason} = CASE WHEN i.attempts + mine.charged::int >= $4 THEN $5 ELSE i.{reason} END
+         FROM mine WHERE i.run_id = $1 AND i.seq = mine.seq
+         RETURNING i.{state}",
+        state = phase.state_column,
+        open = phase.row_state,
+        reason = phase.reason_column
     );
-    sqlx::query(sqlx::AssertSqlSafe(sql))
+    let states: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(run_id)
         .bind(claim)
         .bind(charged)
         .bind(MAX_ATTEMPTS)
-        .bind(UNREADABLE)
+        .bind(phase.unreadable)
         .bind(spacing)
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(())
+    Ok(states.iter().any(|state| state == "failed"))
 }
 
 /// Fails the open row that carries this claim, with a reason for people, in a transaction that
@@ -1126,9 +1163,11 @@ pub(crate) async fn fail_claimed(
     }
     let sql = format!(
         "UPDATE import_run_issues
-         SET state = 'failed', reason = $3, claim = NULL, claimed_until = NULL
-         WHERE run_id = $1 AND claim = $2 AND state = '{}'",
-        phase.row_state
+         SET {state} = 'failed', {reason} = $3, claim = NULL, claimed_until = NULL
+         WHERE run_id = $1 AND claim = $2 AND {state} = '{open}'",
+        state = phase.state_column,
+        open = phase.row_state,
+        reason = phase.reason_column
     );
     let failed = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(run_id)
@@ -1152,9 +1191,9 @@ pub(crate) async fn claim_is_ours(
     let sql = format!(
         "SELECT EXISTS (
              SELECT 1 FROM import_run_issues i JOIN import_runs r ON r.id = i.run_id
-             WHERE i.run_id = $1 AND i.claim = $2 AND i.state = '{}'
+             WHERE i.run_id = $1 AND i.claim = $2 AND i.{} = '{}'
                AND r.status = '{}')",
-        phase.row_state, phase.run_status
+        phase.state_column, phase.row_state, phase.run_status
     );
     Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(run_id)
@@ -1163,22 +1202,29 @@ pub(crate) async fn claim_is_ours(
         .await?)
 }
 
-/// How many issues still wait for the phase, and how many of them another lane
-/// holds. Nothing waits in a run that has another status (cancelled meanwhile).
+/// How many issues still wait for the phase, and how many of them another lane holds or, with
+/// `resting`, were charged an attempt less than that long ago and so cannot be claimed yet (the
+/// claim of the threads leaves them alone for the spacing). Nothing waits in a run that has
+/// another status (cancelled meanwhile).
 pub(crate) async fn backlog(
     pool: &PgPool,
     phase: Phase,
     run_id: Uuid,
+    resting: Option<std::time::Duration>,
 ) -> Result<(i64, i64), AppError> {
     let sql = format!(
-        "SELECT count(*), count(*) FILTER (WHERE claimed_until >= now())
+        "SELECT count(*),
+                count(*) FILTER (WHERE claimed_until >= now()
+                                 OR ($2::float8 IS NOT NULL
+                                     AND attempted_at > now() - make_interval(secs => $2::float8)))
          FROM import_run_issues
-         WHERE run_id = $1 AND state = '{}' AND source_issue_id IS NOT NULL
+         WHERE run_id = $1 AND {} = '{}' AND source_issue_id IS NOT NULL
            AND EXISTS (SELECT 1 FROM import_runs WHERE id = $1 AND status = '{}')",
-        phase.row_state, phase.run_status
+        phase.state_column, phase.row_state, phase.run_status
     );
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(run_id)
+        .bind(resting.map(|spacing| spacing.as_secs_f64()))
         .fetch_one(pool)
         .await?)
 }
@@ -1571,8 +1617,8 @@ pub(crate) async fn claimed_rows(
         "SELECT seq, source_issue_id AS source_id, external_id AS key, source_status AS status,
                 planned_number
          FROM import_run_issues
-         WHERE run_id = $1 AND claim = $2 AND state = '{}' ORDER BY seq",
-        phase.row_state
+         WHERE run_id = $1 AND claim = $2 AND {} = '{}' ORDER BY seq",
+        phase.state_column, phase.row_state
     );
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(run_id)
@@ -1638,17 +1684,19 @@ pub(crate) async fn mark_retriable(
         "UPDATE import_run_issues
          SET attempts = attempts + $6::smallint, alone = true,
              claim = NULL, claimed_until = NULL,
-             state = CASE WHEN attempts + $6::smallint >= $4 THEN 'failed' ELSE '{0}' END,
-             reason = CASE WHEN attempts + $6::smallint >= $4 THEN $5 ELSE reason END
-         WHERE run_id = $1 AND claim = $2 AND state = '{0}' AND source_issue_id = ANY($3)",
-        phase.row_state
+             {state} = CASE WHEN attempts + $6::smallint >= $4 THEN 'failed' ELSE '{open}' END,
+             {reason} = CASE WHEN attempts + $6::smallint >= $4 THEN $5 ELSE {reason} END
+         WHERE run_id = $1 AND claim = $2 AND {state} = '{open}' AND source_issue_id = ANY($3)",
+        state = phase.state_column,
+        open = phase.row_state,
+        reason = phase.reason_column
     );
     sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(run_id)
         .bind(claim)
         .bind(source_ids)
         .bind(MAX_ATTEMPTS)
-        .bind(UNREADABLE)
+        .bind(phase.unreadable)
         .bind(i16::from(single))
         .execute(conn)
         .await?;

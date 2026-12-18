@@ -5,7 +5,9 @@
 //! them. Nothing here stores or logs them, and no type that holds the token
 //! derives `Debug`.
 
+mod comments;
 pub mod issues;
+mod jobs;
 pub mod scan;
 pub mod sprints;
 pub mod start;

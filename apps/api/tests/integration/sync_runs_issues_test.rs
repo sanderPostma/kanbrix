@@ -635,6 +635,36 @@ pub(super) async fn expire_claims(pool: &PgPool, run: Uuid) {
     .unwrap();
 }
 
+/// Holds the first request of a thread job and starts a step. When `arrived` returns, the issues
+/// are in, the sprints are done and a job waits for Jira, so the run is open. `release` lets
+/// the job go on and waits for the step.
+pub(super) struct ThreadHeld {
+    held: super::support::mock_jira::Held,
+    lane: tokio::task::JoinHandle<Result<StepResult, AppError>>,
+}
+
+impl ThreadHeld {
+    pub(super) async fn start(world: &World) -> ThreadHeld {
+        let held = world.mock.hold("GET /rest/api/3/issue/{key}/comment");
+        let lane = tokio::spawn({
+            let (state, source, user, run) = (
+                world.state.clone(),
+                world.source(),
+                world.fx.user_id,
+                world.run,
+            );
+            async move { run_step(&state, run, user, &source, &limits()).await }
+        });
+        held.arrived().await;
+        ThreadHeld { held, lane }
+    }
+
+    pub(super) async fn release(self) -> StepResult {
+        self.held.release();
+        self.lane.await.unwrap().unwrap()
+    }
+}
+
 pub(super) fn app_of(world: &World) -> Router {
     test_router(world.pool.clone())
 }
@@ -773,29 +803,33 @@ async fn a_run_whose_lane_stopped_at_the_end_finishes_on_the_next_step() {
 
 #[tokio::test]
 async fn open_threads_files_or_sprints_keep_the_run_importing_and_the_step_answers_without_units() {
-    // Issue 20 has 20 comments, so its thread is read by a later phase.
+    // Issue 20 has 20 comments, so its thread is read by a job once the issues are in. While
+    // the job waits for Jira, the run stays open and another step has nothing to start.
     let world = World::started(21, false).await;
-    let result = world.settle().await;
-    assert_eq!(result.status, "importing");
-    assert_eq!(
-        (result.units, result.wait_seconds, result.wait_reason),
-        (0, 0, None)
-    );
+    let held = ThreadHeld::start(&world).await;
+    assert_eq!(world.run_status().await, "importing");
     let rows = world.rows().await;
     assert_eq!(rows[&20].comments_state, "pending");
     assert_eq!(rows[&21].comments_state, "pending");
     assert_eq!(rows[&19].comments_state, "done");
     assert_eq!(world.states().await.get("created"), Some(&21));
-    // The step does nothing at all, however often it is asked.
+    // Another step reads the second thread and then finds the first one taken.
+    let other = world.step().await.unwrap();
+    assert_eq!(
+        (other.status.as_str(), other.units, other.wait_reason),
+        ("importing", 1, Some("busy"))
+    );
     let again = world.step().await.unwrap();
     assert_eq!(
-        (again.status.as_str(), again.units, again.wait_seconds),
-        ("importing", 0, 0)
+        (again.status.as_str(), again.units, again.wait_reason),
+        ("importing", 0, Some("busy"))
     );
     // The files that restricted comments embed stay until the run ends: only issues whose
     // thread was read have them, the others say that it was not read yet.
     assert!(rows[&19].comment_files.is_some());
     assert!(rows[&20].comment_files.is_none());
+    held.release().await;
+    assert_eq!(world.settle().await.status, "finished");
     world.finish().await;
 
     // Open files keep a run open, and so do sprints that are still to be done.
@@ -842,9 +876,10 @@ async fn open_threads_files_or_sprints_keep_the_run_importing_and_the_step_answe
 
 #[tokio::test]
 async fn the_comments_state_follows_what_jira_embedded() {
-    // 19 comments are complete, 20 and 21 may be cut short. Issues with none are complete.
+    // 19 comments are complete, 20 and 21 may be cut short. Issues with none are complete. The
+    // threads that may be cut short are read once the issues are in: the first read is held.
     let world = World::started(30, false).await;
-    world.settle().await;
+    let held = ThreadHeld::start(&world).await;
     let rows = world.rows().await;
     for (n, row) in &rows {
         let expected = if comment_total(*n) >= 20 {
@@ -866,6 +901,13 @@ async fn the_comments_state_follows_what_jira_embedded() {
             );
         }
     }
+    held.release().await;
+    world.settle().await;
+    assert!(world
+        .rows()
+        .await
+        .values()
+        .all(|row| row.comments_state == "done"));
     world.finish().await;
 
     // Server runs have no comments and no files: nothing was asked for.
@@ -1291,14 +1333,16 @@ async fn one_refused_issue_does_not_stop_its_batch() {
 #[tokio::test]
 async fn a_comment_the_database_cannot_store_leaves_the_issue_imported_and_the_thread_pending() {
     let world = World::ready_with(8, |mock| {
-        // Issue 3 has three comments; the second holds a character no text column stores.
+        // Issue 3 has three comments; the second one holds a character no text column stores.
         mock.set(|s| {
             s.comment_texts.insert((3, 2), "bad\u{0}text".into());
         });
     })
     .await;
     world.start(false).await;
-    world.settle().await;
+    // The thread that came with the issue is not written: it is read again by a job, whose
+    // first request is held here.
+    let held = ThreadHeld::start(&world).await;
     let rows = world.rows().await;
     assert_eq!(rows[&3].state, "created", "{:?}", rows[&3]);
     assert_eq!(rows[&3].comments_state, "pending");
@@ -1310,6 +1354,15 @@ async fn a_comment_the_database_cannot_store_leaves_the_issue_imported_and_the_t
     );
     // The others are not touched by it.
     assert_eq!(rows[&4].comments_state, "done");
+    held.release().await;
+    world.settle().await;
+    // Read again, it cannot be stored either: it fails, and the issue stays as it was.
+    let rows = world.rows().await;
+    assert_eq!(rows[&3].state, "created");
+    assert_eq!(rows[&3].comments_state, "failed");
+    assert!(comment_ids(&world.pool, rows[&3].issue_id.unwrap())
+        .await
+        .is_empty());
     assert_eq!(world.states().await.get("created"), Some(&8));
     world.finish().await;
 }
@@ -1489,7 +1542,9 @@ async fn restricted_embedded_comment_is_not_stored_and_old_copy_is_deleted() {
         .unwrap();
     }
     world.start(false).await;
-    world.settle().await;
+    // The run stays open while the first long thread is read (held), so what the file phase
+    // needs from the comments is still there.
+    let held = ThreadHeld::start(&world).await;
 
     let rows = world.rows().await;
     assert_eq!(
@@ -1550,6 +1605,7 @@ async fn restricted_embedded_comment_is_not_stored_and_old_copy_is_deleted() {
         json["comments"]["restricted"], 2,
         "the comment of issue 13 and the note of issue 7"
     );
+    held.release().await;
     world.finish().await;
 }
 
@@ -1739,8 +1795,8 @@ async fn four_lanes_import_every_issue_exactly_once() {
     assert_eq!(world.states().await.get("created"), Some(&400));
     assert_eq!(
         world.run_status().await,
-        "importing",
-        "threads of 20 comments are still open"
+        "finished",
+        "the threads of 20 comments or more were read as well"
     );
     assert_eq!(world.issue_count().await, 400);
     let distinct: i64 =
