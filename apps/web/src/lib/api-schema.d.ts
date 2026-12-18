@@ -1407,7 +1407,7 @@ export interface operations {
     download_issue_attachment: {
         parameters: {
             query?: {
-                /** @description Serve for in-browser preview when true/1 */
+                /** @description Serve for in-browser preview when true/1; ignored for HTML/SVG/XML */
                 inline?: boolean;
             };
             header?: never;
