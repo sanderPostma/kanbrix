@@ -53,7 +53,8 @@ fn render(node: &Value, out: &mut String) {
                 .clamp(1, 6);
             wrap(&format!("h{level}"), node, out);
         }
-        "bulletList" | "decisionList" | "taskList" => wrap("ul", node, out),
+        "bulletList" | "decisionList" => wrap("ul", node, out),
+        "taskList" => task_list(node, out),
         "orderedList" => {
             match attr(node, "order")
                 .and_then(Value::as_u64)
@@ -68,11 +69,11 @@ fn render(node: &Value, out: &mut String) {
             }
         }
         "listItem" | "decisionItem" => wrap("li", node, out),
-        "taskItem" => {
-            let done = attr_str(node, "state") == Some("DONE");
-            out.push_str(if done { "<li>☑ " } else { "<li>☐ " });
-            children(node, out);
-            out.push_str("</li>");
+        // Task items are only valid inside a taskList, which renders them itself.
+        "taskItem" | "blockTaskItem" => {
+            let mut open = false;
+            task_item(node, out, &mut open);
+            close_task_item(out, &mut open);
         }
         "codeBlock" => {
             match attr_str(node, "language").filter(|l| {
@@ -316,6 +317,64 @@ fn media_single(node: &Value, out: &mut String) {
     }
 }
 
+/// Action items use Tiptap's task list markup. Jira nests a taskList directly inside a
+/// taskList; the nested list goes inside the preceding item, after its paragraph.
+fn task_list(node: &Value, out: &mut String) {
+    let mut items = String::new();
+    let mut open = false;
+    task_items(node, &mut items, &mut open);
+    close_task_item(&mut items, &mut open);
+    if !items.is_empty() {
+        out.push_str("<ul data-type=\"taskList\">");
+        out.push_str(&items);
+        out.push_str("</ul>");
+    }
+}
+
+fn task_items(list: &Value, out: &mut String, open: &mut bool) {
+    let Some(content) = list.get("content").and_then(Value::as_array) else {
+        return;
+    };
+    for child in content {
+        match child
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+        {
+            "taskItem" | "blockTaskItem" => task_item(child, out, open),
+            "taskList" if *open => task_list(child, out),
+            // Nothing to nest under: the items join the outer list.
+            "taskList" => task_items(child, out, open),
+            _ => {
+                close_task_item(out, open);
+                render(child, out);
+            }
+        }
+    }
+}
+
+fn task_item(node: &Value, out: &mut String, open: &mut bool) {
+    close_task_item(out, open);
+    let checked = attr_str(node, "state") == Some("DONE");
+    out.push_str(&format!(
+        "<li data-type=\"taskItem\" data-checked=\"{checked}\">"
+    ));
+    *open = true;
+    if node.get("type").and_then(Value::as_str) == Some("blockTaskItem") {
+        children(node, out);
+    } else {
+        out.push_str("<p>");
+        children(node, out);
+        out.push_str("</p>");
+    }
+}
+
+fn close_task_item(out: &mut String, open: &mut bool) {
+    if std::mem::take(open) {
+        out.push_str("</li>");
+    }
+}
+
 fn text(node: &Value, out: &mut String) {
     let Some(t) = node.get("text").and_then(Value::as_str) else {
         return;
@@ -504,21 +563,16 @@ mod tests {
     }
 
     #[test]
-    fn panels_expands_and_tasks_keep_their_content() {
+    fn panels_and_expands_keep_their_content() {
         let adf = doc(json!([
             {"type": "panel", "attrs": {"panelType": "info"}, "content": [{"type": "paragraph", "content": [text("note")]}]},
             {"type": "expand", "attrs": {"title": "Details"}, "content": [{"type": "paragraph", "content": [text("hidden")]}]},
-            {"type": "taskList", "content": [
-                {"type": "taskItem", "attrs": {"state": "DONE"}, "content": [text("shipped")]},
-                {"type": "taskItem", "attrs": {"state": "TODO"}, "content": [text("pending")]},
-            ]},
         ]));
         assert_eq!(
             adf_to_html(&adf).as_deref(),
             Some(concat!(
                 "<blockquote><p>note</p></blockquote>",
-                "<p><strong>Details</strong></p><p>hidden</p>",
-                "<ul><li>☑ shipped</li><li>☐ pending</li></ul>"
+                "<p><strong>Details</strong></p><p>hidden</p>"
             ))
         );
     }
@@ -856,6 +910,67 @@ mod tests {
         assert_eq!(
             adf_to_html(&adf).as_deref(),
             Some("<p><code>A &amp; &lt;B&gt;</code></p>")
+        );
+    }
+
+    #[test]
+    fn action_items_become_task_list_markup() {
+        let item = |state: &str, t: &str| json!({"type": "taskItem", "attrs": {"state": state, "localId": "a"}, "content": [text(t)]});
+        let adf = doc(
+            json!([{"type": "taskList", "attrs": {"localId": "l"}, "content": [
+                item("TODO", "open <item>"),
+                {"type": "taskList", "content": [item("DONE", "nested done")]},
+                item("DONE", "done"),
+                {"type": "blockTaskItem", "attrs": {"state": "TODO"}, "content": [
+                    para("block one"),
+                    {"type": "bulletList", "content": [{"type": "listItem", "content": [para("sub")]}]},
+                ]},
+            ]}]),
+        );
+        assert_eq!(
+            adf_to_html(&adf).as_deref(),
+            Some(concat!(
+                "<ul data-type=\"taskList\">",
+                "<li data-type=\"taskItem\" data-checked=\"false\"><p>open &lt;item&gt;</p>",
+                "<ul data-type=\"taskList\"><li data-type=\"taskItem\" data-checked=\"true\"><p>nested done</p></li></ul>",
+                "</li>",
+                "<li data-type=\"taskItem\" data-checked=\"true\"><p>done</p></li>",
+                "<li data-type=\"taskItem\" data-checked=\"false\"><p>block one</p>",
+                "<ul><li><p>sub</p></li></ul></li>",
+                "</ul>"
+            ))
+        );
+    }
+
+    #[test]
+    fn nested_action_items_without_a_preceding_item_stay_at_the_outer_level() {
+        let item = |state: &str, t: &str| json!({"type": "taskItem", "attrs": {"state": state}, "content": [text(t)]});
+        let adf = doc(json!([
+            {"type": "taskList", "content": [
+                {"type": "taskList", "content": [item("TODO", "first")]},
+                item("DONE", "second"),
+            ]},
+            {"type": "taskList", "content": []},
+        ]));
+        assert_eq!(
+            adf_to_html(&adf).as_deref(),
+            Some(concat!(
+                "<ul data-type=\"taskList\">",
+                "<li data-type=\"taskItem\" data-checked=\"false\"><p>first</p></li>",
+                "<li data-type=\"taskItem\" data-checked=\"true\"><p>second</p></li>",
+                "</ul>"
+            ))
+        );
+    }
+
+    #[test]
+    fn decisions_stay_ordinary_list_items() {
+        let adf = doc(json!([{"type": "decisionList", "content": [
+            {"type": "decisionItem", "attrs": {"state": "DECIDED"}, "content": [text("use B")]},
+        ]}]));
+        assert_eq!(
+            adf_to_html(&adf).as_deref(),
+            Some("<ul><li>use B</li></ul>")
         );
     }
 
