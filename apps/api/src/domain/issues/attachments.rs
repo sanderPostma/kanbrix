@@ -2,6 +2,7 @@ use crate::common::storage::{self, StorageError};
 use crate::common::{
     auth::AuthenticatedUser, byte_range::ByteRange, error::AppError, state::AppState,
 };
+use crate::domain::workspaces::jira_content::lock_active_issue;
 use axum::{
     body::Body,
     extract::{Multipart, Path, Query, State},
@@ -58,7 +59,7 @@ fn read_error(e: StorageError) -> AppError {
     }
 }
 
-fn guess_content_type(filename: &str, declared: Option<&str>) -> String {
+pub(crate) fn guess_content_type(filename: &str, declared: Option<&str>) -> String {
     let declared = declared.unwrap_or("").trim();
     if !declared.is_empty() && !declared.eq_ignore_ascii_case("application/octet-stream") {
         return declared.to_ascii_lowercase();
@@ -188,12 +189,18 @@ pub async fn upload(
     {
         return Err(AppError::BadRequest("Upload one file per request".into()));
     }
-    let attachment = store_attachment(&s.pool, issue, u.id, &name, &content_type, data).await?;
+    let attachment =
+        store_attachment(&s.pool, issue, u.id, &name, &content_type, data, None, None).await?;
     Ok((StatusCode::CREATED, Json(attachment)))
 }
 
-/// Writes the file to storage and records it on the issue; deliberately emits
-/// no notifications or activity.
+/// Writes the file to storage and records it on the issue. Shared by uploads and
+/// the Jira import; deliberately emits no notifications or activity.
+/// `external_id` marks files copied from another system so a re-run can skip them.
+/// With `workspace`, the issue and its project are locked and checked again when
+/// the row is written, after the file reached storage: if either was archived in
+/// the meantime the file is removed again and the call fails with 404.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn store_attachment(
     pool: &PgPool,
     issue: Uuid,
@@ -201,6 +208,8 @@ pub(crate) async fn store_attachment(
     filename: &str,
     content_type: &str,
     data: bytes::Bytes,
+    external_id: Option<&str>,
+    workspace: Option<Uuid>,
 ) -> Result<Attachment, AppError> {
     let id = Uuid::new_v4();
     let store = storage::from_env().map_err(storage_error)?;
@@ -210,25 +219,60 @@ pub(crate) async fn store_attachment(
         let _ = store.delete(&key).await;
         return Err(storage_error(e));
     }
-    let result = sqlx::query_as(
-        "INSERT INTO attachments(id,issue_id,uploader_id,storage_key,filename,content_type,size) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id,filename,size,content_type",
+    let result = insert_attachment(
+        pool,
+        workspace,
+        id,
+        issue,
+        uploader,
+        &key,
+        filename,
+        content_type,
+        size,
+        external_id,
     )
-    .bind(id)
-    .bind(issue)
-    .bind(uploader)
-    .bind(&key)
-    .bind(filename)
-    .bind(content_type)
-    .bind(size)
-    .fetch_one(pool)
     .await;
     match result {
         Ok(row) => Ok(row),
         Err(e) => {
             let _ = store.delete(&key).await;
-            Err(e.into())
+            Err(e)
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_attachment(
+    pool: &PgPool,
+    workspace: Option<Uuid>,
+    id: Uuid,
+    issue: Uuid,
+    uploader: Uuid,
+    key: &str,
+    filename: &str,
+    content_type: &str,
+    size: i64,
+    external_id: Option<&str>,
+) -> Result<Attachment, AppError> {
+    let mut tx = pool.begin().await?;
+    if let Some(workspace) = workspace {
+        lock_active_issue(&mut tx, workspace, issue).await?;
+    }
+    let row = sqlx::query_as(
+        "INSERT INTO attachments(id,issue_id,uploader_id,storage_key,filename,content_type,size,external_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id,filename,size,content_type",
+    )
+    .bind(id)
+    .bind(issue)
+    .bind(uploader)
+    .bind(key)
+    .bind(filename)
+    .bind(content_type)
+    .bind(size)
+    .bind(external_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(row)
 }
 #[utoipa::path(delete,operation_id="remove_issue_attachment",path="/api/v1/issues/{issue}/attachments/{id}",params(("issue"=Uuid,Path,description="Issue ID"),("id"=Uuid,Path,description="Attachment ID")),responses((status=204,description="Attachment removed")))]
 pub async fn remove(

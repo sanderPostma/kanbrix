@@ -110,6 +110,10 @@ pub fn routes() -> Router<AppState> {
             "/{workspace_id}/sync/jira/comments",
             post(jira_content::import_comments),
         )
+        .route(
+            "/{workspace_id}/sync/jira/attachments",
+            post(jira_attachments::import_attachments),
+        )
         .route("/{workspace_id}/sync/seed-demo", post(sync::seed_demo))
         .route(
             "/{workspace_id}/teams",
