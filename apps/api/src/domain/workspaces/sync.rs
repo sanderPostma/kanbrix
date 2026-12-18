@@ -2,6 +2,9 @@ use crate::common::auth::{verify_workspace_membership, AuthenticatedUser};
 use crate::common::error::AppError;
 use crate::common::outbound::pin_public_destination;
 use crate::common::state::AppState;
+use crate::domain::workspaces::import_numbers::{
+    plan_renumbering, ExistingIssue, IssueNumbers, Renumbered,
+};
 use axum::{
     extract::{Path, State},
     http::HeaderMap,
@@ -9,7 +12,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -58,6 +61,14 @@ pub struct SyncImportRequest {
     pub status_map: HashMap<String, String>,
     pub status_mapping: Option<ImportStatusMapping>,
     pub issues: Vec<SyncIssueItem>,
+    /// Keep source issue numbers (Jira `KEY-340` becomes issue 340). When false, issues are
+    /// numbered sequentially in import order.
+    #[serde(default = "default_true")]
+    pub keep_source_ids: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
@@ -75,6 +86,7 @@ pub struct SyncImportResponse {
     pub outcomes: Vec<serde_json::Value>,
     pub skipped_count: usize,
     pub unknown_source_count: usize,
+    pub renumbered: Vec<Renumbered>,
 }
 
 fn normalize_key(raw: &str) -> String {
@@ -173,29 +185,6 @@ pub async fn preview(
     };
 
     Ok(Json(result))
-}
-
-fn jira_description(value: &Value) -> Option<String> {
-    if let Some(text) = value.as_str() {
-        return Some(text.to_owned());
-    }
-    if let Some(text) = value.get("text").and_then(Value::as_str) {
-        return Some(text.to_owned());
-    }
-    if value.get("type").and_then(Value::as_str) == Some("hardBreak") {
-        return Some("\n".into());
-    }
-    let parts: Vec<_> = value
-        .get("content")?
-        .as_array()?
-        .iter()
-        .filter_map(jira_description)
-        .collect();
-    let separator = match value.get("type").and_then(Value::as_str) {
-        Some("paragraph" | "heading") => "",
-        _ => "\n",
-    };
-    Some(parts.join(separator))
 }
 
 async fn preview_jira(
@@ -409,7 +398,9 @@ async fn preview_jira_with_client(
                 .and_then(Value::as_str)
                 .unwrap_or("Untitled issue")
                 .to_string();
-            let description = fields.get("description").and_then(jira_description);
+            let description = fields
+                .get("description")
+                .and_then(super::jira_adf::adf_to_html);
             let status = fields
                 .pointer("/status/name")
                 .and_then(Value::as_str)
@@ -1084,7 +1075,7 @@ pub async fn import_project(
 
     let mut tx = state.pool.begin().await.map_err(AppError::DatabaseError)?;
 
-    let (project_id, final_key, mut issue_counter): (Uuid, String, i32) = if let Some(pid) =
+    let (project_id, final_key, issue_counter): (Uuid, String, i32) = if let Some(pid) =
         req.target_project_id
     {
         let (id, key, counter, revision, archived) = sqlx::query_as::<_, (Uuid, String, i32, i64, bool)>(
@@ -1205,6 +1196,29 @@ pub async fn import_project(
         .map(|(id, name)| (name.to_ascii_lowercase(), id))
         .collect();
 
+    let taken_numbers: HashSet<i32> =
+        sqlx::query_scalar::<_, i32>("SELECT issue_number FROM issues WHERE project_id = $1")
+            .bind(project_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(AppError::DatabaseError)?
+            .into_iter()
+            .collect();
+    // Sequential numbering continues from the counter, never below a number already in use.
+    let mut sequential_counter = taken_numbers.iter().copied().fold(issue_counter, i32::max);
+    let mut issue_numbers = req.keep_source_ids.then(|| {
+        IssueNumbers::new(
+            &final_key,
+            taken_numbers,
+            issue_counter,
+            req.issues.iter().map(|item| item.external_id.as_str()),
+        )
+    });
+
+    // Existing issues are only renumbered for Jira imports; other sources keep their numbers.
+    let renumber_source = source_id.filter(|id| req.keep_source_ids && id.starts_with("jira:"));
+    let mut created_ids: HashSet<Uuid> = HashSet::new();
+
     let mut imported_count = 0usize;
     let mut updated_count = 0usize;
     let mut unknown_source_count = 0usize;
@@ -1278,7 +1292,13 @@ pub async fn import_project(
             .map_err(AppError::DatabaseError)?;
             eid
         } else {
-            issue_counter += 1;
+            let issue_number = match issue_numbers.as_mut() {
+                Some(numbers) => numbers.assign(ext_opt),
+                None => {
+                    sequential_counter += 1;
+                    sequential_counter
+                }
+            };
             let position = ((idx as f64) + 1.0) * 1000.0;
             sqlx::query_scalar::<_, Uuid>(
                 r#"
@@ -1288,7 +1308,7 @@ pub async fn import_project(
                 "#,
             )
             .bind(project_id)
-            .bind(issue_counter)
+            .bind(issue_number)
             .bind(title)
             .bind(&item.description)
             .bind(&norm_type)
@@ -1302,6 +1322,9 @@ pub async fn import_project(
             .await
             .map_err(AppError::DatabaseError)?
         };
+        if existing_id.is_none() {
+            created_ids.insert(issue_id);
+        }
 
         let mut attached_ids = Vec::new();
         for raw_label in &item.labels {
@@ -1345,8 +1368,75 @@ pub async fn import_project(
         imported_count += 1;
     }
 
+    let mut renumbered = Vec::new();
+    let mut final_counter = sequential_counter;
+    if let Some(numbers) = &issue_numbers {
+        final_counter = numbers.counter();
+    }
+    if let Some(renumber_source) = renumber_source {
+        let existing: Vec<ExistingIssue> =
+            sqlx::query_as::<_, (Uuid, i32, Option<String>, Option<String>)>(
+                "SELECT id, issue_number, external_id, external_source FROM issues WHERE project_id = $1 ORDER BY issue_number",
+            )
+            .bind(project_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(AppError::DatabaseError)?
+            .into_iter()
+            .map(|(id, number, external_id, external_source)| ExistingIssue {
+                id,
+                number,
+                external_id,
+                external_source,
+            })
+            .collect();
+        let plan = plan_renumbering(&final_key, renumber_source, &existing);
+        if !plan.is_empty() {
+            // Park every moved issue on a negative number first so targets never collide.
+            let ids: Vec<Uuid> = plan.iter().map(|r| r.issue_id).collect();
+            let targets: Vec<i32> = plan.iter().map(|r| r.to).collect();
+            let parked = sqlx::query(
+                "UPDATE issues SET issue_number = -issue_number WHERE id = ANY($1) AND project_id = $2",
+            )
+            .bind(&ids)
+            .bind(project_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::DatabaseError)?
+            .rows_affected();
+            let placed = sqlx::query(
+                "UPDATE issues SET issue_number = moved.target
+                 FROM unnest($1::uuid[], $2::int[]) AS moved(id, target)
+                 WHERE issues.id = moved.id AND issues.project_id = $3",
+            )
+            .bind(&ids)
+            .bind(&targets)
+            .bind(project_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::DatabaseError)?
+            .rows_affected();
+            if parked != ids.len() as u64 || placed != ids.len() as u64 {
+                return Err(AppError::Conflict(
+                    "Issues changed while renumbering; retry the import".into(),
+                ));
+            }
+        }
+        // The counter is the highest number now in use and never drops below its old value.
+        let moved_to: HashMap<Uuid, i32> = plan.iter().map(|r| (r.issue_id, r.to)).collect();
+        final_counter = existing
+            .iter()
+            .map(|issue| moved_to.get(&issue.id).copied().unwrap_or(issue.number))
+            .fold(issue_counter, i32::max);
+        // Issues created by this import were only numbered temporarily; report existing ones.
+        renumbered = plan
+            .into_iter()
+            .filter(|r| !created_ids.contains(&r.issue_id))
+            .collect();
+    }
+
     sqlx::query("UPDATE projects SET issue_counter = $1 WHERE id = $2")
-        .bind(issue_counter)
+        .bind(final_counter)
         .bind(project_id)
         .execute(&mut *tx)
         .await
@@ -1362,6 +1452,7 @@ pub async fn import_project(
         outcomes,
         skipped_count: req.issues.len() - imported_count,
         unknown_source_count,
+        renumbered,
     }))
 }
 
@@ -1508,6 +1599,7 @@ pub async fn seed_demo(
             status_map: HashMap::new(),
             status_mapping: None,
             issues: demo_issues,
+            keep_source_ids: true,
         }),
     )
     .await?;
@@ -2619,6 +2711,7 @@ pub async fn git_webhook(
     tx.commit().await?;
     Ok(Json(json!({ "linked_issues": linked })))
 }
+
 #[cfg(test)]
 mod sync_tests {
     use super::*;
@@ -2889,6 +2982,9 @@ mod sync_tests {
         server.abort();
         assert_eq!(result.issues.len(), 600);
         assert_eq!(result.issues[599].external_id, "SRC-600");
-        assert_eq!(result.issues[599].description.as_deref(), Some("Details"));
+        assert_eq!(
+            result.issues[599].description.as_deref(),
+            Some("<p>Details</p>")
+        );
     }
 }
