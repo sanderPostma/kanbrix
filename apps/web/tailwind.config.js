@@ -7,6 +7,31 @@ export default {
   ],
   theme: {
     extend: {
+      // Rich text without the typography plugin's added characters: inline code is a
+      // subtle chip instead of bold text in backticks, and quotes are not wrapped in
+      // quotation marks or set in italics. Code blocks keep their own styling.
+      typography: {
+        DEFAULT: {
+          css: {
+            'code::before': { content: 'none' },
+            'code::after': { content: 'none' },
+            code: {
+              backgroundColor: 'hsl(var(--muted))',
+              borderRadius: '0.25rem',
+              padding: '0.125em 0.375em',
+              fontWeight: '400',
+            },
+            'pre code': {
+              backgroundColor: 'transparent',
+              borderRadius: '0',
+              padding: '0',
+            },
+            blockquote: { fontStyle: 'normal', fontWeight: '400' },
+            'blockquote p:first-of-type::before': { content: 'none' },
+            'blockquote p:last-of-type::after': { content: 'none' },
+          },
+        },
+      },
       fontFamily: {
         sans: ['var(--font-ui)'],
         serif: ['var(--font-display)'],
