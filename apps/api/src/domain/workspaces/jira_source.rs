@@ -130,6 +130,9 @@ pub struct FetchedIssue {
     /// not, for the list of people. Restricted comments and internal notes are
     /// left out. Empty when comments were not asked for.
     pub comment_authors: Vec<SourcePerson>,
+    /// The sprints the issue names, when the sprint field was asked for and could be read:
+    /// `item.sprint_ids` lists their ids, `None` when the field was missing or unreadable.
+    pub sprints: Vec<SyncSprint>,
 }
 
 #[derive(Debug)]
@@ -430,6 +433,21 @@ impl JiraSource {
         })
     }
 
+    /// The id of the site's sprint field, found as the import preview finds it. `Ok(None)`:
+    /// the site answered and has no such field. An error: the field is not known.
+    pub async fn sprint_field(&self) -> Result<Option<String>, JiraFetchError> {
+        let auth = self.auth();
+        let version = if self.api == JiraApi::Cloud { 3 } else { 2 };
+        let fields = self
+            .call(jira_get(
+                &self.client,
+                &self.url(&format!("/rest/api/{version}/field")),
+                &auth,
+            ))
+            .await?;
+        Ok(jira_sprints::sprint_field_id(&fields))
+    }
+
     /// The number of issues in a project: Cloud's approximate count, Server's
     /// search total.
     pub async fn count(&self, project_id: &str) -> Result<u64, JiraFetchError> {
@@ -571,10 +589,14 @@ impl JiraSource {
     /// Reads up to 100 issues by id. Ids Jira does not return (deleted, or not
     /// visible to this account) are simply absent from the result; ids Jira
     /// could not read right now are in `retriable`.
+    ///
+    /// `sprint_field` is the id of the site's sprint field, when the caller wants the sprints
+    /// of the issues: it is asked for, and each issue carries the sprints it names.
     pub async fn fetch(
         &self,
         ids: &[String],
         detail: Detail,
+        sprint_field: Option<&str>,
     ) -> Result<FetchedBatch, JiraFetchError> {
         if ids.len() > MAX_FETCH_IDS {
             return Err(refuse("number of issues"));
@@ -587,8 +609,8 @@ impl JiraSource {
             });
         }
         match self.api {
-            JiraApi::Cloud => self.fetch_cloud(ids, detail).await,
-            JiraApi::Server => self.fetch_server(ids, detail).await,
+            JiraApi::Cloud => self.fetch_cloud(ids, detail, sprint_field).await,
+            JiraApi::Server => self.fetch_server(ids, detail, sprint_field).await,
         }
     }
 
@@ -596,6 +618,7 @@ impl JiraSource {
         &self,
         ids: &[String],
         detail: Detail,
+        sprint_field: Option<&str>,
     ) -> Result<FetchedBatch, JiraFetchError> {
         let mut fields = vec![
             "summary",
@@ -610,6 +633,7 @@ impl JiraSource {
         if detail == Detail::Full {
             fields.extend(["description", "priority", "labels"]);
         }
+        fields.extend(sprint_field);
         let auth = self.auth();
         let answer = self
             .call(
@@ -634,7 +658,7 @@ impl JiraSource {
                 Some(id) => asked.contains(id.as_str()) && got.insert(id),
                 None => true,
             })
-            .map(|item| fetched_issue(item, JiraApi::Cloud, detail))
+            .map(|item| fetched_issue(item, JiraApi::Cloud, detail, sprint_field))
             .collect::<Result<Vec<_>, _>>()?;
         let retriable = answer
             .get("issueErrors")
@@ -652,11 +676,12 @@ impl JiraSource {
         &self,
         ids: &[String],
         detail: Detail,
+        sprint_field: Option<&str>,
     ) -> Result<FetchedBatch, JiraFetchError> {
         let mut found: Vec<Value> = Vec::new();
         let mut work = vec![ids.to_vec()];
         while let Some(group) = work.pop() {
-            match self.server_search(&group, detail).await {
+            match self.server_search(&group, detail, sprint_field).await {
                 Ok((issues, page_size)) => {
                     let asked: HashSet<&str> = group.iter().map(String::as_str).collect();
                     let mut got: HashSet<String> = HashSet::new();
@@ -699,7 +724,7 @@ impl JiraSource {
         }
         let issues = found
             .iter()
-            .map(|item| fetched_issue(item, JiraApi::Server, detail))
+            .map(|item| fetched_issue(item, JiraApi::Server, detail, sprint_field))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(FetchedBatch {
             issues,
@@ -725,6 +750,7 @@ impl JiraSource {
         &self,
         ids: &[String],
         detail: Detail,
+        sprint_field: Option<&str>,
     ) -> Result<(Vec<Value>, Option<u64>), JiraFetchError> {
         // Comments and files are not copied from Server, so they are not asked for.
         let mut fields = vec![
@@ -738,6 +764,7 @@ impl JiraSource {
         if detail == Detail::Full {
             fields.extend(["description", "priority", "labels"]);
         }
+        fields.extend(sprint_field);
         let auth = self.auth();
         let answer = self
             .call(
@@ -777,13 +804,13 @@ fn fetched_issue(
     item: &Value,
     api: JiraApi,
     detail: Detail,
+    sprint_field: Option<&str>,
 ) -> Result<FetchedIssue, JiraFetchError> {
     let source_id = json_string(item, "id")
         .filter(|id| is_numeric_id(id))
         .ok_or_else(|| invalid_response("issue without a usable id"))?;
-    // Sprints are not read in runs: no sprint field is asked for.
-    let parsed =
-        parse_issue(item, api, None).ok_or_else(|| invalid_response("issue without a key"))?;
+    let parsed = parse_issue(item, api, sprint_field)
+        .ok_or_else(|| invalid_response("issue without a key"))?;
     let comments = match (api, detail) {
         (JiraApi::Cloud, Detail::Full) => {
             embedded_comments(item.get("fields").unwrap_or(&Value::Null))
@@ -802,6 +829,7 @@ fn fetched_issue(
         // Runs keep people on screen for other admins: only those a reader of
         // the public thread would see.
         comment_authors: comment_authors_of(item.get("fields").unwrap_or(&Value::Null), true),
+        sprints: parsed.sprints,
     })
 }
 
@@ -829,7 +857,7 @@ mod tests {
     }
 
     fn authors(issue: &Value) -> Vec<String> {
-        fetched_issue(issue, JiraApi::Cloud, Detail::Scan)
+        fetched_issue(issue, JiraApi::Cloud, Detail::Scan, None)
             .unwrap()
             .comment_authors
             .into_iter()
@@ -958,7 +986,7 @@ mod tests {
         let project_id = |project: Value| {
             let mut item = issue(Vec::new());
             item["fields"]["project"] = project;
-            fetched_issue(&item, JiraApi::Cloud, Detail::Scan)
+            fetched_issue(&item, JiraApi::Cloud, Detail::Scan, None)
                 .unwrap()
                 .project_id
         };
@@ -971,7 +999,8 @@ mod tests {
         ] {
             assert_eq!(project_id(unusable.clone()), None, "{unusable}");
         }
-        let without = fetched_issue(&issue(Vec::new()), JiraApi::Cloud, Detail::Scan).unwrap();
+        let without =
+            fetched_issue(&issue(Vec::new()), JiraApi::Cloud, Detail::Scan, None).unwrap();
         assert_eq!(without.project_id, None);
     }
 

@@ -30,6 +30,8 @@ mod sync_jira_source_test;
 mod sync_jira_sprints_test;
 #[path = "integration/sync_runs_lanes_test.rs"]
 mod sync_runs_lanes_test;
+#[path = "integration/sync_runs_sprints_test.rs"]
+mod sync_runs_sprints_test;
 #[path = "integration/sync_runs_step_test.rs"]
 mod sync_runs_step_test;
 #[path = "integration/sync_runs_test.rs"]
