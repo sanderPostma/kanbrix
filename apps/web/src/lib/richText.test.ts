@@ -50,4 +50,50 @@ describe("richText", () => {
     expect(clean).toContain('<th colspan="2">');
     expect(clean).toContain('<td rowspan="3">');
   });
+
+  it("keeps task list markup, including nested lists and checked state", () => {
+    const html =
+      '<ul data-type="taskList"><li data-type="taskItem" data-checked="false"><p>open</p>' +
+      '<ul data-type="taskList"><li data-type="taskItem" data-checked="true"><p>done</p></li></ul></li></ul>';
+    const clean = sanitizeRichText(html);
+    expect(clean).toBe(html);
+  });
+
+  it("removes data-type and data-checked values that are not part of the task list format", () => {
+    const html = [
+      '<ul data-type="other"><li data-type="taskList" data-checked="true">a</li></ul>',
+      '<ul data-type="taskItem"><li data-type="taskItem" data-checked="yes">b</li></ul>',
+      '<div data-type="taskList" data-checked="true">c</div>',
+      '<ol data-type="taskList"><li data-type="taskItem" data-checked="true">d</li></ol>',
+      '<ul data-type="taskList"><li data-checked="true">e</li></ul>',
+      '<ul data-type="TASKLIST"><li data-type="taskitem" data-checked="TRUE">f</li></ul>',
+    ].join("");
+    const clean = sanitizeRichText(html);
+    const doc = new DOMParser().parseFromString(clean, "text/html");
+    const taskLists = [...doc.querySelectorAll('[data-type="taskList"]')];
+    expect(taskLists.map(node => node.tagName)).toEqual(["UL"]);
+    const taskItems = [...doc.querySelectorAll('[data-type="taskItem"]')];
+    expect(taskItems.map(node => node.textContent)).toEqual(["b", "d"]);
+    expect(clean).not.toContain('data-type="other"');
+    expect(clean).not.toContain('data-checked="yes"');
+    expect(clean).not.toContain('data-checked="TRUE"');
+    expect([...doc.querySelectorAll("[data-checked]")].map(node => node.textContent)).toEqual(["d"]);
+    expect(doc.querySelector("div")?.getAttributeNames()).toEqual([]);
+  });
+
+  it("still removes every other data attribute and unsafe attribute from task items", () => {
+    const html =
+      '<ul data-type="taskList" data-extra="1" onclick="x()" style="color:red">' +
+      '<li data-type="taskItem" data-checked="true" data-id="9" data-x="y" class="evil" onmouseover="x()"><p data-foo="1">t</p></li></ul>';
+    const clean = sanitizeRichText(html);
+    expect(clean).toBe('<ul data-type="taskList"><li data-type="taskItem" data-checked="true"><p>t</p></li></ul>');
+  });
+
+  it("drops form controls that an editor might serialise next to a task item", () => {
+    const clean = sanitizeRichText(
+      '<ul data-type="taskList"><li data-type="taskItem" data-checked="true"><label><input type="checkbox" checked></label><p>t</p></li></ul>',
+    );
+    expect(clean).not.toContain("<input");
+    expect(clean).not.toContain("<label");
+  });
 });
