@@ -8,6 +8,7 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 pub const MAX_BYTES: usize = 100 * 1024 * 1024;
@@ -178,6 +179,20 @@ pub async fn upload(
     {
         return Err(AppError::BadRequest("Upload one file per request".into()));
     }
+    let attachment = store_attachment(&s.pool, issue, u.id, &name, &content_type, data).await?;
+    Ok((StatusCode::CREATED, Json(attachment)))
+}
+
+/// Writes the file to storage and records it on the issue; deliberately emits
+/// no notifications or activity.
+pub(crate) async fn store_attachment(
+    pool: &PgPool,
+    issue: Uuid,
+    uploader: Uuid,
+    filename: &str,
+    content_type: &str,
+    data: bytes::Bytes,
+) -> Result<Attachment, AppError> {
     let id = Uuid::new_v4();
     let store = storage::from_env().map_err(storage_error)?;
     let key = id.to_string();
@@ -191,15 +206,15 @@ pub async fn upload(
     )
     .bind(id)
     .bind(issue)
-    .bind(u.id)
+    .bind(uploader)
     .bind(&key)
-    .bind(&name)
-    .bind(&content_type)
+    .bind(filename)
+    .bind(content_type)
     .bind(size)
-    .fetch_one(&s.pool)
+    .fetch_one(pool)
     .await;
     match result {
-        Ok(row) => Ok((StatusCode::CREATED, Json(row))),
+        Ok(row) => Ok(row),
         Err(e) => {
             let _ = store.delete(&key).await;
             Err(e.into())
