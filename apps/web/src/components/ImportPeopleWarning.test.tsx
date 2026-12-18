@@ -106,6 +106,8 @@ describe("ImportPeopleWarning", () => {
     expect(link).toHaveAttribute("rel", expect.stringContaining("noopener"));
     expect(link).toHaveAccessibleDescription("Opens in a new tab");
     expect(screen.getByRole("status")).toHaveTextContent("run Fetch & Preview again");
-    expect(screen.getByRole("status")).not.toHaveTextContent("comment");
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Reporters and comment authors fall back to you, with a note naming the original person. Assignees are left unassigned.",
+    );
   });
 });

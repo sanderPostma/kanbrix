@@ -32,6 +32,8 @@ export interface SyncPreviewData {
   statuses: string[];
   issues: SyncIssueItem[];
   people?: PersonMatch[];
+  /** True when comments can be copied after the import (Jira Cloud only). Absent = false. */
+  content_copy?: boolean;
 }
 
 function normalizePriority(raw?: string): string {

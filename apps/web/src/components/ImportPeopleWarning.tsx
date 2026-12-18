@@ -28,7 +28,7 @@ export function ImportPeopleWarning({ people }: { people: PersonMatch[] }) {
             {unmatched} {unmatched === 1 ? "person" : "people"} from Jira could not be matched to a workspace member
           </p>
           <p className="text-xs">
-            Reporters fall back to you, with a note naming the original person. Assignees are left unassigned. Two members with the same name count as no match.
+            Reporters and comment authors fall back to you, with a note naming the original person. Assignees are left unassigned. Two members with the same name count as no match.
           </p>
         </>
       )}
