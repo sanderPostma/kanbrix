@@ -8,7 +8,8 @@ export default {
   theme: {
     extend: {
       // Rich text without the typography plugin's added characters: inline code is a
-      // subtle chip instead of bold text in backticks. Code blocks keep their own styling.
+      // subtle chip instead of bold text in backticks, and quotes are not wrapped in
+      // quotation marks or set in italics. Code blocks keep their own styling.
       typography: {
         DEFAULT: {
           css: {
@@ -25,6 +26,9 @@ export default {
               borderRadius: '0',
               padding: '0',
             },
+            blockquote: { fontStyle: 'normal', fontWeight: '400' },
+            'blockquote p:first-of-type::before': { content: 'none' },
+            'blockquote p:last-of-type::after': { content: 'none' },
           },
         },
       },
