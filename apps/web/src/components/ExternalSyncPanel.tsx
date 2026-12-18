@@ -62,8 +62,9 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
   const [importError, setImportError] = useState("");
   const [busy, setBusy] = useState(false);
   const [copyProgress, setCopyProgress] = useState<{ done: number; total: number } | null>(null);
+  const [importAttachments, setImportAttachments] = useState(true);
   const jiraCredentials = useRef<JiraCredentials | null>(null);
-  // Set while comments are being copied; leaving the page aborts it.
+  // Set while files and comments are being copied; leaving the page aborts it.
   const copying = useRef<AbortController | null>(null);
   // Set while a preview is being fetched; leaving the page aborts it.
   const previewing = useRef<AbortController | null>(null);
@@ -88,6 +89,8 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
     unknownSource: number;
     contentFailures: number;
     restrictedComments: number;
+    restrictedFiles: number;
+    removedFiles: number;
     removedComments: number;
     sprints: number;
     sprintsSkipped: "disabled" | "forbidden" | null;
@@ -102,6 +105,10 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
   const sprintsExcluded = foundSprints.length > 0 && !importSprints;
   const sprintsLabel = `Import sprints (${(["active", "planned", "completed"] as const)
     .map(status => `${foundSprints.filter(sprint => sprint.status === status).length} ${status}`).join(", ")})`;
+  const attachmentFiles = copiesContent ? preview.issues.flatMap(issue => issue.attachments ?? []) : [];
+  const attachmentBytes = attachmentFiles.reduce((sum, file) => sum + file.size, 0);
+  const attachmentsLabel = `Import attachments (${attachmentFiles.length} ${attachmentFiles.length === 1 ? "file" : "files"}, ${(attachmentBytes / 1_000_000).toFixed(1)} MB)`;
+  const attachmentsExcluded = copiesContent && !importAttachments;
   const destination = projects.find(project => project.id === targetProjectId);
   const workflow = useQuery({
     queryKey: ["import-destination-workflow", workspaceId, destination?.id],
@@ -132,6 +139,7 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
     setStatusMap(data.provider === "jira" ? {} :
       Object.fromEntries(data.statuses.map((s) => [s, guessTargetStatus(s)])));
     setJiraMapping(null);
+    setImportAttachments(true);
     setLastResult(null);
     setCopyProgress(null);
     setImportSprints(true);
@@ -206,12 +214,17 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
     }
   }
 
-  async function copyContent(outcomes: ImportOutcome[], signal: AbortSignal) {
+  async function copyContent(outcomes: ImportOutcome[], withAttachments: boolean, signal: AbortSignal) {
     const credentials = jiraCredentials.current;
+    const attachmentsByKey = new Map(preview?.issues.map(issue => [issue.external_id, issue.attachments ?? []]));
     const items = outcomes.flatMap<ContentItem>(outcome =>
       (outcome.result === "created" || outcome.result === "updated") && outcome.issue_id
-        ? [{ issueId: outcome.issue_id, issueKey: outcome.external_id }] : []);
-    if (!credentials) return { failures: [], restricted: [], removed: [], empty: [] };
+        ? [{
+          issueId: outcome.issue_id,
+          issueKey: outcome.external_id,
+          attachments: withAttachments ? attachmentsByKey.get(outcome.external_id) ?? [] : [],
+        }] : []);
+    if (!credentials) return { failures: [], restricted: [], restrictedFiles: [], removedFiles: [], removed: [], empty: [] };
     return copyIssueContent({
       workspaceId,
       credentials,
@@ -262,9 +275,9 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
       if (left.current) return;
       const controller = new AbortController();
       copying.current = controller;
-      const { failures: contentFailures, restricted, removed, empty } = copiesContent
-        ? await copyContent(res.outcomes ?? [], controller.signal)
-        : { failures: [], restricted: [], removed: [], empty: [] };
+      const { failures: contentFailures, restricted, restrictedFiles, removedFiles, removed, empty } = copiesContent
+        ? await copyContent(res.outcomes ?? [], importAttachments, controller.signal)
+        : { failures: [], restricted: [], restrictedFiles: [], removedFiles: [], removed: [], empty: [] };
       copying.current = null;
       if (copiesContent) await client.invalidateQueries();
       if (left.current) return;
@@ -274,14 +287,16 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
         report: JSON.stringify({project:res.project_key, source:preview.provider,
           created:res.imported_count-res.updated_count, updated:res.updated_count, skipped:res.skipped_count,
           sprints:res.sprint_count ?? 0,
-          excluded_fields:[...(copiesContent?["attachments"]:isJira?["attachments","comments"]:["attachments","comments","assignees"]),...(sprintsExcluded ? ["sprints"] : [])],
+          excluded_fields:[...(copiesContent?(attachmentsExcluded?["attachments"]:[]):isJira?["attachments","comments"]:["attachments","comments","assignees"]),...(sprintsExcluded ? ["sprints"] : [])],
           outcomes:res.outcomes,
-          ...(isJira ? {content_failures:contentFailures, restricted_comments:restricted, removed_comments:removed, empty_comments:empty} : {})}, null, 2),
+          ...(isJira ? {content_failures:contentFailures, restricted_comments:restricted, restricted_files:restrictedFiles, removed_files:removedFiles, removed_comments:removed, empty_comments:empty} : {})}, null, 2),
         updated: res.updated_count,
         skipped: res.skipped_count,
         unknownSource: res.unknown_source_count ?? 0,
-        contentFailures: contentFailures.length,
+        contentFailures: new Set(contentFailures.map(failure => failure.issue_key)).size,
         restrictedComments: restricted.reduce((sum, issue) => sum + issue.count, 0),
+        restrictedFiles: restrictedFiles.reduce((sum, issue) => sum + issue.files.length, 0),
+        removedFiles: removedFiles.reduce((sum, issue) => sum + issue.files.length, 0),
         removedComments: removed.reduce((sum, issue) => sum + issue.count, 0),
         sprints: res.sprint_count ?? 0,
         sprintsSkipped: res.sprints_skipped ?? null,
@@ -610,7 +625,7 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
 
           <p className="max-w-prose text-sm text-muted-foreground">{isJira
             ? copiesContent
-              ? "Imports title, description, type, priority, status, labels, reporter, assignee, comments and source ID. Attachments are excluded."
+              ? `Imports title, description, type, priority, status, labels, reporter, assignee, comments${attachmentsExcluded ? "" : ", attachments"} and source ID.${attachmentsExcluded ? " Attachments are excluded." : ""}`
               : "Imports title, description, type, priority, status, labels, reporter, assignee and source ID. Attachments and comments are excluded."
             : "Imports title, description, type, priority, status, labels and source ID. Attachments, comments and assignees are excluded."}{foundSprints.length > 0 && (sprintsExcluded ? " Sprints are excluded." : " Sprints are included.")}</p>
           {isJira && preview.sprints === null && <p role="note" className="max-w-prose text-sm text-foreground">
@@ -673,6 +688,18 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
             </fieldset>
           )}
 
+          {attachmentFiles.length > 0 && (
+            <label className="flex items-center gap-2 text-sm font-medium text-foreground">
+              <input
+                type="checkbox"
+                checked={importAttachments}
+                disabled={busy}
+                onChange={e => setImportAttachments(e.target.checked)}
+              />
+              <span>{attachmentsLabel}</span>
+            </label>
+          )}
+
           {isJira && !!preview.people?.length && <ImportPeopleWarning people={preview.people} />}
           {foundSprints.length > 0 && <div className="max-w-prose space-y-1">
             <label className="flex items-center gap-2 text-sm font-medium text-foreground">
@@ -725,7 +752,7 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
             {importError && <p role="alert">{importError}</p>}
             {copyProgress && (
               <div aria-live="polite" className="text-xs text-muted-foreground">
-                <p>{`Copying comments: ${copyProgress.done} / ${copyProgress.total} issues`}</p>
+                <p>{`Copying comments${attachmentFiles.length > 0 && importAttachments ? " and attachments" : ""}: ${copyProgress.done} / ${copyProgress.total} issues`}</p>
                 {busy && <p>Keep this tab open until copying finishes.</p>}
               </div>
             )}
@@ -755,6 +782,16 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
                   <> {lastResult.removedComments === 1
                     ? "1 comment that Jira no longer returns was removed."
                     : `${lastResult.removedComments} comments that Jira no longer returns were removed.`}</>
+                )}
+                {lastResult.restrictedFiles > 0 && (
+                  <> {lastResult.restrictedFiles === 1
+                    ? "1 file of a restricted comment was not copied."
+                    : `${lastResult.restrictedFiles} files of restricted comments were not copied.`}</>
+                )}
+                {lastResult.removedFiles > 0 && (
+                  <> {lastResult.removedFiles === 1
+                    ? "1 file copied earlier was removed because it is now in a restricted comment."
+                    : `${lastResult.removedFiles} files copied earlier were removed because they are now in restricted comments.`}</>
                 )}
                 {lastResult.contentFailures > 0 && (
                   <> {lastResult.contentFailures} {lastResult.contentFailures === 1 ? "issue" : "issues"} could not be fully copied. See the import report for details.</>
