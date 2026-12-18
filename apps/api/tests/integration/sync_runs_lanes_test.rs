@@ -17,7 +17,7 @@ use axum::http::{Method, StatusCode};
 use axum::Router;
 use kanbrix_api::common::error::AppError;
 use kanbrix_api::common::state::AppState;
-use kanbrix_api::domain::workspaces::import_runs::store::claim_scan_rows;
+use kanbrix_api::domain::workspaces::import_runs::store::{claim_rows, Phase};
 use kanbrix_api::domain::workspaces::import_runs::{run_step, StepLimits};
 use kanbrix_api::domain::workspaces::jira_source::JiraApi;
 use serde_json::{json, Value};
@@ -93,6 +93,75 @@ async fn drive_through_trouble(
         }
     }
     panic!("the run never became ready");
+}
+
+/// A pool whose sessions refuse every plan that can choose the rows of a claim once for the
+/// whole statement: hash joins and aggregates, merge joins, sorts and materialized results are
+/// off, so a statement of the form `WHERE (..) IN (SELECT .. LIMIT n FOR UPDATE SKIP LOCKED)` is
+/// planned as a nested loop that asks the subquery again for every row it looks at.
+pub(super) async fn pool_that_repeats_subqueries(connections: u32) -> PgPool {
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+    assert!(url.trim_end_matches('/').ends_with("_test"));
+    PgPoolOptions::new()
+        .max_connections(connections)
+        .after_connect(|connection, _| {
+            Box::pin(async move {
+                for setting in [
+                    "enable_hashjoin",
+                    "enable_hashagg",
+                    "enable_mergejoin",
+                    "enable_material",
+                    "enable_sort",
+                ] {
+                    sqlx::query(sqlx::AssertSqlSafe(format!("SET {setting} = off")))
+                        .execute(&mut *connection)
+                        .await?;
+                }
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_claim_takes_no_more_rows_than_it_asks_for_whatever_plan_the_database_chooses() {
+    let pool = pool_that_repeats_subqueries(4).await;
+    let fx = fixture(&pool, "Owner").await;
+    let run = scanning_run(&pool, fx.workspace_id, 300).await;
+    let claimed = claim_rows(
+        &pool,
+        Phase::SCAN,
+        run,
+        Uuid::new_v4(),
+        7,
+        Duration::from_secs(60),
+    )
+    .await
+    .unwrap();
+    assert_eq!((claimed.ids.len(), claimed.alone), (7, false));
+    assert_eq!(claimed_rows(&pool, run).await, 7);
+
+    // The second kind of claim: when only rows that must be read alone are left, one is taken.
+    sqlx::query("UPDATE import_run_issues SET alone = true WHERE run_id = $1 AND claim IS NULL")
+        .bind(run)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let alone = claim_rows(
+        &pool,
+        Phase::SCAN,
+        run,
+        Uuid::new_v4(),
+        7,
+        Duration::from_secs(60),
+    )
+    .await
+    .unwrap();
+    assert_eq!((alone.ids.len(), alone.alone), (1, true));
+    assert_eq!(claimed_rows(&pool, run).await, 8);
+    cleanup(&pool, &[fx]).await;
 }
 
 // ---- attempts: only an issue read alone, and only its own trouble -----------------
@@ -797,9 +866,16 @@ async fn a_claim_after_cancel_returns_nothing_and_a_step_sends_no_request() {
     let run = scanning_run(&pool, fx.workspace_id, 10).await;
     cancel(&app, &fx, run).await;
 
-    let claimed = claim_scan_rows(&pool, run, Uuid::new_v4(), 100, Duration::from_secs(60))
-        .await
-        .unwrap();
+    let claimed = claim_rows(
+        &pool,
+        Phase::SCAN,
+        run,
+        Uuid::new_v4(),
+        100,
+        Duration::from_secs(60),
+    )
+    .await
+    .unwrap();
     assert!(claimed.ids.is_empty(), "{claimed:?}");
     assert_eq!(claimed_rows(&pool, run).await, 0);
     let result = run_step(&state, run, &mock.source(JiraApi::Cloud), &limits())
