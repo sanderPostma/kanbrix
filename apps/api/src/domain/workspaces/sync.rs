@@ -3,7 +3,7 @@ use crate::common::error::AppError;
 use crate::common::outbound::pin_public_destination;
 use crate::common::state::AppState;
 use crate::domain::workspaces::import_numbers::{
-    plan_renumbering, ExistingIssue, IssueNumbers, Renumbered,
+    apply_moves, plan_import, ExistingIssue, PlanItem, Renumbered,
 };
 use crate::domain::workspaces::import_people::{self, PersonMatch, SourcePerson};
 use crate::domain::workspaces::jira_attachments::{self, SourceAttachment};
@@ -1430,28 +1430,79 @@ pub async fn import_project(
         .map(|(id, name)| (name.to_ascii_lowercase(), id))
         .collect();
 
-    let taken_numbers: HashSet<i32> =
-        sqlx::query_scalar::<_, i32>("SELECT issue_number FROM issues WHERE project_id = $1")
-            .bind(project_id)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(AppError::DatabaseError)?
-            .into_iter()
-            .collect();
-    // Sequential numbering continues from the counter, never below a number already in use.
-    let mut sequential_counter = taken_numbers.iter().copied().fold(issue_counter, i32::max);
-    let mut issue_numbers = req.keep_source_ids.then(|| {
-        IssueNumbers::new(
-            &final_key,
-            taken_numbers,
-            issue_counter,
-            req.issues.iter().map(|item| item.external_id.as_str()),
+    // Every issue of the project, read after the project row lock, decides the numbers.
+    let existing_issues: Vec<ExistingIssue> =
+        sqlx::query_as::<_, (Uuid, i32, Option<String>, Option<String>)>(
+            "SELECT id, issue_number, external_id, external_source FROM issues WHERE project_id = $1 ORDER BY issue_number",
         )
-    });
+        .bind(project_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(AppError::DatabaseError)?
+        .into_iter()
+        .map(|(id, number, external_id, external_source)| ExistingIssue {
+            id,
+            number,
+            external_id,
+            external_source,
+        })
+        .collect();
 
-    // Existing issues are only renumbered for Jira imports; other sources keep their numbers.
-    let renumber_source = source_id.filter(|id| req.keep_source_ids && id.starts_with("jira:"));
-    let mut created_ids: HashSet<Uuid> = HashSet::new();
+    // Which rows create an issue, decided before the first insert so every number is known.
+    // A row creates nothing when its title is empty, when it matches an existing issue, when the
+    // match has an unknown source, or when an earlier row created the same external ID.
+    let mut matches: Vec<Option<(Uuid, bool)>> = Vec::with_capacity(req.issues.len());
+    let mut plan_items: Vec<PlanItem<'_>> = Vec::with_capacity(req.issues.len());
+    let mut first_rows: HashSet<&str> = HashSet::new();
+    for item in &req.issues {
+        let ext_id = item.external_id.trim();
+        let ext_opt = if ext_id.is_empty() {
+            None
+        } else {
+            Some(ext_id)
+        };
+        let mut existing_match: Option<(Uuid, bool)> = None;
+        let mut creates = false;
+        if !item.title.trim().is_empty() {
+            // An ID the database cannot store matches nothing; its own row fails when it is
+            // reached, after the rows before it.
+            existing_match = if let Some(eid) = ext_opt.filter(|eid| !eid.contains('\0')) {
+                sqlx::query_as(
+                    "SELECT id, external_source IS NULL
+                     FROM issues
+                     WHERE project_id = $1 AND external_id = $2
+                       AND (COALESCE(external_source, '') = COALESCE($3, '') OR external_source IS NULL)
+                     ORDER BY external_source NULLS LAST LIMIT 1",
+                )
+                .bind(project_id)
+                .bind(eid)
+                .bind(source_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(AppError::DatabaseError)?
+            } else {
+                None
+            };
+            creates = existing_match.is_none() && ext_opt.is_none_or(|eid| first_rows.insert(eid));
+        }
+        matches.push(existing_match);
+        plan_items.push(PlanItem {
+            external_id: ext_opt,
+            creates,
+        });
+    }
+    let plan = plan_import(
+        &final_key,
+        source_id,
+        req.keep_source_ids,
+        &existing_issues,
+        issue_counter,
+        &plan_items,
+    );
+    // Existing issues move out of the way first; new issues are inserted on their final number.
+    apply_moves(&mut tx, project_id, &plan.moves).await?;
+    // Issues this import created, by external ID: a later row with the same ID updates them.
+    let mut created_by_external_id: HashMap<&str, Uuid> = HashMap::new();
 
     let mut imported_count = 0usize;
     let mut updated_count = 0usize;
@@ -1478,23 +1529,11 @@ pub async fn import_project(
         let norm_type = normalize_type(&item.issue_type);
         let norm_prio = normalize_priority(&item.priority);
 
-        let existing: Option<(Uuid, bool)> = if let Some(eid) = ext_opt {
-            sqlx::query_as(
-                "SELECT id, external_source IS NULL
-                 FROM issues
-                 WHERE project_id = $1 AND external_id = $2
-                   AND (COALESCE(external_source, '') = COALESCE($3, '') OR external_source IS NULL)
-                 ORDER BY external_source NULLS LAST LIMIT 1",
-            )
-            .bind(project_id)
-            .bind(eid)
-            .bind(source_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(AppError::DatabaseError)?
-        } else {
-            None
-        };
+        let existing = matches[idx].or_else(|| {
+            ext_opt
+                .and_then(|eid| created_by_external_id.get(eid))
+                .map(|&id| (id, false))
+        });
         if source_id.is_some() && existing.is_some_and(|(_, source_unknown)| source_unknown) {
             unknown_source_count += 1;
             outcomes.push(json!({
@@ -1563,13 +1602,9 @@ pub async fn import_project(
             .map_err(AppError::DatabaseError)?;
             eid
         } else {
-            let issue_number = match issue_numbers.as_mut() {
-                Some(numbers) => numbers.assign(ext_opt),
-                None => {
-                    sequential_counter += 1;
-                    sequential_counter
-                }
-            };
+            let issue_number = plan.numbers[idx].ok_or_else(|| {
+                AppError::Internal("Import number plan has no number for a new issue".into())
+            })?;
             let position = ((idx as f64) + 1.0) * 1000.0;
             sqlx::query_scalar::<_, Uuid>(
                 r#"
@@ -1595,7 +1630,9 @@ pub async fn import_project(
             .map_err(AppError::DatabaseError)?
         };
         if existing_id.is_none() {
-            created_ids.insert(issue_id);
+            if let Some(eid) = ext_opt {
+                created_by_external_id.insert(eid, issue_id);
+            }
         }
 
         if assignee_known {
@@ -1663,72 +1700,6 @@ pub async fn import_project(
         imported_count += 1;
     }
 
-    let mut renumbered = Vec::new();
-    let mut final_counter = sequential_counter;
-    if let Some(numbers) = &issue_numbers {
-        final_counter = numbers.counter();
-    }
-    if let Some(renumber_source) = renumber_source {
-        let existing: Vec<ExistingIssue> =
-            sqlx::query_as::<_, (Uuid, i32, Option<String>, Option<String>)>(
-                "SELECT id, issue_number, external_id, external_source FROM issues WHERE project_id = $1 ORDER BY issue_number",
-            )
-            .bind(project_id)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(AppError::DatabaseError)?
-            .into_iter()
-            .map(|(id, number, external_id, external_source)| ExistingIssue {
-                id,
-                number,
-                external_id,
-                external_source,
-            })
-            .collect();
-        let plan = plan_renumbering(&final_key, renumber_source, &existing);
-        if !plan.is_empty() {
-            // Park every moved issue on a negative number first so targets never collide.
-            let ids: Vec<Uuid> = plan.iter().map(|r| r.issue_id).collect();
-            let targets: Vec<i32> = plan.iter().map(|r| r.to).collect();
-            let parked = sqlx::query(
-                "UPDATE issues SET issue_number = -issue_number WHERE id = ANY($1) AND project_id = $2",
-            )
-            .bind(&ids)
-            .bind(project_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(AppError::DatabaseError)?
-            .rows_affected();
-            let placed = sqlx::query(
-                "UPDATE issues SET issue_number = moved.target
-                 FROM unnest($1::uuid[], $2::int[]) AS moved(id, target)
-                 WHERE issues.id = moved.id AND issues.project_id = $3",
-            )
-            .bind(&ids)
-            .bind(&targets)
-            .bind(project_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(AppError::DatabaseError)?
-            .rows_affected();
-            if parked != ids.len() as u64 || placed != ids.len() as u64 {
-                return Err(AppError::Conflict(
-                    "Issues changed while renumbering; retry the import".into(),
-                ));
-            }
-        }
-        // The counter is the highest number now in use and never drops below its old value.
-        let moved_to: HashMap<Uuid, i32> = plan.iter().map(|r| (r.issue_id, r.to)).collect();
-        final_counter = existing
-            .iter()
-            .map(|issue| moved_to.get(&issue.id).copied().unwrap_or(issue.number))
-            .fold(issue_counter, i32::max);
-        // Issues created by this import were only numbered temporarily; report existing ones.
-        renumbered = plan
-            .into_iter()
-            .filter(|r| !created_ids.contains(&r.issue_id))
-            .collect();
-    }
     let sprint_import = match (source_id, &req.sprints) {
         (Some(_), Some(sprints)) if !may_manage_sprints => SprintImport {
             imported: 0,
@@ -1741,7 +1712,7 @@ pub async fn import_project(
     };
 
     sqlx::query("UPDATE projects SET issue_counter = $1 WHERE id = $2")
-        .bind(final_counter)
+        .bind(plan.counter)
         .bind(project_id)
         .execute(&mut *tx)
         .await
@@ -1757,7 +1728,7 @@ pub async fn import_project(
         outcomes,
         skipped_count: req.issues.len() - imported_count,
         unknown_source_count,
-        renumbered,
+        renumbered: plan.moves,
         sprint_count: sprint_import.imported,
         sprints_skipped: sprint_import.skipped,
     }))
