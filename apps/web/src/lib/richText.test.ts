@@ -39,4 +39,13 @@ describe("richText", () => {
     expect(clean).toContain('class="doc-mention"');
     expect(clean).not.toContain("https://evil.example");
   });
+
+  it("keeps attachment URLs for pasted images and videos", () => {
+    const html =
+      '<p><img src="/api/v1/issues/i1/attachments/a1?inline=true" alt="shot.png"></p>' +
+      '<video controls="true" src="/api/v1/issues/i1/attachments/a2?inline=true"></video>';
+    const clean = sanitizeRichText(html);
+    expect(clean).toContain('src="/api/v1/issues/i1/attachments/a1?inline=true"');
+    expect(clean).toContain('src="/api/v1/issues/i1/attachments/a2?inline=true"');
+  });
 });

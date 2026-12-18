@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { lazy, Suspense, useContext, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import ReactMarkdown from "react-markdown";
 import { Node, mergeAttributes, type Editor } from "@tiptap/core";
@@ -17,7 +17,7 @@ import {
 } from "lucide-react";
 import { projectDocPath } from "../lib/docLinks";
 import { isRichText, sanitizeRichText } from "../lib/richText";
-import { mediaFiles } from "../lib/mediaUpload";
+import { MediaUploadContext, mediaFiles } from "../lib/mediaUpload";
 import { cn } from "../lib/utils";
 import { LinkDialog } from "./ui/ActionDialogs";
 import { ProjectSpinner } from "./ui/ProjectSpinner";
@@ -158,6 +158,8 @@ export default function RichText({
   const [htmlSource, setHtmlSource] = useState<string | null>(null);
   const [focused, setFocused] = useState(false);
   const [uploadError, setUploadError] = useState("");
+  const [uploadingCount, setUploadingCount] = useState(0);
+  const uploadMedia = useContext(MediaUploadContext);
   // Paste/drop handlers are registered once with the editor; they call the latest closure.
   const insertMediaRef = useRef<(files: File[]) => void>(() => undefined);
   const [mentionChoice, setMentionChoice] = useState<{ key: string; index: number } | null>(null);
@@ -226,10 +228,11 @@ export default function RichText({
   async function insertMediaFile(file: File) {
     const video = file.type.startsWith("video/");
     const kind = video ? "Video" : "Image";
-    if (file.size > MAX_INLINE_MEDIA_BYTES) {
+    if (!uploadMedia && file.size > MAX_INLINE_MEDIA_BYTES) {
       throw new Error(`${kind} is too large. Maximum inline size is 10 MiB.`);
     }
-    const src = await readFileAsDataUrl(file);
+    // In an issue, media becomes an attachment that the content links to; elsewhere it is inlined.
+    const src = uploadMedia ? await uploadMedia(file) : await readFileAsDataUrl(file);
     if (!editor || editor.isDestroyed) return;
     if (video) editor.chain().focus().insertContent({ type: "video", attrs: { src } }).run();
     else editor.chain().focus().setImage({ src, alt: file.name }).run();
@@ -239,8 +242,10 @@ export default function RichText({
     if (disabled) return;
     setUploadError("");
     for (const file of files) {
+      setUploadingCount(count => count + 1);
       insertMediaFile(file)
-        .catch(err => setUploadError(err instanceof Error ? err.message : "Could not add the file."));
+        .catch(err => setUploadError(err instanceof Error ? err.message : "Could not add the file."))
+        .finally(() => setUploadingCount(count => count - 1));
     }
   };
 
@@ -503,6 +508,11 @@ export default function RichText({
             </fieldset>
           )}
         </>
+      )}
+      {uploadingCount > 0 && (
+        <p role="status" className="border-t border-border px-3 py-1.5 text-xs text-muted-foreground">
+          Uploading {uploadingCount === 1 ? "attachment" : `${uploadingCount} attachments`}…
+        </p>
       )}
       {uploadError && (
         <p role="alert" className="border-t border-destructive/30 bg-destructive/10 px-3 py-1.5 text-xs text-destructive">
