@@ -48,6 +48,7 @@ AUTH_ALLOW_LOCAL_LOGIN=true
 ### Keep or Disable Local Email/Password Login
 - By default, `AUTH_ALLOW_LOCAL_LOGIN=true`, so existing email/password login and registration remain active alongside Keycloak.
 - To enforce Keycloak-only authentication, set `AUTH_ALLOW_LOCAL_LOGIN=false` (only takes effect when OIDC is configured).
+- To keep password login but stop open sign-up, set `AUTH_ALLOW_REGISTRATION=false`. Password registration then requires a workspace invitation link; existing users and SSO sign-in are unaffected.
 
 ### Single Logout (RP-Initiated Logout)
 - Enabled by default (`OIDC_SINGLE_LOGOUT=true`).

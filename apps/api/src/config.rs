@@ -18,6 +18,8 @@ pub struct AppConfig {
     pub auth_rate_limit_per_minute: u32,
     pub trust_proxy: bool,
     pub allow_local_login: bool,
+    /// Open self-registration. When false, only invited people can create a password account.
+    pub allow_registration: bool,
     pub backup_admin_user_id: Option<Uuid>,
     pub password_reset_workspace_id: Option<Uuid>,
     pub system_email_provider: Option<String>,
@@ -94,6 +96,10 @@ impl AppConfig {
                 .and_then(|value| value.trim().parse().ok())
                 .unwrap_or(false),
             allow_local_login: env::var("AUTH_ALLOW_LOCAL_LOGIN")
+                .ok()
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or(true),
+            allow_registration: env::var("AUTH_ALLOW_REGISTRATION")
                 .ok()
                 .and_then(|value| value.trim().parse().ok())
                 .unwrap_or(true),
