@@ -149,4 +149,84 @@ describe("ExternalSyncPanel", () => {
       { workflow_revision: 8, status_ids: { "QA Review": "column-2" } },
     ]);
   });
+
+  async function previewJira(extra: object, result: object = {}) {
+    vi.mocked(request).mockReset();
+    vi.mocked(request).mockImplementation(async path => {
+      if (path.endsWith("/sync/preview")) return {
+        provider: "jira", project_name: "Platform", project_key: "KEY", statuses: ["Todo"],
+        issues: [{ external_id: "KEY-1", title: "First", issue_type: "task", priority: "high",
+          status: "Todo", labels: [], sprint_ids: ["12"] }],
+        ...extra,
+      };
+      if (path === "/projects/p-1/workflow") return { revision: 1, columns: [{ id: "c-1", name: "Todo" }] };
+      return { project_id: "p-1", project_key: "KEY", imported_count: 1, updated_count: 0, skipped_count: 0, ...result };
+    });
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter><ExternalSyncPanel workspaceId="ws-1" jiraOnly /></MemoryRouter>
+      </QueryClientProvider>,
+    );
+    fireEvent.change(screen.getByLabelText("Jira Base URL"), { target: { value: "https://example.atlassian.net" } });
+    fireEvent.change(screen.getByLabelText("Jira API Token"), { target: { value: "secret-token" } });
+    fireEvent.change(screen.getByLabelText("Jira Project Key"), { target: { value: "KEY" } });
+    fireEvent.click(screen.getByRole("button", { name: /Fetch & Preview Tickets/ }));
+    await screen.findByText("1 Jira ticket in preview");
+  }
+
+  async function runImport() {
+    fireEvent.change(screen.getByRole("combobox", { name: "Destination project" }), { target: { value: "p-1" } });
+    await screen.findByRole("combobox", { name: "Map status Todo" });
+    fireEvent.click(screen.getByRole("button", { name: "Sync 1 Ticket to Kanbrix" }));
+    return screen.findByText(/1 created/);
+  }
+
+  const sprints = [
+    { external_id: "11", name: "Sprint 11", status: "completed" },
+    { external_id: "12", name: "Sprint 12", status: "active" },
+  ];
+
+  it("shows the Jira sprints it found and imports them", async () => {
+    await previewJira({ sprints }, { sprint_count: 2 });
+    expect(screen.getByRole("checkbox", { name: "Import sprints (1 active, 0 planned, 1 completed)" })).toBeChecked();
+    expect(await runImport()).toHaveTextContent("2 sprints imported.");
+    const sent = vi.mocked(request).mock.calls.find(([path]) => path.endsWith("/sync/import"));
+    const body = JSON.parse(String(sent?.[1]?.body));
+    expect(body.sprints).toEqual(sprints);
+    expect(body.issues[0].sprint_ids).toEqual(["12"]);
+  });
+
+  it("leaves the sprints out when the option is unticked, and ticks it again for the next preview", async () => {
+    await previewJira({ sprints });
+    fireEvent.click(screen.getByRole("checkbox", { name: /Import sprints/ }));
+    expect(screen.getByText(/Attachments, comments, assignees and sprints are excluded/)).toBeInTheDocument();
+    expect(await runImport()).not.toHaveTextContent(/sprint/);
+    const sent = vi.mocked(request).mock.calls.find(([path]) => path.endsWith("/sync/import"));
+    expect(JSON.parse(String(sent?.[1]?.body))).not.toHaveProperty("sprints");
+
+    fireEvent.change(screen.getByLabelText("Jira API Token"), { target: { value: "secret-token" } });
+    fireEvent.click(screen.getByRole("button", { name: /Fetch & Preview Tickets/ }));
+    await waitFor(() => expect(screen.getByRole("checkbox", { name: /Import sprints/ })).toBeChecked());
+  });
+
+  it("says so when the destination project has sprints turned off", async () => {
+    await previewJira({ sprints }, { sprint_count: 0, sprints_skipped: "disabled" });
+    expect(await runImport()).toHaveTextContent("Sprints are turned off for this project, so none were imported.");
+  });
+
+  it("says so when the user may not manage sprints", async () => {
+    await previewJira({ sprints }, { sprint_count: 0, sprints_skipped: "forbidden" });
+    expect(await runImport()).toHaveTextContent("You may not manage sprints in this workspace, so none were imported.");
+  });
+
+  it("warns before importing when Jira does not share its sprints", async () => {
+    await previewJira({ sprints: null });
+    expect(screen.getByText(/Jira did not share its sprint field/)).toBeInTheDocument();
+  });
+
+  it("stays quiet about sprints when the Jira project has none", async () => {
+    await previewJira({ sprints: [] });
+    expect(screen.queryByText(/sprint field/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("checkbox", { name: /Import sprints/ })).not.toBeInTheDocument();
+  });
 });

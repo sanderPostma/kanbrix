@@ -6,6 +6,17 @@ export interface SyncIssueItem {
   priority: string;
   status: string;
   labels: string[];
+  /** Source IDs of every sprint the issue was in. */
+  sprint_ids?: string[] | null;
+}
+
+export interface SyncSprint {
+  external_id: string;
+  name: string;
+  goal?: string | null;
+  status: "planned" | "active" | "completed";
+  start_date?: string | null;
+  end_date?: string | null;
 }
 
 export interface SyncPreviewData {
@@ -16,6 +27,8 @@ export interface SyncPreviewData {
   description?: string | null;
   statuses: string[];
   issues: SyncIssueItem[];
+  /** `null` when Jira would not say which field holds the sprints. */
+  sprints?: SyncSprint[] | null;
 }
 
 function normalizePriority(raw?: string): string {

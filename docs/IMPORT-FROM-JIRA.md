@@ -14,6 +14,20 @@ Try the migration with one project first. Kanbrix previews the issues and lets y
 
 Jira rich-text descriptions transfer as plain text. Jira preview fetches up to 10,000 issues, subject to the request size limit. For an import you plan to repeat, use the same destination project and keep the original issue keys. Kanbrix uses source IDs to update previous imports in that project.
 
+### Sprints
+
+A Jira import brings over every sprint its issues were in, including completed ones, with their name, goal, dates and state. Issues are placed as Jira places them:
+
+- An issue in an active or future sprint goes to that sprint.
+- A finished issue without one stays in the last completed sprint it was in. An issue counts as finished when you map its status to a Done column.
+- An unfinished issue that was only in completed sprints goes to the backlog.
+
+Untick **Import sprints** before importing to leave sprints out. Sprints already in the project then stay as they are.
+
+Import again into the same project to update sprints, or to add them to a project imported before Kanbrix read sprints. Jira's sprint names, goals, dates and states then replace those of the imported sprints. When a sprint turns out to be completed in Jira, its unfinished issues go to the backlog, including any you added in Kanbrix. Sprints you created in Kanbrix stay as they are, and an issue only leaves one when Jira has a sprint for it.
+
+Kanbrix keeps one sprint per issue, so earlier sprints of an issue are not recorded, and reports on completed sprints only count the issues that stayed in them. Sprints without any issue are not imported, nor are any for projects that have sprints turned off or by users who may not manage sprints.
+
 ![Example Kanbrix destination board with Backlog, To Do, In Progress, In Review, and Done columns](screenshots/kanban-board.png)
 
 [Kanbrix integration documentation](https://github.com/toozuuu/kanbrix#syncing-from-jira-github-linear--git-webhooks)
