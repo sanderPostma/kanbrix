@@ -9,6 +9,7 @@ use super::support::{
     mock_jira::{issue_id, MockJira, EMAIL, SPRINT_FIELD, TOKEN},
     test_config, test_pool, test_router, Fixture,
 };
+use super::sync_runs_start_test::destination;
 use axum::{
     body::Bytes,
     http::{HeaderValue, Method, StatusCode},
@@ -19,6 +20,7 @@ use axum::{
 use base64::Engine;
 use kanbrix_api::common::error::AppError;
 use kanbrix_api::common::state::AppState;
+use kanbrix_api::domain::workspaces::import_runs::start::{start_run, StartOutcome};
 use kanbrix_api::domain::workspaces::import_runs::{run_step, StepLimits, StepResult};
 use kanbrix_api::domain::workspaces::jira_source::{JiraApi, JiraSource};
 use serde_json::{json, Value};
@@ -1899,7 +1901,7 @@ async fn a_server_run_is_listed_and_scanned_from_start_to_finish() {
 
 // The mock, the four lanes and the database client need more than one thread, as in the server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn list_and_scan_80000_issues() {
+async fn list_scan_and_plan_80000_issues() {
     let pool = test_pool().await;
     let state = state_of(&pool);
     let app = test_router(pool.clone());
@@ -1939,7 +1941,7 @@ async fn list_and_scan_80000_issues() {
         lane.await.unwrap();
     }
     let took = started.elapsed();
-    eprintln!("list_and_scan_80000_issues: {took:?}");
+    eprintln!("list_scan_and_plan_80000_issues, list and scan: {took:?}");
 
     let json = get_run(&app, &fx, run).await;
     assert_eq!(json["status"], "ready");
@@ -1976,5 +1978,46 @@ async fn list_and_scan_80000_issues() {
     .unwrap();
     assert_eq!(first, "KEY-80000");
     assert_every_issue_has_one_outcome(&pool, run, 80_000).await;
+
+    // The plan over all 80,000 rows: every issue keeps the number of its key (the listing runs
+    // from KEY-80000 down), and nothing moves in an empty project.
+    let dest = destination(&pool, &fx).await;
+    let planning = Instant::now();
+    let StartOutcome::Started(opened) = start_run(
+        &state,
+        run,
+        fx.user_id,
+        dest.request(),
+        Duration::from_secs(120),
+    )
+    .await
+    .unwrap() else {
+        panic!("the start was still preparing after two minutes");
+    };
+    eprintln!(
+        "list_scan_and_plan_80000_issues, plan: {:?}",
+        planning.elapsed()
+    );
+    assert_eq!(opened.status, "importing");
+    let (wrong, numbered): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE planned_number IS DISTINCT FROM 80001 - seq),
+                count(planned_number)
+         FROM import_run_issues WHERE run_id = $1",
+    )
+    .bind(run)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((wrong, numbered), (0, 80_000));
+    let counter: i32 = sqlx::query_scalar("SELECT issue_counter FROM projects WHERE id = $1")
+        .bind(dest.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(counter, 80_000);
+    let json = get_run(&app, &fx, run).await;
+    assert_eq!(json["status"], "importing");
+    assert_eq!(json["issues"]["pending"], 80_000);
+    assert_eq!(json["renumbered_count"], 0);
     cleanup(&pool, &[fx]).await;
 }

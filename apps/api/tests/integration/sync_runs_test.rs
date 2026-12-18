@@ -197,6 +197,17 @@ fn run_routes(fx: &Fixture, run: Uuid) -> Vec<(Method, String, Value)> {
             format!("{}/people?limit=10", run_path(fx, run)),
             json!({}),
         ),
+        (
+            Method::POST,
+            format!("{}/start", run_path(fx, run)),
+            json!({"target_project_id": Uuid::new_v4(),
+                   "status_mapping": {"workflow_revision": 0, "status_ids": {}}}),
+        ),
+        (
+            Method::PATCH,
+            format!("{}/mapping", run_path(fx, run)),
+            json!({"status_ids": {}}),
+        ),
     ]
 }
 
@@ -852,7 +863,7 @@ async fn run_json_has_every_field_of_a_run() {
     );
     assert_eq!(
         json["options"],
-        json!({"keep_source_ids": true, "import_attachments": false})
+        json!({"keep_source_ids": true, "import_attachments": false, "import_sprints": false})
     );
     assert_eq!(json["renumbered_count"], 2);
     assert_eq!(

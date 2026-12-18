@@ -23,8 +23,8 @@ macro_rules! run_columns {
         "id, workspace_id, created_by, started_by, provider, source_id, base_url, api_version,
          source_project_id, source_project_key, source_project_name, status, list_cursor,
          estimated_total, batch_size, project_id, status_ids, keep_source_ids,
-         import_attachments, prepare_error, sprint_field, sprint_field_known, created_at,
-         finished_at"
+         import_attachments, import_sprints, sprints_state, sprints_reason, prepare_error,
+         sprint_field, sprint_field_known, created_at, finished_at"
     };
 }
 
@@ -50,6 +50,11 @@ pub struct ImportRun {
     pub status_ids: Option<Value>,
     pub keep_source_ids: Option<bool>,
     pub import_attachments: Option<bool>,
+    pub import_sprints: Option<bool>,
+    /// `none`, `pending`, `done`, `failed` or `skipped`; decided when the import starts.
+    pub sprints_state: String,
+    /// Why the sprints are skipped, or why they are not known.
+    pub sprints_reason: Option<String>,
     pub prepare_error: Option<String>,
     /// The id of the site's sprint field. `None` with `sprint_field_known`: the site has none.
     pub sprint_field: Option<String>,
@@ -87,6 +92,79 @@ pub(crate) async fn load_run(pool: &PgPool, ws: Uuid, run_id: Uuid) -> Result<Im
     .fetch_optional(pool)
     .await?
     .ok_or_else(|| AppError::NotFound("Import run not found".into()))
+}
+
+/// The run with this id, whatever its workspace: for callers that were given the workspace's
+/// run by a route already.
+pub(crate) async fn run_by_id(pool: &PgPool, run_id: Uuid) -> Result<ImportRun, AppError> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        run_columns!(),
+        " FROM import_runs WHERE id = $1"
+    ))
+    .bind(run_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Import run not found".into()))
+}
+
+/// Locks the run `FOR UPDATE` and reads it, unless another transaction holds any lock on it:
+/// then `None`, without waiting. A start that finds the run locked knows a plan is under way.
+pub(crate) async fn lock_run_unless_busy(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    run_id: Uuid,
+) -> Result<Option<ImportRun>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        run_columns!(),
+        " FROM import_runs WHERE id = $1 FOR UPDATE SKIP LOCKED"
+    ))
+    .bind(run_id)
+    .fetch_optional(&mut **tx)
+    .await
+}
+
+// A change of a run waits at most two seconds for a lock on it: lanes and other changes hold it
+// for milliseconds, a plan that numbers all issues for much longer.
+/// The 409 for a run that stayed locked for longer than `LOCK_WAIT`.
+const LOCKED: &str =
+    "The import is busy being prepared and cannot be changed yet. Try again in a moment.";
+
+/// Locks the run `FOR UPDATE`, waiting at most `LOCK_WAIT` for the transaction that holds it:
+/// 409 after that. `None` when the run does not exist. The wait limit is lifted again for the
+/// rest of the transaction.
+pub(crate) async fn lock_run_briefly(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ws: Uuid,
+    run_id: Uuid,
+) -> Result<Option<ImportRun>, AppError> {
+    sqlx::query("SET LOCAL lock_timeout = '2s'")
+        .execute(&mut **tx)
+        .await?;
+    let run = sqlx::query_as(concat!(
+        "SELECT ",
+        run_columns!(),
+        " FROM import_runs WHERE id = $1 AND workspace_id = $2 FOR UPDATE"
+    ))
+    .bind(run_id)
+    .bind(ws)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(lock_refused)?;
+    sqlx::query("SET LOCAL lock_timeout = 0")
+        .execute(&mut **tx)
+        .await?;
+    Ok(run)
+}
+
+/// An error of a locking statement: the 409 when the lock was not granted in time.
+fn lock_refused(error: sqlx::Error) -> AppError {
+    match &error {
+        sqlx::Error::Database(db) if db.code().as_deref() == Some("55P03") => {
+            AppError::Conflict(LOCKED.into())
+        }
+        _ => AppError::from(error),
+    }
 }
 
 /// Stores a new run in `listing` and deletes the workspace's runs that ended
@@ -138,17 +216,16 @@ pub async fn insert_run(
     Ok(run)
 }
 
-/// Cancels an unfinished run. Everything imported stays; the people rows go in
-/// the same transaction. A cancelled run is returned as it is; a finished one is 409.
+/// Cancels an unfinished run. Everything imported stays, and so do the numbers and moves a
+/// start planned; the people rows go in the same transaction. A cancelled run is returned as it
+/// is; a finished one is 409, and so is one whose plan is under way.
 pub async fn cancel_run(pool: &PgPool, ws: Uuid, run_id: Uuid) -> Result<ImportRun, AppError> {
     let mut tx = pool.begin().await?;
-    let status: Option<String> = sqlx::query_scalar(
-        "SELECT status FROM import_runs WHERE id = $1 AND workspace_id = $2 FOR UPDATE",
-    )
-    .bind(run_id)
-    .bind(ws)
-    .fetch_optional(&mut *tx)
-    .await?;
+    // A lane or another cancel holds the run for milliseconds. A start that plans the numbers
+    // holds it for the whole plan: waiting for that would hang the request, so it is refused.
+    let status = lock_run_briefly(&mut tx, ws, run_id)
+        .await?
+        .map(|run| run.status);
     match status.as_deref() {
         None => return Err(AppError::NotFound("Import run not found".into())),
         Some("finished") => {
@@ -527,6 +604,7 @@ pub async fn run_json(pool: &PgPool, runs: &[ImportRun]) -> Result<Vec<Value>, A
                 "options": (run.keep_source_ids.is_some() || run.import_attachments.is_some()).then(|| json!({
                     "keep_source_ids": run.keep_source_ids.unwrap_or(false),
                     "import_attachments": run.import_attachments.unwrap_or(false),
+                    "import_sprints": run.import_sprints.unwrap_or(false),
                 })),
                 "renumbered_count": moves.get(&run.id).copied().unwrap_or(0),
                 "sprints": {

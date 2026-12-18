@@ -207,6 +207,20 @@ pub enum SprintsSkipped {
     Forbidden,
 }
 
+impl SprintsSkipped {
+    /// The sentence that tells a person why the sprints were left out.
+    pub fn reason(self) -> &'static str {
+        match self {
+            SprintsSkipped::Disabled => {
+                "Sprints are turned off for this project, so none were imported."
+            }
+            SprintsSkipped::Forbidden => {
+                "You may not manage sprints in this workspace, so none were imported."
+            }
+        }
+    }
+}
+
 /// What an import did with the sprints it was given.
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct SprintImport {

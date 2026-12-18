@@ -6,6 +6,7 @@ use crate::domain::workspaces::import_numbers::{
     apply_moves, plan_import, ExistingIssue, PlanItem, Renumbered,
 };
 use crate::domain::workspaces::import_people::{self, PersonMatch, SourcePerson};
+use crate::domain::workspaces::import_runs;
 use crate::domain::workspaces::import_write::{
     create_import_project, find_existing, import_item, lock_matching_issues, resolve_status,
     ExistingMatch, LabelCache, WriteContext, WriteItem, Written, EMPTY_TITLE,
@@ -1269,13 +1270,10 @@ pub async fn import_project(
                 "The destination project was archived.".into(),
             ));
         }
+        // No run may be importing into the project while this import writes to it.
+        import_runs::start::refuse_while_importing(&mut tx, id, None).await?;
         if let Some(mapping) = &req.status_mapping {
-            if mapping.workflow_revision != revision {
-                return Err(AppError::Conflict(
-                    "The destination workflow changed. Review the status mappings and try again."
-                        .into(),
-                ));
-            }
+            check_workflow_revision(mapping.workflow_revision, revision)?;
         }
         (id, key, counter)
     } else {
@@ -1510,18 +1508,32 @@ pub async fn import_project(
     }))
 }
 
-fn validate_import_status_mapping(
-    mapping: &ImportStatusMapping,
-    issues: &[SyncIssueItem],
+/// 409 when the destination workflow is not the one the mapping was made for.
+pub(crate) fn check_workflow_revision(given: i64, current: i64) -> Result<(), AppError> {
+    if given == current {
+        Ok(())
+    } else {
+        Err(AppError::Conflict(
+            "The destination workflow changed. Review the status mappings and try again.".into(),
+        ))
+    }
+}
+
+/// Checks a mapping of source statuses to destination columns: every status in `used` needs a
+/// column (400 otherwise), and every column the mapping gives for them must still be one of the
+/// destination's (409 otherwise).
+pub(crate) fn check_status_mapping<'a>(
+    status_ids: &HashMap<String, Uuid>,
+    used: impl IntoIterator<Item = &'a str>,
     statuses: &[(Uuid, String, String)],
 ) -> Result<(), AppError> {
     let destination_ids: BTreeSet<_> = statuses.iter().map(|entry| entry.0).collect();
-    for issue in issues.iter().filter(|issue| !issue.title.trim().is_empty()) {
-        let Some(id) = mapping.status_ids.get(&issue.status) else {
-            let label = if issue.status.trim().is_empty() {
+    for status in used {
+        let Some(id) = status_ids.get(status) else {
+            let label = if status.trim().is_empty() {
                 "(No Jira status)"
             } else {
-                &issue.status
+                status
             };
             return Err(AppError::BadRequest(format!(
                 "Choose a destination column for {label}."
@@ -1534,6 +1546,21 @@ fn validate_import_status_mapping(
         }
     }
     Ok(())
+}
+
+fn validate_import_status_mapping(
+    mapping: &ImportStatusMapping,
+    issues: &[SyncIssueItem],
+    statuses: &[(Uuid, String, String)],
+) -> Result<(), AppError> {
+    check_status_mapping(
+        &mapping.status_ids,
+        issues
+            .iter()
+            .filter(|issue| !issue.title.trim().is_empty())
+            .map(|issue| issue.status.as_str()),
+        statuses,
+    )
 }
 
 pub async fn seed_demo(
