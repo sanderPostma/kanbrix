@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import ReactMarkdown from "react-markdown";
-import { Node, mergeAttributes, type Editor } from "@tiptap/core";
+import { Mark, Node, mergeAttributes, type Editor } from "@tiptap/core";
 import { EditorContent, useEditor, useEditorState } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import { TableKit } from "@tiptap/extension-table";
@@ -124,6 +124,29 @@ const VideoNode = Node.create({
   },
 });
 
+// Jira subscript and superscript text. Only the stored tags are supported; there is no toolbar button.
+const SubscriptMark = Mark.create({
+  name: "subscript",
+  excludes: "superscript",
+  parseHTML() {
+    return [{ tag: "sub" }];
+  },
+  renderHTML({ HTMLAttributes }) {
+    return ["sub", HTMLAttributes, 0];
+  },
+});
+
+const SuperscriptMark = Mark.create({
+  name: "superscript",
+  excludes: "subscript",
+  parseHTML() {
+    return [{ tag: "sup" }];
+  },
+  renderHTML({ HTMLAttributes }) {
+    return ["sup", HTMLAttributes, 0];
+  },
+});
+
 const MAX_INLINE_MEDIA_BYTES = 10 * 1024 * 1024;
 
 function readFileAsDataUrl(file: File): Promise<string> {
@@ -170,6 +193,8 @@ export default function RichText({
       StarterKit.configure({ codeBlock: false, link: { openOnClick: false, defaultProtocol: "https" } }),
       TableKit.configure({ table: { renderWrapper: true } }),
       Highlight,
+      SubscriptMark,
+      SuperscriptMark,
       Image.configure({ allowBase64: true }),
       VideoNode,
       MentionNode,

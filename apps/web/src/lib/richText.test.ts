@@ -39,4 +39,15 @@ describe("richText", () => {
     expect(clean).toContain('class="doc-mention"');
     expect(clean).not.toContain("https://evil.example");
   });
+
+  it("keeps subscript, superscript, highlight, status code and merged table cells", () => {
+    const html =
+      '<p>H<sub>2</sub>O x<sup>2</sup> <mark>lit</mark> <code>DONE</code></p>' +
+      '<table><tbody><tr><th colspan="2"><p>a</p></th></tr><tr><td rowspan="3"><p>b</p></td><td><p>c</p></td></tr></tbody></table>';
+    const clean = sanitizeRichText(html);
+    expect(clean).toContain("H<sub>2</sub>O x<sup>2</sup>");
+    expect(clean).toContain("<mark>lit</mark> <code>DONE</code>");
+    expect(clean).toContain('<th colspan="2">');
+    expect(clean).toContain('<td rowspan="3">');
+  });
 });
