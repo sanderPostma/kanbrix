@@ -1190,3 +1190,27 @@ pub(crate) async fn write_scan(
     tx.commit().await?;
     Ok(Written::Saved)
 }
+
+/// One person of a run, for the matching against workspace members.
+pub(crate) async fn run_people(
+    pool: &PgPool,
+    run_id: Uuid,
+) -> Result<Vec<crate::domain::workspaces::import_people::SourcePerson>, AppError> {
+    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        r#"SELECT account_id, display_name, email FROM import_run_people
+           WHERE run_id = $1 ORDER BY account_id COLLATE "C""#,
+    )
+    .bind(run_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(account_id, display_name, email)| {
+            crate::domain::workspaces::import_people::SourcePerson {
+                account_id,
+                display_name,
+                email,
+            }
+        })
+        .collect())
+}

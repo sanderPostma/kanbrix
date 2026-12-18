@@ -192,6 +192,11 @@ fn run_routes(fx: &Fixture, run: Uuid) -> Vec<(Method, String, Value)> {
             format!("{}/step", run_path(fx, run)),
             json!({"email": EMAIL, "token": TOKEN}),
         ),
+        (
+            Method::GET,
+            format!("{}/people?limit=10", run_path(fx, run)),
+            json!({}),
+        ),
     ]
 }
 

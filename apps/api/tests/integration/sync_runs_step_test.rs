@@ -421,19 +421,28 @@ async fn scan_collects_total_statuses_people_attachments_and_sample() {
 
     // Reporters, assignees and comment authors: acc-0 to acc-4, none is a member.
     assert_eq!(people_count(&pool, run).await, 5);
-    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT account_id, display_name, email FROM import_run_people
-         WHERE run_id = $1 ORDER BY account_id",
+    let people = json_request(
+        &app,
+        &fx.token,
+        Method::GET,
+        &format!("{}/people", run_path(&fx, run)),
+        json!({}),
+        StatusCode::OK,
     )
-    .bind(run)
-    .fetch_all(&pool)
-    .await
-    .unwrap();
-    let ids: Vec<&str> = rows.iter().map(|person| person.0.as_str()).collect();
+    .await;
+    assert_eq!(people["unmatched_count"], 5);
+    assert_eq!(people["by_name_count"], 0);
+    assert_eq!(people["next"], Value::Null);
+    let rows = people["people"].as_array().unwrap();
+    let ids: Vec<&str> = rows
+        .iter()
+        .map(|p| p["account_id"].as_str().unwrap())
+        .collect();
     assert_eq!(ids, ["acc-0", "acc-1", "acc-2", "acc-3", "acc-4"]);
-    assert_eq!(rows[0].1, "Jane Doe");
-    assert_eq!(rows[0].2.as_deref(), Some("user0@example.test"));
-    assert_eq!(rows[1].2, None);
+    assert_eq!(rows[0]["display_name"], "Jane Doe");
+    assert_eq!(rows[0]["email"], "user0@example.test");
+    assert_eq!(rows[1]["email"], Value::Null);
+    assert_eq!(rows[0]["matched"], "none");
 
     // Each issue was asked for once, and the listing was read once.
     let fetched = fetched_ids(&mock);
@@ -554,6 +563,7 @@ pub(super) async fn people_ids(pool: &PgPool, run: Uuid) -> Vec<String> {
 async fn a_person_who_only_wrote_a_restricted_comment_or_an_internal_note_is_not_listed() {
     let pool = test_pool().await;
     let state = state_of(&pool);
+    let app = test_router(pool.clone());
     let fx = fixture(&pool, "Owner").await;
     let mock = MockJira::new(100).await;
     mock.set(|s| {
@@ -578,6 +588,25 @@ async fn a_person_who_only_wrote_a_restricted_comment_or_an_internal_note_is_not
     drive(&state, run, &mock.source(JiraApi::Cloud), "ready").await;
     assert_eq!(people_ids(&pool, run).await, ["acc-3", "acc-4"]);
 
+    let page = json_request(
+        &app,
+        &fx.token,
+        Method::GET,
+        &format!("{}/people", run_path(&fx, run)),
+        json!({}),
+        StatusCode::OK,
+    )
+    .await;
+    let listed: Vec<&str> = page["people"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["account_id"].as_str().unwrap())
+        .collect();
+    assert!(
+        !listed.contains(&"acc-0") && !listed.contains(&"acc-1"),
+        "{listed:?}"
+    );
     cleanup(&pool, &[fx]).await;
 }
 
@@ -1606,17 +1635,22 @@ async fn step_route_checks_run_provider_and_token() {
     let site = "https://8.8.8.8";
     approve(&pool, &fx, site).await;
 
-    // A run of another workspace is not found.
+    // A run of another workspace is not found, for the step and for the people.
     let foreign = add_run_with(&pool, other.workspace_id, "jira", "ready", site, None).await;
-    json_request(
-        &app,
-        &fx.token,
-        Method::POST,
-        &format!("{}/step", run_path(&fx, foreign)),
-        step_body(),
-        StatusCode::NOT_FOUND,
-    )
-    .await;
+    for (method, path, body) in [
+        (
+            Method::POST,
+            format!("{}/step", run_path(&fx, foreign)),
+            step_body(),
+        ),
+        (
+            Method::GET,
+            format!("{}/people", run_path(&fx, foreign)),
+            json!({}),
+        ),
+    ] {
+        json_request(&app, &fx.token, method, &path, body, StatusCode::NOT_FOUND).await;
+    }
     // An unknown run is the same.
     json_request(
         &app,
@@ -1714,6 +1748,108 @@ async fn step_repeats_address_pinning_on_every_call() {
         StatusCode::FORBIDDEN,
     )
     .await;
+    cleanup(&pool, &[fx]).await;
+}
+
+// ---- people --------------------------------------------------------------------
+
+#[tokio::test]
+async fn people_lists_unmatched_and_by_name_in_pages() {
+    let pool = test_pool().await;
+    let app = test_router(pool.clone());
+    let fx = fixture(&pool, "Owner").await;
+    let member_email: String = sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
+        .bind(fx.user_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let run = add_run(&pool, fx.workspace_id, "ready").await;
+    // b: matched by email, so not listed. c: the name of the only member, no
+    // email: matched by name. The rest are unmatched; a1 has a wrong email.
+    let people: [(&str, &str, Option<&str>); 6] = [
+        (
+            "a1",
+            "Endpoint Test User",
+            Some("not-the-member@example.test"),
+        ),
+        ("b", "Anyone", Some(member_email.as_str())),
+        ("c", "Endpoint Test User", None),
+        ("d", "Dee", None),
+        ("e", "Eve", Some("eve@example.test")),
+        ("f", "", None),
+    ];
+    for (id, name, email) in people {
+        sqlx::query(
+            "INSERT INTO import_run_people (run_id, account_id, display_name, email)
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(run)
+        .bind(id)
+        .bind(name)
+        .bind(email)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let path = format!("{}/people", run_path(&fx, run));
+    let get = |query: String| {
+        let (app, token, path) = (app.clone(), fx.token.clone(), path.clone());
+        async move {
+            json_request(
+                &app,
+                &token,
+                Method::GET,
+                &format!("{path}{query}"),
+                json!({}),
+                StatusCode::OK,
+            )
+            .await
+        }
+    };
+
+    let page = get("?limit=2".into()).await;
+    assert_eq!(page["unmatched_count"], 4, "a1, d, e and f");
+    assert_eq!(page["by_name_count"], 1, "c");
+    let ids = |page: &Value| -> Vec<String> {
+        page["people"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["account_id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(ids(&page), ["a1", "c"]);
+    assert_eq!(page["next"], "c");
+    assert_eq!(page["people"][1]["matched"], "name");
+    assert_eq!(page["people"][1]["user_id"], json!(fx.user_id));
+    assert_eq!(page["people"][1]["member_name"], "Endpoint Test User");
+    assert_eq!(page["people"][0]["matched"], "none");
+    assert_eq!(page["people"][0]["user_id"], Value::Null);
+
+    let page = get("?limit=2&after=c".into()).await;
+    assert_eq!(ids(&page), ["d", "e"]);
+    assert_eq!(page["next"], "e");
+    let page = get("?limit=2&after=e".into()).await;
+    assert_eq!(ids(&page), ["f"]);
+    assert_eq!(page["next"], Value::Null);
+    // The counts do not depend on the page.
+    assert_eq!(page["unmatched_count"], 4);
+    assert_eq!(page["by_name_count"], 1);
+
+    // The default limit is 200; the limit must be 1 to 1000.
+    assert_eq!(ids(&get(String::new()).await).len(), 5);
+    for limit in ["0", "1001", "-1"] {
+        json_request(
+            &app,
+            &fx.token,
+            Method::GET,
+            &format!("{path}?limit={limit}"),
+            json!({}),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    assert_eq!(ids(&get("?limit=1000".into()).await).len(), 5);
     cleanup(&pool, &[fx]).await;
 }
 
