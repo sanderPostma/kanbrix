@@ -787,14 +787,11 @@ pub(crate) async fn fetch_comments_with_limits(
         };
         let status = response.status();
         if !status.is_success() {
-            // Jira's response text is never read or passed on; the hint is ours.
-            let hint = match status.as_u16() {
-                401 => "Check the email and API token.",
-                403 => "The account may not be allowed to see this issue's comments.",
-                404 => "Jira could not find this issue.",
-                _ => "",
-            };
-            return Err(JiraFetchError::Http(status.as_u16(), hint.to_string()));
+            return Err(status_error(
+                status,
+                "The account may not be allowed to see this issue's comments.",
+                "Jira could not find this issue.",
+            ));
         }
         let Some(bytes) = read_capped(response, limits.page_bytes).await? else {
             if page_size > 1 {
@@ -872,6 +869,41 @@ pub(crate) async fn fetch_comments_with_limits(
             return Err(JiraFetchError::Incomplete);
         }
     }
+}
+
+/// The error for a status that is not a success. Jira's response text is never
+/// read or passed on; the hint is ours.
+pub(crate) fn status_error(
+    status: reqwest::StatusCode,
+    forbidden_hint: &str,
+    not_found_hint: &str,
+) -> JiraFetchError {
+    let hint = match status.as_u16() {
+        401 => "Check the email and API token.",
+        403 => forbidden_hint,
+        404 => not_found_hint,
+        _ => "",
+    };
+    JiraFetchError::Http(status.as_u16(), hint.to_string())
+}
+
+/// Passes a successful response on. 429 becomes `RateLimited` with its
+/// `Retry-After`, every other status an error that keeps the status code.
+pub(crate) fn check_status(
+    response: reqwest::Response,
+    forbidden_hint: &str,
+    not_found_hint: &str,
+) -> Result<reqwest::Response, JiraFetchError> {
+    let status = response.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(JiraFetchError::RateLimited {
+            retry_after_secs: retry_after(&response),
+        });
+    }
+    if !status.is_success() {
+        return Err(status_error(status, forbidden_hint, not_found_hint));
+    }
+    Ok(response)
 }
 
 pub(crate) fn transport_error(err: reqwest::Error) -> JiraFetchError {

@@ -9,8 +9,9 @@ use crate::domain::issues::attachments::{
 };
 use crate::domain::workspaces::jira_adf;
 use crate::domain::workspaces::jira_content::{
-    ensure_imported_from, jira_get, jira_get_accepting, load_issue_source, lock_active_issue,
-    read_capped, require_integration_admin, retry_after, transport_error, JiraAuth, JiraFetchError,
+    check_status, ensure_imported_from, jira_get, jira_get_accepting, load_issue_source,
+    lock_active_issue, read_capped, require_integration_admin, retry_after, transport_error,
+    JiraAuth, JiraFetchError,
 };
 use crate::domain::workspaces::sync::{approved_jira_url, jira_base, pinned_jira_download_client};
 use axum::{
@@ -321,22 +322,12 @@ pub(crate) async fn fetch_issue_attachments(
         .send()
         .await
         .map_err(transport_error)?;
+    let response = check_status(
+        response,
+        "The account may not be allowed to see this issue.",
+        "Jira could not find this issue.",
+    )?;
     let status = response.status();
-    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        return Err(JiraFetchError::RateLimited {
-            retry_after_secs: retry_after(&response),
-        });
-    }
-    if !status.is_success() {
-        // Jira's response text is never read or passed on; the hint is ours.
-        let hint = match status.as_u16() {
-            401 => "Check the email and API token.",
-            403 => "The account may not be allowed to see this issue.",
-            404 => "Jira could not find this issue.",
-            _ => "",
-        };
-        return Err(JiraFetchError::Http(status.as_u16(), hint.to_string()));
-    }
     let Some(bytes) = read_capped(response, MAX_LIST_BYTES).await? else {
         return Err(JiraFetchError::Http(
             status.as_u16(),
