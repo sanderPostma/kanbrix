@@ -387,6 +387,7 @@ async fn the_step_deadline_passing_during_the_probe_charges_nothing() {
         total: Duration::from_millis(1500),
         claim: Duration::from_secs(60),
         attempt_spacing: Duration::ZERO,
+        ..StepLimits::default()
     };
     let started = Instant::now();
     let outcome = run_step(
@@ -686,6 +687,7 @@ async fn a_lane_changes_the_batch_size_only_if_it_still_has_the_value_it_claimed
         total: Duration::from_secs(20),
         claim: Duration::from_secs(60),
         attempt_spacing: Duration::ZERO,
+        ..StepLimits::default()
     };
 
     // A full batch succeeds, but another lane changed the size meanwhile: no growth.
@@ -804,6 +806,7 @@ fn one_unit() -> StepLimits {
         total: Duration::from_secs(20),
         claim: Duration::from_secs(60),
         attempt_spacing: Duration::ZERO,
+        ..StepLimits::default()
     }
 }
 
@@ -967,6 +970,7 @@ async fn a_stale_lane_that_returns_late_writes_nothing_when_another_took_one_of_
         total: Duration::from_secs(20),
         claim: Duration::from_millis(200),
         attempt_spacing: Duration::ZERO,
+        ..StepLimits::default()
     };
     let held_a = mock.hold("POST /rest/api/3/issue/bulkfetch");
     let lane_a = tokio::spawn({
@@ -1187,6 +1191,7 @@ async fn a_lane_whose_lease_expired_cannot_write_its_page() {
         total: Duration::from_secs(20),
         claim: Duration::from_millis(200),
         attempt_spacing: Duration::ZERO,
+        ..StepLimits::default()
     };
 
     let held = mock.hold(SEARCH);
@@ -1241,6 +1246,7 @@ async fn a_lane_refused_with_400_cannot_clear_the_cursor_of_the_lane_that_holds_
         total: Duration::from_secs(20),
         claim: Duration::from_millis(200),
         attempt_spacing: Duration::ZERO,
+        ..StepLimits::default()
     };
 
     // Lane A reads the page at 'tok:100' and its lease runs out.
@@ -1310,6 +1316,7 @@ async fn a_crashed_listing_lane_costs_at_most_the_expiry_and_the_others_are_told
         total: Duration::from_secs(50),
         claim: Duration::from_millis(600),
         attempt_spacing: Duration::ZERO,
+        ..StepLimits::default()
     };
 
     let held = mock.hold(SEARCH);
@@ -1486,6 +1493,7 @@ fn short_total() -> StepLimits {
         total: Duration::from_millis(1500),
         claim: Duration::from_secs(60),
         attempt_spacing: Duration::ZERO,
+        ..StepLimits::default()
     }
 }
 
@@ -1529,6 +1537,7 @@ async fn the_last_read_of_the_run_obeys_the_steps_total_deadline() {
         total: Duration::from_millis(1500),
         claim: Duration::from_secs(60),
         attempt_spacing: Duration::ZERO,
+        ..StepLimits::default()
     };
 
     let (first, second) = (

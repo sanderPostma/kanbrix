@@ -15,8 +15,8 @@
 use crate::domain::workspaces::import_people::{self, SourcePerson};
 use crate::domain::workspaces::jira_attachments;
 use crate::domain::workspaces::jira_content::{
-    check_status, comment_is_restricted, jira_get, jira_post, parse_comment, read_capped,
-    transport_error, JiraAuth, JiraComment, JiraFetchError,
+    check_status, comment_is_restricted, fetch_comments_with_limits, jira_get, jira_post,
+    parse_comment, read_capped, transport_error, JiraAuth, JiraComment, JiraFetchError, ReadLimits,
 };
 use crate::domain::workspaces::jira_sprints::{self, SyncSprint};
 use crate::domain::workspaces::sync::{
@@ -72,7 +72,9 @@ pub struct JiraProject {
 }
 
 /// A client for one Jira site and one login. The token and the email exist only
-/// here and in the requests; `Debug` hides both.
+/// here and in the requests; `Debug` hides both. A background job owns a copy: the login
+/// lives in the memory of the task and nowhere else.
+#[derive(Clone)]
 pub struct JiraSource {
     /// Already pinned to a public address by the caller.
     pub client: reqwest::Client,
@@ -630,6 +632,41 @@ impl JiraSource {
         }
     }
 
+    /// Every comment of one issue, by Jira's numeric id (Jira takes the id where it takes the
+    /// key), with the reader and the limits of the comments endpoint. A thread is never returned
+    /// in part. Cloud only: Server runs have no comments.
+    pub async fn comments(
+        &self,
+        issue_id: &str,
+        limits: &ReadLimits,
+    ) -> Result<Vec<JiraComment>, JiraFetchError> {
+        if !is_numeric_id(issue_id) {
+            return Err(refuse("issue id"));
+        }
+        fetch_comments_with_limits(&self.client, &self.base, &self.auth(), issue_id, limits).await
+    }
+
+    /// The numeric id of the project the issue is in now, by the issue's numeric id, which stays
+    /// the same when the issue moves. `None` when Jira does not say it; a 404 error when the issue
+    /// is gone or not visible. Cloud only, like `comments`.
+    pub async fn project_of(&self, issue_id: &str) -> Result<Option<String>, JiraFetchError> {
+        if !is_numeric_id(issue_id) {
+            return Err(refuse("issue id"));
+        }
+        let auth = self.auth();
+        let issue = self
+            .call(jira_get(
+                &self.client,
+                &self.url(&format!("/rest/api/3/issue/{issue_id}?fields=project")),
+                &auth,
+            ))
+            .await?;
+        Ok(
+            project_id_of(&issue)
+                .filter(|_| json_string(&issue, "id").as_deref() == Some(issue_id)),
+        )
+    }
+
     async fn fetch_cloud(
         &self,
         ids: &[String],
@@ -816,6 +853,14 @@ fn issue_ids(answer: &Value) -> Result<Vec<String>, JiraFetchError> {
         .collect()
 }
 
+/// The id of the project an issue says it is in. An id that is not a number says nothing.
+fn project_id_of(issue: &Value) -> Option<String> {
+    issue
+        .pointer("/fields/project")
+        .and_then(|project| json_string(project, "id"))
+        .filter(|id| is_numeric_id(id))
+}
+
 fn fetched_issue(
     item: &Value,
     api: JiraApi,
@@ -836,11 +881,7 @@ fn fetched_issue(
     Ok(FetchedIssue {
         source_id,
         item: parsed.item,
-        // An id that is not a number says nothing about the project.
-        project_id: item
-            .pointer("/fields/project")
-            .and_then(|project| json_string(project, "id"))
-            .filter(|id| is_numeric_id(id)),
+        project_id: project_id_of(item),
         comments,
         // Runs keep people on screen for other admins: only those a reader of
         // the public thread would see.

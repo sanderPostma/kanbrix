@@ -7,7 +7,9 @@
 //! id and the email of the account that read their comments, so that another
 //! account is recognised; it goes when the run ends.
 
+mod comments;
 pub mod issues;
+mod jobs;
 pub mod scan;
 pub mod sprints;
 pub mod start;

@@ -282,7 +282,8 @@ impl Step<'_> {
         )
         .await?;
         if rows.ids.is_empty() {
-            let (waiting, held) = store::backlog(self.pool, Phase::ISSUES, self.run_id).await?;
+            let (waiting, held) =
+                store::backlog(self.pool, Phase::ISSUES, self.run_id, None).await?;
             if waiting == 0 {
                 // Nothing is open here. A run that starts with nothing to do, or whose lane
                 // stopped before it could finish, finishes now if nothing else is open.
@@ -292,7 +293,8 @@ impl Step<'_> {
                 if run.sprints_state == "pending" {
                     return Ok(Some(Unit::Again));
                 }
-                return Ok(None);
+                // The long threads come after the issues and the sprints.
+                return self.import_thread(run).await;
             }
             return Ok(Some(if held > 0 { Unit::Busy } else { Unit::Again }));
         }
@@ -720,7 +722,7 @@ async fn write_one(
 ///
 /// The names come from Jira's text and go into a `jsonb` column, which cannot hold a NUL character:
 /// they are cleaned of it, like everything else the run derives from Jira.
-fn comment_files(counts: &CommentCounts) -> Value {
+pub(super) fn comment_files(counts: &CommentCounts) -> Value {
     let cleaned =
         |names: &[String]| -> Vec<String> { names.iter().map(|name| clean(name)).collect() };
     json!({
