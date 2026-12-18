@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import ReactMarkdown from "react-markdown";
-import { Mark, Node, mergeAttributes, type Editor } from "@tiptap/core";
+import { Mark, Node, isNodeSelection, isTextSelection, mergeAttributes, type Editor, type EditorEvents } from "@tiptap/core";
 import { EditorContent, useEditor, useEditorState } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import { TableKit } from "@tiptap/extension-table";
@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { projectDocPath } from "../lib/docLinks";
 import { isRichText, sanitizeRichText } from "../lib/richText";
+import { mediaFiles } from "../lib/mediaUpload";
 import { cn } from "../lib/utils";
 import { LinkDialog } from "./ui/ActionDialogs";
 import { ProjectSpinner } from "./ui/ProjectSpinner";
@@ -157,6 +158,101 @@ const TaskItemNode = TaskItem.extend({
   },
 });
 
+// Transaction meta of a medium's arrival.
+const MEDIA_INSERTION = "mediaInsertion";
+interface MediaInsertion {
+  steps: number; // how many of the transaction's first steps insert the medium
+  at: number; // its place before them
+  after: number; // the position just behind the medium after them
+}
+// The undo history groups changes that are closer together than this.
+const UNDO_GROUP_DELAY_MS = 500;
+
+/**
+ * Follows the place of a file while it is on its way into the text: the end of the selection when
+ * it was pasted or picked, or where it was dropped, moved along with every change since.
+ */
+function followPlace(editor: Editor, start = editor.state.selection.to) {
+  const place = {
+    pos: start,
+    untouched: true,
+    release: () => { editor.off("transaction", follow); },
+  };
+  function follow({ transaction, appendedTransactions }: EditorEvents["transaction"]) {
+    for (const change of [transaction, ...appendedTransactions]) {
+      // Media that arrived earlier stays in front; anything else added at the place stays behind.
+      const media: MediaInsertion | undefined = change.getMeta(MEDIA_INSERTION);
+      let pos = place.pos;
+      // Mapping cannot tell that a place shared with the arrived medium now lies behind it.
+      if (media) pos = pos === media.at ? media.after : change.mapping.slice(0, media.steps).map(pos, 1);
+      const mapped = change.mapping.slice(media?.steps ?? 0).mapResult(pos, -1);
+      // When the content was replaced as a whole, the old offset is the closest to the place.
+      const replaced = change.getMeta("preventUpdate") !== undefined && mapped.deletedAcross;
+      place.pos = replaced ? Math.min(place.pos, change.doc.content.size) : mapped.pos;
+    }
+    if (!transaction.getMeta(MEDIA_INSERTION) && (transaction.docChanged || transaction.selectionSet)) place.untouched = false;
+  }
+  editor.on("transaction", follow);
+  return place;
+}
+
+/** `pos` if it lies in a text block, else where the nearest one before it ends, or after it starts. */
+function textPosition(doc: Editor["state"]["doc"], pos: number, direction: "before" | "after") {
+  if (doc.resolve(pos).parent.inlineContent) return pos;
+  let found: number | undefined;
+  doc.descendants((node, start) => {
+    if (!node.isTextblock) return true;
+    if (direction === "after" && start >= pos) found ??= start + 1;
+    if (direction === "before" && start + node.nodeSize <= pos) found = start + node.nodeSize - 1;
+    return false;
+  });
+  return found;
+}
+
+/**
+ * Inserts a medium at its place without replacing anything or taking the focus. The cursor goes
+ * after it only if the user changed nothing while waiting.
+ */
+function insertMedia(
+  editor: Editor,
+  place: ReturnType<typeof followPlace>,
+  content: { type: string; attrs: { src: string; alt?: string } },
+) {
+  editor.chain().command(({ tr, commands }) => {
+    const { selection } = tr;
+    const keep = !place.untouched;
+    // The time makes this an undo step of its own, apart from what was typed while waiting.
+    tr.setTime(Date.now() + UNDO_GROUP_DELAY_MS + 1);
+    commands.insertContentAt(place.pos, content, { updateSelection: !keep });
+    let after = tr.mapping.map(place.pos, 1);
+    tr.mapping.maps[tr.mapping.maps.length - 1]?.forEach((_oldStart, _oldEnd, from, to) => {
+      tr.doc.nodesBetween(from, to, (node, pos) => {
+        if (pos >= from && node.type.name === content.type && node.attrs.src === content.attrs.src) after = pos + node.nodeSize;
+      });
+    });
+    tr.setMeta(MEDIA_INSERTION, { steps: tr.steps.length, at: place.pos, after } satisfies MediaInsertion);
+    if (keep && isTextSelection(selection) && !selection.empty) {
+      // Keeps the selection off the medium, also where it replaced the empty line an end was in.
+      const start = textPosition(tr.doc, tr.mapping.map(selection.from, 1), "after");
+      const end = textPosition(tr.doc, tr.mapping.map(selection.to, -1), "before");
+      const to = end ?? start;
+      if (to !== undefined) {
+        const from = Math.min(start ?? to, to);
+        // The first end is where the selection starts, which is the right one if it was made backwards.
+        commands.setTextSelection(selection.anchor > selection.head ? { from: to, to: from } : { from, to });
+      }
+    }
+    // An inserted block can end up selected, and the next keystroke would replace it.
+    if (isNodeSelection(tr.selection) && !(keep && isNodeSelection(selection))) {
+      const after = tr.doc.resolve(tr.selection.to).nodeAfter;
+      if (after?.isTextblock && !after.type.spec.code) commands.setTextSelection(tr.selection.to + 1);
+      else commands.insertContentAt(tr.selection.to, { type: "paragraph" });
+    }
+    if (!keep && editor.view.hasFocus()) tr.scrollIntoView();
+    return true;
+  }).run();
+}
+
 const MAX_INLINE_MEDIA_BYTES = 10 * 1024 * 1024;
 
 function readFileAsDataUrl(file: File): Promise<string> {
@@ -190,6 +286,10 @@ export default function RichText({
   const [htmlSource, setHtmlSource] = useState<string | null>(null);
   const [focused, setFocused] = useState(false);
   const [uploadError, setUploadError] = useState("");
+  // Paste/drop handlers are registered once with the editor; they call the latest closure.
+  const insertMediaRef = useRef<(files: File[]) => void>(() => undefined);
+  // Where a drop is being handled; its files read it as they start.
+  const dropPosRef = useRef<number>();
   const [mentionChoice, setMentionChoice] = useState<{ key: string; index: number } | null>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const videoInputRef = useRef<HTMLInputElement>(null);
@@ -220,6 +320,23 @@ export default function RichText({
     editable: !disabled,
     editorProps: {
       transformPastedHTML: sanitizeRichText,
+      handlePaste: (_view, event) => {
+        const files = mediaFiles(event.clipboardData?.files);
+        if (!files.length) return false;
+        event.preventDefault();
+        insertMediaRef.current(files);
+        return true;
+      },
+      handleDrop: (view, event, _slice, moved) => {
+        if (moved) return false;
+        const files = mediaFiles(event.dataTransfer?.files);
+        if (!files.length) return false;
+        event.preventDefault();
+        dropPosRef.current = view.posAtCoords({ left: event.clientX, top: event.clientY })?.pos;
+        insertMediaRef.current(files);
+        dropPosRef.current = undefined;
+        return true;
+      },
       attributes: {
         role: "textbox",
         "aria-label": label,
@@ -241,6 +358,42 @@ export default function RichText({
   useEffect(() => {
     if (editor && !editor.isDestroyed) editor.setEditable(!disabled, false);
   }, [editor, disabled]);
+
+  /** `earlier` settles when the files given before this one are in the text or have failed. */
+  async function insertMediaFile(file: File, earlier: Promise<void>) {
+    if (!editor) return;
+    const place = followPlace(editor, dropPosRef.current);
+    try {
+      await insertMediaAt(file, place, earlier);
+    } finally {
+      place.release();
+    }
+  }
+
+  async function insertMediaAt(file: File, place: ReturnType<typeof followPlace>, earlier: Promise<void>) {
+    const video = file.type.startsWith("video/");
+    const kind = video ? "Video" : "Image";
+    if (file.size > MAX_INLINE_MEDIA_BYTES) {
+      throw new Error(`${kind} is too large. Maximum inline size is 10 MiB.`);
+    }
+    const src = await readFileAsDataUrl(file);
+    await earlier;
+    if (!editor || editor.isDestroyed) return;
+    insertMedia(editor, place, video ? { type: "video", attrs: { src } } : { type: "image", attrs: { src, alt: file.name } });
+  }
+
+  insertMediaRef.current = (files: File[]) => {
+    if (disabled) return;
+    setUploadError("");
+    let earlier = Promise.resolve();
+    for (const file of files) {
+      const before = earlier;
+      earlier = insertMediaFile(file, before)
+        .catch(err => setUploadError(err instanceof Error ? err.message : "Could not add the file."))
+        // Also after a failure: the next file waits for all the ones before it.
+        .then(() => before);
+    }
+  };
 
   useEffect(() => {
     if (!editor || editor.isDestroyed || (editor.isEmpty && !content) || content === editor.getHTML()) return;
@@ -517,23 +670,10 @@ export default function RichText({
         accept="image/png,image/jpeg,image/gif,image/webp,image/svg+xml"
         aria-label="Upload image file"
         className="hidden"
-        onChange={async (e) => {
-          const file = e.target.files?.[0];
+        onChange={(e) => {
+          const files = mediaFiles(e.target.files);
           e.target.value = "";
-          if (!file) return;
-          setUploadError("");
-          if (file.size > MAX_INLINE_MEDIA_BYTES) {
-            setUploadError("Image is too large. Maximum inline size is 10 MiB.");
-            return;
-          }
-          try {
-            const src = await readFileAsDataUrl(file);
-            if (!editor.isDestroyed) {
-              editor.chain().focus().setImage({ src, alt: file.name }).run();
-            }
-          } catch (err) {
-            setUploadError(err instanceof Error ? err.message : "Could not read image file.");
-          }
+          insertMediaRef.current(files);
         }}
       />
       <input
@@ -542,23 +682,10 @@ export default function RichText({
         accept="video/mp4,video/webm,video/ogg"
         aria-label="Upload video file"
         className="hidden"
-        onChange={async (e) => {
-          const file = e.target.files?.[0];
+        onChange={(e) => {
+          const files = mediaFiles(e.target.files);
           e.target.value = "";
-          if (!file) return;
-          setUploadError("");
-          if (file.size > MAX_INLINE_MEDIA_BYTES) {
-            setUploadError("Video is too large. Maximum inline size is 10 MiB.");
-            return;
-          }
-          try {
-            const src = await readFileAsDataUrl(file);
-            if (!editor.isDestroyed) {
-              editor.chain().focus().insertContent({ type: "video", attrs: { src } }).run();
-            }
-          } catch (err) {
-            setUploadError(err instanceof Error ? err.message : "Could not read video file.");
-          }
+          insertMediaRef.current(files);
         }}
       />
       {linkOpen && (
