@@ -150,4 +150,24 @@ describe("SprintPlanning completion rollover modal", () => {
     );
     expect(onRefresh).toHaveBeenCalledOnce();
   });
+
+  it("offers the sprint that starts first as the next one", () => {
+    workspaceRole = "Owner";
+    restrictions = {};
+    const planned = (id: string, start_date: string | null): Sprint => ({
+      id, project_id: "proj-1", name: id, status: "planned", start_date, created_at: "2026-01-01",
+    });
+    render(
+      <SprintPlanning
+        sprints={[sprints[0], planned("undated", null), planned("march", "2026-03-01"), planned("february", "2026-02-01")]}
+        issues={[{ ...backlogIssues[0], sprint_id: "sp-1", status_category: "Active" }]}
+        onIssueClick={vi.fn()}
+        onRefresh={vi.fn()}
+        onOpenNewSprint={vi.fn()}
+        onOpenNewIssue={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Complete Sprint" }));
+    expect(screen.getByRole("combobox", { name: "Target planned sprint" })).toHaveValue("february");
+  });
 });
