@@ -1,13 +1,21 @@
 use std::collections::HashSet;
 
+/// Highest source key number that is kept; larger ones are numbered like unusable keys so
+/// `highest + 1` can never overflow.
+pub(crate) const MAX_KEY_ISSUE_NUMBER: i32 = 1_000_000_000;
+
 /// Number of a source issue key such as `KEY-340` when its prefix is the destination project key.
+/// Keys above `MAX_KEY_ISSUE_NUMBER` have no number.
 pub(crate) fn key_issue_number(project_key: &str, external_id: &str) -> Option<i32> {
     let (prefix, number) = external_id.trim().rsplit_once('-')?;
     let digits_only = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
     if !prefix.eq_ignore_ascii_case(project_key) || !digits_only {
         return None;
     }
-    number.parse::<i32>().ok().filter(|n| *n > 0)
+    number
+        .parse::<i32>()
+        .ok()
+        .filter(|n| (1..=MAX_KEY_ISSUE_NUMBER).contains(n))
 }
 
 /// Assigns issue numbers for an import so imported issues keep their source keys
@@ -61,7 +69,7 @@ impl IssueNumbers {
 
 #[cfg(test)]
 mod issue_number_tests {
-    use super::{key_issue_number, IssueNumbers};
+    use super::{key_issue_number, IssueNumbers, MAX_KEY_ISSUE_NUMBER};
     use std::collections::HashSet;
 
     #[test]
@@ -79,6 +87,24 @@ mod issue_number_tests {
         assert_eq!(key_issue_number("KEY", "KEY-12a"), None);
         assert_eq!(key_issue_number("KEY", "20170"), None);
         assert_eq!(key_issue_number("KEY", ""), None);
+    }
+
+    #[test]
+    fn numbers_above_the_limit_are_unusable() {
+        assert_eq!(
+            key_issue_number("KEY", "KEY-1000000000"),
+            Some(MAX_KEY_ISSUE_NUMBER)
+        );
+        assert_eq!(key_issue_number("KEY", "KEY-1000000001"), None);
+        assert_eq!(key_issue_number("KEY", "KEY-2147483647"), None);
+    }
+
+    #[test]
+    fn oversized_key_is_numbered_like_an_unkeyed_issue() {
+        let ext = ["KEY-2147483647", "KEY-4"];
+        let mut numbers = IssueNumbers::new("KEY", HashSet::new(), 0, ext.iter().copied());
+        let got: Vec<i32> = ext.iter().map(|e| numbers.assign(Some(e))).collect();
+        assert_eq!(got, vec![5, 4]);
     }
 
     #[test]
