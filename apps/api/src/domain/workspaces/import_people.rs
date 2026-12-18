@@ -101,6 +101,120 @@ pub(crate) fn resolve(person: &SourcePerson, members: &[Member]) -> PersonMatch 
     }
 }
 
+/// The italic note that records who a Jira person was when no workspace
+/// member matches, e.g. `Originally reported by Jane Doe in Jira`.
+pub(crate) fn originally_line(prefix: &str, name: &str) -> String {
+    format!(
+        "<p><em>{prefix} {} in Jira</em></p>",
+        super::jira_adf::escape_html(name)
+    )
+}
+
+/// Tag names that make a text count as HTML. Keep in step with `isRichText`
+/// in `apps/web/src/lib/richText.ts`; a test compares both lists.
+pub(crate) const RICH_TEXT_TAGS: [&str; 26] = [
+    "div",
+    "p",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "ul",
+    "ol",
+    "blockquote",
+    "pre",
+    "table",
+    "hr",
+    "br",
+    "a",
+    "img",
+    "video",
+    "strong",
+    "b",
+    "em",
+    "i",
+    "u",
+    "s",
+    "mark",
+    "code",
+];
+
+/// Whitespace as the web app's `trimStart` and `\s` see it.
+fn is_js_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200a}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
+    )
+}
+
+/// Whether the web app treats a text as HTML (the same rule as `isRichText`):
+/// after leading whitespace it starts with one of the tags, followed by
+/// whitespace, `>` or `/>`.
+pub(crate) fn is_rich_text(value: &str) -> bool {
+    let Some(rest) = value.trim_start_matches(is_js_whitespace).strip_prefix('<') else {
+        return false;
+    };
+    let name_len = rest
+        .find(|c: char| !c.is_ascii_alphanumeric())
+        .unwrap_or(rest.len());
+    let (name, after) = rest.split_at(name_len);
+    if !RICH_TEXT_TAGS.iter().any(|t| t.eq_ignore_ascii_case(name)) {
+        return false;
+    }
+    let mut chars = after.chars();
+    match chars.next() {
+        Some('>') => true,
+        Some('/') => chars.next() == Some('>'),
+        Some(c) => is_js_whitespace(c),
+        None => false,
+    }
+}
+
+/// Escapes a name for a line of Markdown: every ASCII punctuation character
+/// is backslash-escaped and whitespace (also line breaks) becomes one space.
+fn escape_markdown(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for word in name.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        for c in word.chars() {
+            if c.is_ascii_punctuation() {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The description with the note for an unmatched reporter in front. An empty
+/// or HTML description gets the HTML line; a plain or wiki text is source text
+/// the app shows as Markdown with HTML skipped, so it gets a Markdown line and
+/// stays plain.
+pub(crate) fn with_reporter_note(prefix: &str, name: &str, description: Option<&str>) -> String {
+    let description = description.unwrap_or("");
+    if description.trim().is_empty() {
+        originally_line(prefix, name)
+    } else if is_rich_text(description) {
+        format!("{}{description}", originally_line(prefix, name))
+    } else {
+        format!(
+            "*{prefix} {} in Jira*\n\n{description}",
+            escape_markdown(name)
+        )
+    }
+}
+
 /// Members of a workspace with their user id, display name and email.
 pub(crate) async fn workspace_members(pool: &PgPool, ws: Uuid) -> Result<Vec<Member>, AppError> {
     let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
@@ -184,6 +298,95 @@ mod tests {
         let m = resolve(&person("Jane Doe", Some("other@example.test")), &members);
         assert_eq!(m.matched, MatchKind::None);
         assert_eq!(m.user_id, None);
+    }
+
+    #[test]
+    fn originally_line_escapes_the_name() {
+        assert_eq!(
+            originally_line("Originally reported by", "Jane Doe"),
+            "<p><em>Originally reported by Jane Doe in Jira</em></p>"
+        );
+        assert_eq!(
+            originally_line("Originally by", "<b>J & \"D\"</b>"),
+            "<p><em>Originally by &lt;b&gt;J &amp; &quot;D&quot;&lt;/b&gt; in Jira</em></p>"
+        );
+    }
+
+    #[test]
+    fn rich_text_rule_matches_the_web_app() {
+        for tag in RICH_TEXT_TAGS {
+            assert!(is_rich_text(&format!("<{tag}>x")), "<{tag}>");
+            assert!(is_rich_text(&format!("<{}>x", tag.to_uppercase())));
+            assert!(is_rich_text(&format!("<{tag} class=\"c\">x")));
+            assert!(is_rich_text(&format!("<{tag}/>x")));
+            assert!(is_rich_text(&format!("<{tag}\nid=\"x\">")));
+            assert!(!is_rich_text(&format!("<{tag}x>text")), "<{tag}x>");
+            assert!(!is_rich_text(&format!("<{tag}")));
+        }
+        assert!(is_rich_text("  \n\t<p>Hello</p>"));
+        assert!(is_rich_text("\u{a0}<p>Hello</p>"));
+        assert!(!is_rich_text("# Markdown heading"));
+        assert!(!is_rich_text("Plain text <not-a-tag>"));
+        assert!(!is_rich_text("Text <p>later</p>"));
+        assert!(!is_rich_text("<span>x</span>"));
+        assert!(!is_rich_text("</p>"));
+        assert!(!is_rich_text(""));
+    }
+
+    #[test]
+    fn rich_text_tag_list_is_the_one_of_the_web_app() {
+        let web = include_str!("../../../../web/src/lib/richText.ts");
+        let start = web.find("^<(").expect("isRichText pattern") + 3;
+        let end = web[start..].find(")(").expect("end of tag list") + start;
+        let listed: Vec<&str> = web[start..end].split('|').collect();
+        let mut expected: Vec<String> = Vec::new();
+        for tag in &listed {
+            if *tag == "h[1-6]" {
+                expected.extend((1..=6).map(|n| format!("h{n}")));
+            } else {
+                expected.push((*tag).to_string());
+            }
+        }
+        let mut ours: Vec<String> = RICH_TEXT_TAGS.iter().map(|t| (*t).to_string()).collect();
+        ours.sort();
+        expected.sort();
+        assert_eq!(ours, expected);
+    }
+
+    #[test]
+    fn note_is_html_for_empty_and_html_descriptions() {
+        let html = "<p><em>Originally reported by Jane Doe in Jira</em></p>";
+        let note = |d| with_reporter_note("Originally reported by", "Jane Doe", d);
+        assert_eq!(note(None), html);
+        assert_eq!(note(Some("")), html);
+        assert_eq!(note(Some(" \n ")), html);
+        assert_eq!(note(Some("<p>Body</p>")), format!("{html}<p>Body</p>"));
+        assert_eq!(
+            note(Some(" <ul><li>x</li></ul>")),
+            format!("{html} <ul><li>x</li></ul>")
+        );
+    }
+
+    #[test]
+    fn note_is_escaped_markdown_for_plain_descriptions() {
+        let note = |name, d| with_reporter_note("Originally reported by", name, Some(d));
+        assert_eq!(
+            note("Jane Doe", "Example: <img src=\"https://example.test/pixel\">\nTwo"),
+            "*Originally reported by Jane Doe in Jira*\n\nExample: <img src=\"https://example.test/pixel\">\nTwo"
+        );
+        assert_eq!(
+            note("*A_b* [c] <d>", "text"),
+            "*Originally reported by \\*A\\_b\\* \\[c\\] \\<d\\> in Jira*\n\ntext"
+        );
+        assert_eq!(
+            note("`x` &amp; \\ ![i](u)", "text"),
+            "*Originally reported by \\`x\\` \\&amp\\; \\\\ \\!\\[i\\]\\(u\\) in Jira*\n\ntext"
+        );
+        // A name cannot end the note line or start a block.
+        assert_eq!(
+            note("Jane\n\n# Doe", "text"),
+            "*Originally reported by Jane \\# Doe in Jira*\n\ntext"
+        );
     }
 
     #[test]

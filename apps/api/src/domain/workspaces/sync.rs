@@ -1137,6 +1137,18 @@ pub async fn import_project(
         ));
     }
 
+    // Members are read before the transaction opens so one import never holds
+    // two pool connections, and only when an item carries a person.
+    let needs_members = req
+        .issues
+        .iter()
+        .any(|item| item.reporter.is_some() || matches!(item.assignee, Some(Some(_))));
+    let members = if needs_members {
+        import_people::workspace_members(&state.pool, ws).await?
+    } else {
+        Vec::new()
+    };
+
     let mut tx = state.pool.begin().await.map_err(AppError::DatabaseError)?;
 
     let (project_id, final_key, issue_counter): (Uuid, String, i32) = if let Some(pid) =
@@ -1328,21 +1340,57 @@ pub async fn import_project(
         }
         let existing_id = existing.map(|(id, _)| id);
 
+        // People are resolved here, never taken from the client. A reporter
+        // that is absent or null leaves the reporter alone; the assignee is
+        // only rewritten when the item says something about it (a person, or
+        // an explicit null for unassigned).
+        let reporter = item
+            .reporter
+            .as_ref()
+            .map(|person| import_people::resolve(person, &members));
+        let assignee_known = item.assignee.is_some();
+        let assignee = item
+            .assignee
+            .as_ref()
+            .and_then(Option::as_ref)
+            .map(|person| import_people::resolve(person, &members));
+        let reporter_id = reporter.as_ref().and_then(|m| m.user_id);
+        let assignee_id = assignee.as_ref().and_then(|m| m.user_id);
+        let description = match reporter
+            .as_ref()
+            .filter(|m| m.user_id.is_none() && !m.person.display_name.trim().is_empty())
+        {
+            Some(unmatched) => Some(import_people::with_reporter_note(
+                "Originally reported by",
+                unmatched.person.display_name.trim(),
+                item.description.as_deref(),
+            )),
+            None => item.description.clone(),
+        };
+
         let issue_id = if let Some(eid) = existing_id {
             updated_count += 1;
             sqlx::query(
                 r#"
                 UPDATE issues
-                SET title = $1, description = $2, type = $3, priority = $4, status_id = $5, updated_at = NOW()
+                SET title = $1, description = $2, type = $3, priority = $4, status_id = $5,
+                    reporter_id = CASE WHEN $7 THEN COALESCE($8, $10) ELSE reporter_id END,
+                    assignee_id = CASE WHEN $9 THEN $11 ELSE assignee_id END,
+                    updated_at = NOW()
                 WHERE id = $6
                 "#,
             )
             .bind(title)
-            .bind(&item.description)
+            .bind(&description)
             .bind(&norm_type)
             .bind(&norm_prio)
             .bind(status_id)
             .bind(eid)
+            .bind(item.reporter.is_some())
+            .bind(reporter_id)
+            .bind(assignee_known)
+            .bind(user.id)
+            .bind(assignee_id)
             .execute(&mut *tx)
             .await
             .map_err(AppError::DatabaseError)?;
@@ -1352,26 +1400,46 @@ pub async fn import_project(
             let position = ((idx as f64) + 1.0) * 1000.0;
             sqlx::query_scalar::<_, Uuid>(
                 r#"
-                INSERT INTO issues (project_id, issue_number, title, description, type, priority, status_id, position, reporter_id, external_id, external_source)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                INSERT INTO issues (project_id, issue_number, title, description, type, priority, status_id, position, reporter_id, external_id, external_source, assignee_id)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
                 RETURNING id
                 "#,
             )
             .bind(project_id)
             .bind(issue_number)
             .bind(title)
-            .bind(&item.description)
+            .bind(&description)
             .bind(&norm_type)
             .bind(&norm_prio)
             .bind(status_id)
             .bind(position)
-            .bind(user.id)
+            .bind(reporter_id.unwrap_or(user.id))
             .bind(ext_opt)
             .bind(source_id.filter(|_| ext_opt.is_some()))
+            .bind(assignee_id)
             .fetch_one(&mut *tx)
             .await
             .map_err(AppError::DatabaseError)?
         };
+
+        if assignee_known {
+            // issue_assignees is the primary source; assignee_id mirrors it.
+            sqlx::query("DELETE FROM issue_assignees WHERE issue_id = $1")
+                .bind(issue_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(AppError::DatabaseError)?;
+            if let Some(assignee) = assignee_id {
+                sqlx::query(
+                    "INSERT INTO issue_assignees (issue_id, user_id, position) VALUES ($1, $2, 0)",
+                )
+                .bind(issue_id)
+                .bind(assignee)
+                .execute(&mut *tx)
+                .await
+                .map_err(AppError::DatabaseError)?;
+            }
+        }
 
         let mut attached_ids = Vec::new();
         for raw_label in &item.labels {
