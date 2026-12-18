@@ -136,7 +136,7 @@ Fetches project details, statuses, and sprint summaries.
 ## Issues
 
 ### GET /api/v1/projects/{project_id}/issues
-Fetches issues for a project with optional filters (`board_id`, `status_id`, `assignee_id`, `type`, `priority`, `sprint_id`, `flagged`, `search`).
+Fetches issues for a project with optional filters (`board_id`, `status_id`, `assignee_id`, `type`, `priority`, `sprint_id`, `active_sprint`, `flagged`, `search`). `active_sprint=true` returns the issues of every running sprint.
 
 ### POST /api/v1/projects/{project_id}/issues
 Creates a new issue. Atomically generates an issue number (e.g. `CP-1`). Supports `board_id`, multiple assignees via `assignee_ids`, `release_id`, `flagged`, and `flag_reason`.

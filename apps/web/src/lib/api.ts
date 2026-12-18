@@ -460,6 +460,7 @@ export const api = {
         type?: string;
         priority?: string;
         sprint_id?: string;
+        active_sprint?: boolean;
         search?: string;
         limit?: number;
         offset?: number;

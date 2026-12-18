@@ -85,6 +85,16 @@ async fn placement(pool: &PgPool, project: Uuid) -> BTreeMap<String, Option<Stri
     .collect()
 }
 
+async fn board_filters(pool: &PgPool, project: Uuid) -> Value {
+    sqlx::query_scalar(
+        "SELECT filter_params FROM project_boards WHERE project_id = $1 AND is_default",
+    )
+    .bind(project)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
 fn placed(entries: &[(&str, Option<&str>)]) -> BTreeMap<String, Option<String>> {
     entries
         .iter()
@@ -141,6 +151,10 @@ async fn importing_creates_every_sprint_and_places_issues_as_jira_does() {
             ("KEY-5", None),
         ])
     );
+    assert_eq!(
+        board_filters(&pool, project).await,
+        json!({"sprint": "active"})
+    );
     let listed = json_request(
         &app,
         &owner.token,
@@ -174,6 +188,7 @@ async fn importing_again_repairs_a_project_without_sprints_and_then_updates_them
     )
     .await;
     assert!(sprint_statuses(&pool, project).await.is_empty());
+    assert_eq!(board_filters(&pool, project).await, json!({}));
 
     let issues = json!([
         issue("KEY-1", "Done", json!(["11"])),
@@ -191,9 +206,18 @@ async fn importing_again_repairs_a_project_without_sprints_and_then_updates_them
         placement(&pool, project).await,
         placed(&[("KEY-1", Some("Sprint 11")), ("KEY-2", Some("Sprint 12"))])
     );
+    assert_eq!(
+        board_filters(&pool, project).await,
+        json!({"sprint": "active"})
+    );
 
-    // In Jira sprint 12 closes with KEY-2 finished.
+    // Someone clears the board filter, and in Jira sprint 12 closes with KEY-2 finished.
     // KEY-3 is new here but was finished in a sprint that is already completed.
+    sqlx::query("UPDATE project_boards SET filter_params = '{}' WHERE project_id = $1")
+        .bind(project)
+        .execute(&pool)
+        .await
+        .unwrap();
     let mut ended = sprint(
         "12",
         "completed",
@@ -247,11 +271,12 @@ async fn importing_again_repairs_a_project_without_sprints_and_then_updates_them
             ("KEY-3", Some("Sprint 11")),
         ])
     );
+    assert_eq!(board_filters(&pool, project).await, json!({}));
     cleanup(&pool, &[owner]).await;
 }
 
 #[tokio::test]
-async fn importing_keeps_sprints_made_in_kanbrix() {
+async fn importing_keeps_board_filters_and_sprints_made_in_kanbrix() {
     let pool = test_pool().await;
     let owner = fixture(&pool, "Owner").await;
     let app = test_router(pool.clone());
@@ -279,6 +304,13 @@ async fn importing_keeps_sprints_made_in_kanbrix() {
         .execute(&pool)
         .await
         .unwrap();
+    sqlx::query(
+        "UPDATE project_boards SET filter_params = '{\"type\":\"bug\"}' WHERE project_id = $1",
+    )
+    .bind(project)
+    .execute(&pool)
+    .await
+    .unwrap();
 
     import(
         &app,
@@ -298,6 +330,7 @@ async fn importing_keeps_sprints_made_in_kanbrix() {
             ("KEY-2", Some("Sprint 12"))
         ])
     );
+    assert_eq!(board_filters(&pool, project).await, json!({"type": "bug"}));
     cleanup(&pool, &[owner]).await;
 }
 
@@ -353,6 +386,55 @@ async fn a_project_with_sprints_turned_off_gets_none() {
     assert_eq!(result["sprint_count"], 0);
     assert_eq!(result["sprints_skipped"], "disabled");
     assert!(sprint_statuses(&pool, project).await.is_empty());
+    assert_eq!(board_filters(&pool, project).await, json!({}));
+    cleanup(&pool, &[owner]).await;
+}
+
+#[tokio::test]
+async fn issues_can_be_listed_for_the_running_sprints_only() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let parallel = sprint(
+        "14",
+        "active",
+        "2026-01-21T09:00:00Z",
+        "2026-02-04T09:00:00Z",
+    );
+    let (project, _) = import(
+        &app,
+        &owner,
+        None,
+        json!([closed(), active(), parallel, future()]),
+        json!([
+            issue("KEY-1", "Done", json!(["11"])),
+            issue("KEY-2", "Todo", json!(["12"])),
+            issue("KEY-3", "Todo", json!(["13"])),
+            issue("KEY-4", "Todo", json!([])),
+            issue("KEY-5", "Todo", json!(["14"])),
+        ]),
+    )
+    .await;
+    let keys = |query: &'static str| {
+        let (app, token) = (app.clone(), owner.token.clone());
+        async move {
+            let listed = json_request(
+                &app,
+                &token,
+                Method::GET,
+                &format!("/api/v1/projects/{project}/issues{query}"),
+                Value::Null,
+                StatusCode::OK,
+            )
+            .await;
+            let keys = listed.as_array().unwrap().iter();
+            keys.map(|issue| issue["identifier"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(keys("?active_sprint=true").await, ["KEY-2", "KEY-5"]);
+    assert_eq!(keys("?active_sprint=false").await.len(), 5);
+    assert_eq!(keys("").await.len(), 5);
     cleanup(&pool, &[owner]).await;
 }
 
@@ -573,6 +655,7 @@ async fn the_last_word_counts_when_an_import_repeats_itself() {
         ]),
     )
     .await;
+    assert_eq!(board_filters(&pool, project).await, json!({}));
     assert_eq!(
         placement(&pool, project).await,
         placed(&[("KEY-1", Some("Sprint 13"))])

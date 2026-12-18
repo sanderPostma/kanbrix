@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  ACTIVE_SPRINT,
+  boardPath,
   applyBoardToSearchParams,
   areFilterParamsEqual,
   describeBoardFilters,
@@ -74,5 +76,13 @@ describe("boardFilters", () => {
       "Recently updated",
       "Query: auth",
     ]);
+  });
+
+  it("links to a board with its saved filters", () => {
+    expect(boardPath(makeBoard({ id: "b1", filter_params: { sprint: ACTIVE_SPRINT } }))).toBe("/kanban?board=b1&sprint=active");
+  });
+
+  it("describes the filter that follows the running sprint", () => {
+    expect(describeBoardFilters({ sprint: ACTIVE_SPRINT }, { sprints: [] })).toEqual(["Sprint: Active sprint"]);
   });
 });
