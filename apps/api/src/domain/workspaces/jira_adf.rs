@@ -123,9 +123,9 @@ fn render(node: &Value, out: &mut String) {
         }
         "status" => {
             if let Some(label) = attr_str(node, "text") {
-                out.push('[');
+                out.push_str("<code>");
                 escape_into(label, out);
-                out.push(']');
+                out.push_str("</code>");
             }
         }
         "date" => {
@@ -336,7 +336,7 @@ mod tests {
             adf_to_html(&adf).as_deref(),
             Some(concat!(
                 "<p>@Jane Doe see <a href=\"https://example.atlassian.net/browse/KEY-194\">",
-                "https://example.atlassian.net/browse/KEY-194</a><br>✅[DONE]</p>"
+                "https://example.atlassian.net/browse/KEY-194</a><br>✅<code>DONE</code></p>"
             ))
         );
     }
@@ -387,6 +387,18 @@ mod tests {
         assert_eq!(
             adf_to_html(&adf).as_deref(),
             Some("<p>H<sub>2</sub>O x<sup>2</sup></p>")
+        );
+    }
+
+    #[test]
+    fn status_is_escaped_inline_code() {
+        let adf = doc(json!([{"type": "paragraph", "content": [
+            {"type": "status", "attrs": {"text": "A & <B>", "color": "blue"}},
+            {"type": "status", "attrs": {"text": ""}},
+        ]}]));
+        assert_eq!(
+            adf_to_html(&adf).as_deref(),
+            Some("<p><code>A &amp; &lt;B&gt;</code></p>")
         );
     }
 
