@@ -1220,3 +1220,192 @@ async fn unmatched_reporter_note_keeps_plain_text_descriptions_plain() {
 
     cleanup(&pool, &[owner]).await;
 }
+
+#[tokio::test]
+async fn skipped_rows_create_no_labels() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let route = format!("/api/v1/workspaces/{}/sync/import", owner.workspace_id);
+    let send = |project: Option<Uuid>, source: Option<&str>, issues: serde_json::Value| {
+        json_request(
+            &app,
+            &owner.token,
+            Method::POST,
+            &route,
+            json!({
+                "target_project_id": project, "source_id": source,
+                "project_name": "Label import", "project_key": "LBL", "issues": issues,
+            }),
+            StatusCode::OK,
+        )
+    };
+    let row = |key: &str, title: &str, labels: &[&str]| {
+        json!({
+            "external_id": key, "title": title, "status": "Todo",
+            "issue_type": "task", "priority": "medium", "labels": labels,
+        })
+    };
+
+    // A legacy issue without a source: a later import from a named source must leave it alone.
+    let legacy = send(None, None, json!([row("LBL-2", "Legacy", &[])])).await;
+    let project = project_of(&legacy);
+    let response = send(
+        Some(project),
+        Some("jira:labels"),
+        json!([
+            row("LBL-1", "   ", &["Empty title label"]),
+            row("LBL-2", "Would overwrite", &["Unknown source label"]),
+            row("LBL-3", "Kept", &["Kept", "  kept  ", ""]),
+        ]),
+    )
+    .await;
+    assert_eq!(response["outcomes"][0]["result"], "skipped");
+    assert_eq!(response["outcomes"][1]["result"], "skipped");
+    assert_eq!(response["outcomes"][2]["result"], "created");
+    assert_eq!(response["unknown_source_count"], 1);
+
+    let names: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM labels WHERE workspace_id = $1 ORDER BY name")
+            .bind(owner.workspace_id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(names, ["Kept"]);
+
+    cleanup(&pool, &[owner]).await;
+}
+
+#[tokio::test]
+async fn a_forbidden_transition_is_reported_before_a_later_rows_label_fails() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let route = format!("/api/v1/workspaces/{}/sync/import", owner.workspace_id);
+    let row = |key: &str, status: &str, labels: &[String]| {
+        json!({
+            "external_id": key, "title": format!("Issue {key}"), "status": status,
+            "issue_type": "task", "priority": "medium", "labels": labels,
+        })
+    };
+    let first = json_request(
+        &app,
+        &owner.token,
+        Method::POST,
+        &route,
+        json!({
+            "target_project_id": null, "source_id": "jira:flow",
+            "project_name": "Flow", "project_key": "FLW", "issues": [row("FLW-1", "Todo", &[])],
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    let project = project_of(&first);
+
+    // The workflow only allows In Progress -> Done, so moving the Todo issue to Done is refused.
+    let status = |name: &str| {
+        let pool = pool.clone();
+        let name = name.to_string();
+        async move {
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT id FROM issue_statuses WHERE project_id = $1 AND name = $2",
+            )
+            .bind(project)
+            .bind(name)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let rules = json!([[status("In Progress").await, status("Done").await]]);
+    sqlx::query("UPDATE projects SET transitions = $1 WHERE id = $2")
+        .bind(rules)
+        .bind(project)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Row 1 is refused by the workflow. Row 2 has a label the column cannot hold.
+    let long_label = "l".repeat(65);
+    let body = json_request(
+        &app,
+        &owner.token,
+        Method::POST,
+        &route,
+        json!({
+            "target_project_id": project, "source_id": "jira:flow",
+            "project_name": "Flow", "project_key": "FLW",
+            "issues": [row("FLW-1", "Done", &[]), row("FLW-2", "Todo", &[long_label])],
+        }),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(body["error"]["code"], "INVALID_TRANSITION");
+
+    let titles: Vec<String> = sqlx::query_scalar(
+        "SELECT external_id FROM issues WHERE project_id = $1 ORDER BY issue_number",
+    )
+    .bind(project)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(titles, ["FLW-1"]);
+
+    // An external ID the database cannot store (it holds a NUL character) belongs to a later
+    // row: the refused transition of row 1 is still what the request reports.
+    let with_nul = json_request(
+        &app,
+        &owner.token,
+        Method::POST,
+        &route,
+        json!({
+            "target_project_id": project, "source_id": "jira:flow",
+            "project_name": "Flow", "project_key": "FLW",
+            "issues": [row("FLW-1", "Done", &[]), row("FLW-2\u{0}", "Todo", &[])],
+        }),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(with_nul["error"]["code"], "INVALID_TRANSITION");
+    cleanup(&pool, &[owner]).await;
+}
+
+/// An external ID with a NUL character cannot be stored. It fails when its own row is reached,
+/// and the rows before it are rolled back with it.
+#[tokio::test]
+async fn an_external_id_with_a_nul_character_fails_at_its_own_row_and_stores_nothing() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let route = format!("/api/v1/workspaces/{}/sync/import", owner.workspace_id);
+    let row = |key: &str| {
+        json!({
+            "external_id": key, "title": format!("Issue {key}"), "status": "Todo",
+            "issue_type": "task", "priority": "medium",
+        })
+    };
+    let body = json_request(
+        &app,
+        &owner.token,
+        Method::POST,
+        &route,
+        json!({
+            "target_project_id": null, "source_id": "jira:nul",
+            "project_name": "Nul", "project_key": "NUL",
+            "issues": [row("NUL-1"), row("NUL-2\u{0}")],
+        }),
+        StatusCode::INTERNAL_SERVER_ERROR,
+    )
+    .await;
+    assert_eq!(body["error"]["code"], "DATABASE_ERROR");
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM issues i JOIN projects p ON p.id = i.project_id
+         WHERE p.workspace_id = $1 AND p.project_key = 'NUL'",
+    )
+    .bind(owner.workspace_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, 0);
+    cleanup(&pool, &[owner]).await;
+}

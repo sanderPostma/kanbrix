@@ -6,6 +6,10 @@ use crate::domain::workspaces::import_numbers::{
     apply_moves, plan_import, ExistingIssue, PlanItem, Renumbered,
 };
 use crate::domain::workspaces::import_people::{self, PersonMatch, SourcePerson};
+use crate::domain::workspaces::import_write::{
+    create_import_project, find_existing, import_item, resolve_status, ExistingMatch, LabelCache,
+    WriteContext, WriteItem, Written, EMPTY_TITLE,
+};
 use crate::domain::workspaces::jira_attachments::{self, SourceAttachment};
 use crate::domain::workspaces::jira_content::{jira_get, JiraAuth};
 use crate::domain::workspaces::jira_sprints::{self, SprintImport, SprintsSkipped, SyncSprint};
@@ -146,7 +150,7 @@ fn normalize_key(raw: &str) -> String {
     }
 }
 
-fn normalize_priority(raw: &str) -> String {
+pub(crate) fn normalize_priority(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "highest" | "critical" | "urgent" | "p0" => "critical".to_string(),
         "high" | "p1" => "high".to_string(),
@@ -155,7 +159,7 @@ fn normalize_priority(raw: &str) -> String {
     }
 }
 
-fn normalize_type(raw: &str) -> String {
+pub(crate) fn normalize_type(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "bug" | "defect" | "incident" => "bug".to_string(),
         "story" | "feature" | "enhancement" => "feature".to_string(),
@@ -1338,37 +1342,15 @@ pub async fn import_project(
         }
         (id, key, counter)
     } else {
-        let created = sqlx::query_as::<_, (Uuid, String, i32)>(
-                "INSERT INTO projects (workspace_id, name, project_key, description) VALUES ($1, $2, $3, $4) RETURNING id, project_key, issue_counter",
-            )
-            .bind(ws)
-            .bind(project_name)
-            .bind(&project_key)
-            .bind(&req.description)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(AppError::DatabaseError)?;
-
-        let default_cols = [
-            ("Todo", "Todo", 0),
-            ("In Progress", "InProgress", 1),
-            ("In Review", "InReview", 2),
-            ("Done", "Done", 3),
-        ];
-        for (name, category, pos) in default_cols {
-            sqlx::query(
-                    "INSERT INTO issue_statuses (project_id, name, category, position) VALUES ($1, $2, $3, $4)",
-                )
-                .bind(created.0)
-                .bind(name)
-                .bind(category)
-                .bind(pos)
-                .execute(&mut *tx)
-                .await
-                .map_err(AppError::DatabaseError)?;
-        }
-        crate::domain::projects::boards::insert_default_board(&mut *tx, created.0, user.id).await?;
-        created
+        create_import_project(
+            &mut tx,
+            ws,
+            user.id,
+            project_name,
+            &project_key,
+            req.description.as_deref(),
+        )
+        .await?
     };
 
     let status_rows = sqlx::query_as::<_, (Uuid, String, String)>(
@@ -1388,49 +1370,17 @@ pub async fn import_project(
         .map(|r| r.0)
         .ok_or_else(|| AppError::Internal("Project has no workflow statuses".into()))?;
 
-    let resolve_status = |ext_status: &str| -> Uuid {
-        let mapped_name = req
-            .status_map
-            .get(ext_status)
-            .map(String::as_str)
-            .unwrap_or(ext_status);
-        let lower = mapped_name.trim().to_ascii_lowercase();
-        if let Some(exact) = status_rows
-            .iter()
-            .find(|(_, n, _)| n.to_ascii_lowercase() == lower)
-        {
-            return exact.0;
-        }
-        let target_cat = if lower.contains("done")
-            || lower.contains("closed")
-            || lower.contains("resolved")
-        {
-            "Done"
-        } else if lower.contains("review") {
-            "InReview"
-        } else if lower.contains("progress") || lower.contains("doing") || lower.contains("active")
-        {
-            "InProgress"
-        } else {
-            "Todo"
-        };
-        status_rows
-            .iter()
-            .find(|(_, _, cat)| cat == target_cat)
-            .map(|r| r.0)
-            .unwrap_or(fallback_status_id)
+    // Labels are created row by row, as the rows are written. The workspace's label lock is only
+    // taken when some row names a label at all.
+    let mut labels = if req
+        .issues
+        .iter()
+        .any(|item| item.labels.iter().any(|label| !label.trim().is_empty()))
+    {
+        LabelCache::load(&mut tx, ws).await?
+    } else {
+        LabelCache::none()
     };
-
-    let existing_labels =
-        sqlx::query_as::<_, (Uuid, String)>("SELECT id, name FROM labels WHERE workspace_id = $1")
-            .bind(ws)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(AppError::DatabaseError)?;
-    let mut label_map: HashMap<String, Uuid> = existing_labels
-        .into_iter()
-        .map(|(id, name)| (name.to_ascii_lowercase(), id))
-        .collect();
 
     // Every issue of the project, read after the project row lock, decides the numbers.
     let existing_issues: Vec<ExistingIssue> =
@@ -1453,7 +1403,7 @@ pub async fn import_project(
     // Which rows create an issue, decided before the first insert so every number is known.
     // A row creates nothing when its title is empty, when it matches an existing issue, when the
     // match has an unknown source, or when an earlier row created the same external ID.
-    let mut matches: Vec<Option<(Uuid, bool)>> = Vec::with_capacity(req.issues.len());
+    let mut matches: Vec<ExistingMatch> = Vec::with_capacity(req.issues.len());
     let mut plan_items: Vec<PlanItem<'_>> = Vec::with_capacity(req.issues.len());
     let mut first_rows: HashSet<&str> = HashSet::new();
     for item in &req.issues {
@@ -1463,25 +1413,13 @@ pub async fn import_project(
         } else {
             Some(ext_id)
         };
-        let mut existing_match: Option<(Uuid, bool)> = None;
+        let mut existing_match: ExistingMatch = None;
         let mut creates = false;
         if !item.title.trim().is_empty() {
             // An ID the database cannot store matches nothing; its own row fails when it is
             // reached, after the rows before it.
             existing_match = if let Some(eid) = ext_opt.filter(|eid| !eid.contains('\0')) {
-                sqlx::query_as(
-                    "SELECT id, external_source IS NULL
-                     FROM issues
-                     WHERE project_id = $1 AND external_id = $2
-                       AND (COALESCE(external_source, '') = COALESCE($3, '') OR external_source IS NULL)
-                     ORDER BY external_source NULLS LAST LIMIT 1",
-                )
-                .bind(project_id)
-                .bind(eid)
-                .bind(source_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(AppError::DatabaseError)?
+                find_existing(&mut tx, project_id, source_id, eid).await?
             } else {
                 None
             };
@@ -1503,6 +1441,12 @@ pub async fn import_project(
     );
     // Existing issues move out of the way first; new issues are inserted on their final number.
     apply_moves(&mut tx, project_id, &plan.moves).await?;
+    let write_ctx = WriteContext {
+        project_id,
+        source_id,
+        importer: user.id,
+        members: &member_index,
+    };
     // Issues this import created, by external ID: a later row with the same ID updates them.
     let mut created_by_external_id: HashMap<&str, Uuid> = HashMap::new();
 
@@ -1512,9 +1456,8 @@ pub async fn import_project(
     let mut issue_sprints: Vec<(Uuid, &[String])> = Vec::new();
     let mut outcomes = Vec::with_capacity(req.issues.len());
     for (idx, item) in req.issues.iter().enumerate() {
-        let title = item.title.trim();
-        if title.is_empty() {
-            outcomes.push(json!({"row":idx+1,"external_id":item.external_id,"result":"skipped","reason":"Empty title"}));
+        if item.title.trim().is_empty() {
+            outcomes.push(json!({"row":idx+1,"external_id":item.external_id,"result":"skipped","reason":EMPTY_TITLE}));
             continue;
         }
         let ext_id = item.external_id.trim();
@@ -1526,180 +1469,62 @@ pub async fn import_project(
         let status_id = if let Some(mapping) = &req.status_mapping {
             mapping.status_ids[&item.status]
         } else {
-            resolve_status(&item.status)
+            resolve_status(&item.status, &req.status_map, &status_rows)
+                .unwrap_or(fallback_status_id)
         };
-        let norm_type = normalize_type(&item.issue_type);
-        let norm_prio = normalize_priority(&item.priority);
 
-        let existing = matches[idx].or_else(|| {
+        let known = matches[idx].or_else(|| {
             ext_opt
                 .and_then(|eid| created_by_external_id.get(eid))
                 .map(|&id| (id, false))
         });
-        if source_id.is_some() && existing.is_some_and(|(_, source_unknown)| source_unknown) {
-            unknown_source_count += 1;
-            outcomes.push(json!({
-                "row": idx + 1,
-                "external_id": item.external_id,
-                "result": "skipped",
-                "reason": "An existing issue has this external ID and an unknown source",
-            }));
-            continue;
-        }
-        let existing_id = existing.map(|(id, _)| id);
-
-        // People are resolved here, never taken from the client. A reporter
-        // that is absent or null leaves the reporter alone; the assignee is
-        // only rewritten when the item says something about it (a person, or
-        // an explicit null for unassigned).
-        let reporter = item
-            .reporter
-            .as_ref()
-            .map(|person| member_index.resolve(person));
-        let assignee_known = item.assignee.is_some();
-        let assignee = item
-            .assignee
-            .as_ref()
-            .and_then(Option::as_ref)
-            .map(|person| member_index.resolve(person));
-        let reporter_id = reporter.as_ref().and_then(|m| m.user_id);
-        let assignee_id = assignee.as_ref().and_then(|m| m.user_id);
-        let description = match reporter
-            .as_ref()
-            .filter(|m| m.user_id.is_none() && !m.person.display_name.trim().is_empty())
-        {
-            Some(unmatched) => Some(import_people::with_reporter_note(
-                "Originally reported by",
-                unmatched.person.display_name.trim(),
-                item.description.as_deref(),
-            )),
-            None => item.description.clone(),
+        let write = WriteItem {
+            item,
+            status_id,
+            number: plan.numbers[idx],
+            position: ((idx as f64) + 1.0) * 1000.0,
+            known: Some(known),
         };
-
-        let issue_id = if let Some(eid) = existing_id {
-            updated_count += 1;
-            sqlx::query(
-                r#"
-                UPDATE issues
-                SET title = $1, description = $2, type = $3, priority = $4, status_id = $5,
-                    reporter_id = CASE WHEN $7 THEN COALESCE($8, $10) ELSE reporter_id END,
-                    assignee_id = CASE WHEN $9 THEN $11 ELSE assignee_id END,
-                    updated_at = NOW()
-                WHERE id = $6
-                "#,
-            )
-            .bind(title)
-            .bind(&description)
-            .bind(&norm_type)
-            .bind(&norm_prio)
-            .bind(status_id)
-            .bind(eid)
-            .bind(item.reporter.is_some())
-            .bind(reporter_id)
-            .bind(assignee_known)
-            .bind(user.id)
-            .bind(assignee_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(AppError::DatabaseError)?;
-            eid
-        } else {
-            let issue_number = plan.numbers[idx].ok_or_else(|| {
-                AppError::Internal("Import number plan has no number for a new issue".into())
-            })?;
-            let position = ((idx as f64) + 1.0) * 1000.0;
-            sqlx::query_scalar::<_, Uuid>(
-                r#"
-                INSERT INTO issues (project_id, issue_number, title, description, type, priority, status_id, position, reporter_id, external_id, external_source, assignee_id)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-                RETURNING id
-                "#,
-            )
-            .bind(project_id)
-            .bind(issue_number)
-            .bind(title)
-            .bind(&description)
-            .bind(&norm_type)
-            .bind(&norm_prio)
-            .bind(status_id)
-            .bind(position)
-            .bind(reporter_id.unwrap_or(user.id))
-            .bind(ext_opt)
-            .bind(source_id.filter(|_| ext_opt.is_some()))
-            .bind(assignee_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(AppError::DatabaseError)?
-        };
-        if existing_id.is_none() {
-            if let Some(eid) = ext_opt {
-                created_by_external_id.insert(eid, issue_id);
+        match import_item(&mut tx, &write_ctx, &mut labels, &write).await? {
+            Written::Skipped {
+                reason,
+                unknown_source,
+            } => {
+                if unknown_source {
+                    unknown_source_count += 1;
+                }
+                outcomes.push(json!({
+                    "row": idx + 1,
+                    "external_id": item.external_id,
+                    "result": "skipped",
+                    "reason": reason,
+                }));
+            }
+            Written::Created(issue_id) => {
+                if let Some(eid) = ext_opt {
+                    created_by_external_id.insert(eid, issue_id);
+                }
+                if let Some(sprint_ids) = &item.sprint_ids {
+                    issue_sprints.push((issue_id, sprint_ids));
+                }
+                outcomes.push(
+                    json!({"row":idx+1,"external_id":item.external_id,"issue_id":issue_id,
+                    "result":"created"}),
+                );
+                imported_count += 1;
+            }
+            Written::Updated(issue_id) => {
+                if let Some(sprint_ids) = &item.sprint_ids {
+                    issue_sprints.push((issue_id, sprint_ids));
+                }
+                updated_count += 1;
+                outcomes.push(
+                    json!({"row":idx+1,"external_id":item.external_id,"issue_id":issue_id,
+                    "result":"updated"}),
+                );
+                imported_count += 1;
             }
         }
-
-        if assignee_known {
-            // issue_assignees is the primary source; assignee_id mirrors it.
-            sqlx::query("DELETE FROM issue_assignees WHERE issue_id = $1")
-                .bind(issue_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(AppError::DatabaseError)?;
-            if let Some(assignee) = assignee_id {
-                sqlx::query(
-                    "INSERT INTO issue_assignees (issue_id, user_id, position) VALUES ($1, $2, 0)",
-                )
-                .bind(issue_id)
-                .bind(assignee)
-                .execute(&mut *tx)
-                .await
-                .map_err(AppError::DatabaseError)?;
-            }
-        }
-
-        if let Some(sprint_ids) = &item.sprint_ids {
-            issue_sprints.push((issue_id, sprint_ids));
-        }
-
-        let mut attached_ids = Vec::new();
-        for raw_label in &item.labels {
-            let trimmed = raw_label.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let key = trimmed.to_ascii_lowercase();
-            let label_id = if let Some(&id) = label_map.get(&key) {
-                id
-            } else {
-                let id = sqlx::query_scalar::<_, Uuid>(
-                    "INSERT INTO labels (workspace_id, name, color) VALUES ($1, $2, '#64748b') RETURNING id",
-                )
-                .bind(ws)
-                .bind(trimmed)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(AppError::DatabaseError)?;
-                label_map.insert(key, id);
-                id
-            };
-            attached_ids.push(label_id);
-        }
-
-        if !attached_ids.is_empty() {
-            sqlx::query(
-                "INSERT INTO issue_labels (issue_id, label_id) SELECT $1, unnest($2::uuid[]) ON CONFLICT DO NOTHING",
-            )
-            .bind(issue_id)
-            .bind(&attached_ids)
-            .execute(&mut *tx)
-            .await
-            .map_err(AppError::DatabaseError)?;
-        }
-
-        outcomes.push(
-            json!({"row":idx+1,"external_id":item.external_id,"issue_id":issue_id,
-            "result":if existing_id.is_some() { "updated" } else { "created" }}),
-        );
-        imported_count += 1;
     }
 
     let sprint_import = match (source_id, &req.sprints) {
