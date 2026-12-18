@@ -443,6 +443,45 @@ async fn issues_can_be_listed_for_the_running_sprints_only() {
 }
 
 #[tokio::test]
+async fn the_velocity_report_shows_the_latest_sprints_oldest_first() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let sprints: Vec<Value> = (1..=22)
+        .map(|day| {
+            let start = format!("2026-01-{day:02}T09:00:00Z");
+            sprint(&day.to_string(), "completed", &start, &start)
+        })
+        .collect();
+    let (project, _) = import(
+        &app,
+        &owner,
+        None,
+        json!(sprints),
+        json!([issue("KEY-1", "Done", json!(["22"]))]),
+    )
+    .await;
+    let report = json_request(
+        &app,
+        &owner.token,
+        Method::GET,
+        &format!("/api/v1/projects/{project}/reports/velocity"),
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    let names: Vec<&str> = report
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["sprint_name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names.len(), 20);
+    assert_eq!((names[0], names[19]), ("Sprint 3", "Sprint 22"));
+    cleanup(&pool, &[owner]).await;
+}
+
+#[tokio::test]
 async fn an_admin_who_may_not_manage_sprints_imports_the_issues_only() {
     let pool = test_pool().await;
     let admin = fixture(&pool, "Admin").await;
