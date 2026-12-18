@@ -174,13 +174,20 @@ pub async fn fixture(pool: &PgPool, role: &str) -> Fixture {
     }
 }
 
-/// Waits until at least `waiters` other sessions are blocked by the session with
-/// backend pid `holder_pid`, as PostgreSQL itself reports it, so a test can act
-/// at the moment a lock is contended instead of sleeping and hoping.
+/// Waits until at least `waiters` other sessions are blocked, directly or behind
+/// another waiter, by the session with backend pid `holder_pid`, as PostgreSQL
+/// itself reports it, so a test can act at the moment a lock is contended instead
+/// of sleeping and hoping. (The second waiter for one row queues behind the
+/// first, so it is not reported as blocked by the holder itself.)
 pub async fn wait_until_blocked_by(pool: &PgPool, holder_pid: i32, waiters: i64) {
     for _ in 0..1000 {
         let blocked: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+            "WITH RECURSIVE chain(pid) AS (
+                 SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))
+                 UNION
+                 SELECT a.pid FROM pg_stat_activity a JOIN chain c ON c.pid = ANY(pg_blocking_pids(a.pid))
+             )
+             SELECT count(*) FROM chain",
         )
         .bind(holder_pid)
         .fetch_one(pool)
