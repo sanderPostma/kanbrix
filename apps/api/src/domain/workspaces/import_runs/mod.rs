@@ -5,6 +5,7 @@
 //! them. Nothing here stores or logs them, and no type that holds the token
 //! derives `Debug`.
 
+pub mod issues;
 pub mod scan;
 pub mod start;
 pub mod store;
@@ -322,7 +323,7 @@ pub async fn step(
         token.to_string(),
     );
     Ok(Json(
-        run_step(&state, run_id, &source, &StepLimits::default()).await?,
+        run_step(&state, run_id, user.id, &source, &StepLimits::default()).await?,
     ))
 }
 

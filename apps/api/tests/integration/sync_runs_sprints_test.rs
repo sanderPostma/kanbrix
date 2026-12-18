@@ -681,13 +681,31 @@ async fn a_later_definition_does_not_replace_an_earlier_one_when_the_later_lane_
     let held_a = mock.hold_when(BULK, reads(4));
     let lane_a = tokio::spawn({
         let (state, mock) = (state.clone(), mock.clone());
-        async move { run_step(&state, run, &mock.source(JiraApi::Cloud), &limits()).await }
+        async move {
+            run_step(
+                &state,
+                run,
+                Uuid::nil(),
+                &mock.source(JiraApi::Cloud),
+                &limits(),
+            )
+            .await
+        }
     });
     held_a.arrived().await;
     // Lane B claims seq 3 and 4 and commits before A.
     let lane_b = tokio::spawn({
         let (state, mock) = (state.clone(), mock.clone());
-        async move { run_step(&state, run, &mock.source(JiraApi::Cloud), &limits()).await }
+        async move {
+            run_step(
+                &state,
+                run,
+                Uuid::nil(),
+                &mock.source(JiraApi::Cloud),
+                &limits(),
+            )
+            .await
+        }
     });
     lane_b.await.unwrap().unwrap();
     assert_eq!(
@@ -718,13 +736,31 @@ async fn a_later_definition_does_not_replace_an_earlier_one_when_the_earlier_lan
     let held_a = mock.hold_when(BULK, reads(4));
     let lane_a = tokio::spawn({
         let (state, mock) = (state.clone(), mock.clone());
-        async move { run_step(&state, run, &mock.source(JiraApi::Cloud), &limits()).await }
+        async move {
+            run_step(
+                &state,
+                run,
+                Uuid::nil(),
+                &mock.source(JiraApi::Cloud),
+                &limits(),
+            )
+            .await
+        }
     });
     held_a.arrived().await;
     let held_b = mock.hold_when(BULK, reads(2));
     let lane_b = tokio::spawn({
         let (state, mock) = (state.clone(), mock.clone());
-        async move { run_step(&state, run, &mock.source(JiraApi::Cloud), &limits()).await }
+        async move {
+            run_step(
+                &state,
+                run,
+                Uuid::nil(),
+                &mock.source(JiraApi::Cloud),
+                &limits(),
+            )
+            .await
+        }
     });
     held_b.arrived().await;
 
@@ -775,7 +811,16 @@ async fn a_run_cancelled_during_a_read_keeps_no_sprint_of_that_read() {
     let held = mock.hold(BULK);
     let lane = tokio::spawn({
         let (state, mock) = (state.clone(), mock.clone());
-        async move { run_step(&state, run, &mock.source(JiraApi::Cloud), &limits()).await }
+        async move {
+            run_step(
+                &state,
+                run,
+                Uuid::nil(),
+                &mock.source(JiraApi::Cloud),
+                &limits(),
+            )
+            .await
+        }
     });
     held.arrived().await;
     store::cancel_run(&pool, fx.workspace_id, run)

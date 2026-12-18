@@ -73,6 +73,9 @@ const ID_OFFSET: u64 = 100_000;
 /// out of the issue, as Jira does when it cannot show it.
 pub type SprintRule = Arc<dyn Fn(u64, bool) -> Option<Value> + Send + Sync>;
 
+/// The labels of issue `n`.
+pub type LabelRule = Arc<dyn Fn(u64) -> Vec<String> + Send + Sync>;
+
 /// Faults and switches. Change them while the server runs with `MockJira::set`.
 #[derive(Clone)]
 pub struct Settings {
@@ -98,6 +101,8 @@ pub struct Settings {
     pub outage: bool,
     /// Every bulk fetch answers 503 while the project lookup keeps working.
     pub fetch_outage: bool,
+    /// A bulk fetch that asks for descriptions answers 503; one without them works.
+    pub description_outage: bool,
     /// The Jira account id of the reporter of an issue, instead of the rule's.
     pub reporters: HashMap<u64, String>,
     /// The project lookup answers this status (a 429 carries `Retry-After: 3`).
@@ -147,6 +152,16 @@ pub struct Settings {
     pub sprints: Option<SprintRule>,
     /// The `/field` answer fails with this status.
     pub field_status: Option<u16>,
+    /// The labels of an issue; `None`: the rule in the module documentation.
+    pub labels: Option<LabelRule>,
+    /// Issue numbers whose key changed inside the project: `RENAMED-n`, same project.
+    pub renamed: HashSet<u64>,
+    /// The name of the status of an issue, instead of the cycle.
+    pub status_names: HashMap<u64, String>,
+    /// The text of comment `(n, c)`, instead of "Comment c of KEY-n".
+    pub comment_texts: HashMap<(u64, u64), String>,
+    /// The files comment `(n, c)` embeds, by name.
+    pub comment_media: HashMap<(u64, u64), Vec<String>>,
 }
 
 impl Default for Settings {
@@ -162,6 +177,7 @@ impl Default for Settings {
             fail_ids: HashSet::new(),
             outage: false,
             fetch_outage: false,
+            description_outage: false,
             reporters: HashMap::new(),
             project_status: None,
             project_delay_ms: 0,
@@ -186,6 +202,11 @@ impl Default for Settings {
             sprint_field: None,
             sprints: None,
             field_status: None,
+            labels: None,
+            renamed: HashSet::new(),
+            status_names: HashMap::new(),
+            comment_texts: HashMap::new(),
+            comment_media: HashMap::new(),
         }
     }
 }
@@ -487,10 +508,22 @@ fn timestamp(seconds: u64) -> String {
 }
 
 fn comment_json(s: &Settings, n: u64, c: u64, with_visibility: bool) -> Value {
+    let text = s
+        .comment_texts
+        .get(&(n, c))
+        .cloned()
+        .unwrap_or_else(|| format!("Comment {c} of KEY-{n}"));
+    let mut body = adf(&text);
+    for name in s.comment_media.get(&(n, c)).into_iter().flatten() {
+        body["content"].as_array_mut().unwrap().push(json!({
+            "type": "mediaSingle",
+            "content": [{"type": "media", "attrs": {"type": "file", "id": "m", "alt": name}}]
+        }));
+    }
     let mut value = json!({
         "id": comment_id(n, c),
         "author": person((n + c) % 5),
-        "body": adf(&format!("Comment {c} of KEY-{n}")),
+        "body": body,
         "created": timestamp(c),
         "updated": timestamp(c + 1),
     });
@@ -546,6 +579,8 @@ fn pick<'a>(names: &[&'a str], n: u64) -> &'a str {
 fn issue_json(s: &Settings, n: u64, wanted: &Wanted, bulk: bool) -> Value {
     let key = if s.moved.contains(&n) {
         format!("OTHER-{n}")
+    } else if s.renamed.contains(&n) {
+        format!("RENAMED-{n}")
     } else {
         format!("{PROJECT_KEY}-{n}")
     };
@@ -586,14 +621,15 @@ fn issue_json(s: &Settings, n: u64, wanted: &Wanted, bulk: bool) -> Value {
     );
     put(
         "status",
-        json!({"name": pick(&["To Do", "In Progress", "Done"], n)}),
+        json!({"name": s.status_names.get(&n).map(String::as_str)
+            .unwrap_or_else(|| pick(&["To Do", "In Progress", "Done"], n))}),
     );
     put(
         "labels",
-        if n.is_multiple_of(5) {
-            json!(["backend", "urgent"])
-        } else {
-            json!([])
+        match &s.labels {
+            Some(rule) => json!(rule(n)),
+            None if n.is_multiple_of(5) => json!(["backend", "urgent"]),
+            None => json!([]),
         },
     );
     if let Some(field) = &s.sprint_field {
@@ -1000,7 +1036,9 @@ async fn bulk_fetch(State(shared): Sh, body: Bytes) -> Response {
         };
         numbers.insert(n);
     }
-    if numbers.iter().any(|n| s.fail_ids.contains(n)) {
+    if numbers.iter().any(|n| s.fail_ids.contains(n))
+        || (s.description_outage && wanted.has("description"))
+    {
         return text_error(StatusCode::SERVICE_UNAVAILABLE);
     }
     let mut issues = Vec::new();

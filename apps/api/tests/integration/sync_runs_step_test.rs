@@ -207,9 +207,21 @@ pub(super) async fn drive(
     source: &JiraSource,
     until: &str,
 ) -> StepResult {
+    // The scan never writes as anybody.
+    drive_as(state, run, Uuid::nil(), source, until).await
+}
+
+/// Like `drive`, for a caller that imports for the run when the user who started it is gone.
+pub(super) async fn drive_as(
+    state: &AppState,
+    run: Uuid,
+    caller: Uuid,
+    source: &JiraSource,
+    until: &str,
+) -> StepResult {
     let limits = limits();
     for _ in 0..400 {
-        let result = run_step(state, run, source, &limits).await.unwrap();
+        let result = run_step(state, run, caller, source, &limits).await.unwrap();
         if result.status == until {
             return result;
         }
@@ -490,9 +502,15 @@ async fn empty_project_goes_straight_to_ready() {
     let mock = MockJira::new(0).await;
     let run = add_run(&pool, fx.workspace_id, "listing").await;
 
-    let result = run_step(&state, run, &mock.source(JiraApi::Cloud), &limits())
-        .await
-        .unwrap();
+    let result = run_step(
+        &state,
+        run,
+        Uuid::nil(),
+        &mock.source(JiraApi::Cloud),
+        &limits(),
+    )
+    .await
+    .unwrap();
     assert_eq!(result.status, "ready");
     assert_eq!(result.wait_seconds, 0);
     let json = get_run(&app, &fx, run).await;
@@ -924,7 +942,7 @@ async fn interrupted_listing_continues_without_duplicates() {
     let first = mock.hold(SEARCH);
     let step = tokio::spawn({
         let (state, source) = (state.clone(), source.clone());
-        async move { run_step(&state, run, &source, &short).await }
+        async move { run_step(&state, run, Uuid::nil(), &source, &short).await }
     });
     first.arrived().await;
     let second = mock.hold(SEARCH);
@@ -981,7 +999,7 @@ async fn interrupted_scan_continues_once_the_claim_expires() {
     let held = mock.hold(BULK);
     let step = tokio::spawn({
         let (state, source) = (state.clone(), source.clone());
-        async move { run_step(&state, run, &source, &limits()).await }
+        async move { run_step(&state, run, Uuid::nil(), &source, &limits()).await }
     });
     held.arrived().await;
     step.abort();
@@ -991,7 +1009,9 @@ async fn interrupted_scan_continues_once_the_claim_expires() {
     assert_eq!(states.get("listed"), Some(&100), "nothing was written");
 
     // Everything is held by that claim: this lane is told to come back.
-    let busy = run_step(&state, run, &source, &limits()).await.unwrap();
+    let busy = run_step(&state, run, Uuid::nil(), &source, &limits())
+        .await
+        .unwrap();
     assert_eq!(busy.units, 0);
     assert_eq!(busy.wait_reason, Some("busy"));
     assert!(busy.wait_seconds >= 1 && busy.wait_seconds <= 5, "{busy:?}");
@@ -999,7 +1019,9 @@ async fn interrupted_scan_continues_once_the_claim_expires() {
 
     // When the claim has expired, the work is done once.
     expire_claims(&pool, run).await;
-    let done = run_step(&state, run, &source, &limits()).await.unwrap();
+    let done = run_step(&state, run, Uuid::nil(), &source, &limits())
+        .await
+        .unwrap();
     assert_eq!(done.status, "ready");
     let states = count_state(&pool, run).await;
     assert_eq!(states.get("pending"), Some(&100));
@@ -1020,7 +1042,7 @@ async fn a_listing_page_is_discarded_when_another_lane_moved_the_cursor() {
     let first = mock.hold(SEARCH);
     let step = tokio::spawn({
         let (state, source) = (state.clone(), source.clone());
-        async move { run_step(&state, run, &source, &limits()).await }
+        async move { run_step(&state, run, Uuid::nil(), &source, &limits()).await }
     });
     // Another process wrote that page and moved the cursor while Jira was answering.
     first.arrived().await;
@@ -1069,14 +1091,16 @@ async fn a_lane_whose_claim_was_taken_over_does_not_overwrite_the_new_holder() {
     let held_a = mock.hold(BULK);
     let lane_a = tokio::spawn({
         let (state, source) = (state.clone(), source.clone());
-        async move { run_step(&state, run, &source, &limits()).await }
+        async move { run_step(&state, run, Uuid::nil(), &source, &limits()).await }
     });
     held_a.arrived().await;
     assert_eq!(claimed_rows(&pool, run).await, 11);
     expire_claims_except_seq(&pool, run, 11).await;
 
     // Lane B takes the expired rows, reads and saves them.
-    let lane_b = run_step(&state, run, &source, &limits()).await.unwrap();
+    let lane_b = run_step(&state, run, Uuid::nil(), &source, &limits())
+        .await
+        .unwrap();
     assert_eq!((lane_b.units, lane_b.status.as_str()), (1, "scanning"));
     let people = people_count(&pool, run).await;
     assert_eq!(people, 5);
@@ -1117,7 +1141,9 @@ async fn four_parallel_lanes_scan_each_issue_exactly_once() {
             let limits = limits();
             let mut units = 0;
             loop {
-                let result = run_step(&state, run, &source, &limits).await.unwrap();
+                let result = run_step(&state, run, Uuid::nil(), &source, &limits)
+                    .await
+                    .unwrap();
                 units += result.units;
                 if result.status == "ready" {
                     return units;
@@ -1166,7 +1192,7 @@ async fn cancel_during_a_scan_step_leaves_the_cancelled_run_alone() {
     let held = mock.hold(BULK);
     let step = tokio::spawn({
         let (state, source) = (state.clone(), source.clone());
-        async move { run_step(&state, run, &source, &limits()).await }
+        async move { run_step(&state, run, Uuid::nil(), &source, &limits()).await }
     });
     held.arrived().await;
     json_request(
@@ -1206,7 +1232,7 @@ async fn cancel_during_a_listing_step_leaves_the_cancelled_run_alone() {
     let held = mock.hold(SEARCH);
     let step = tokio::spawn({
         let (state, source) = (state.clone(), source.clone());
-        async move { run_step(&state, run, &source, &limits()).await }
+        async move { run_step(&state, run, Uuid::nil(), &source, &limits()).await }
     });
     held.arrived().await;
     json_request(
@@ -1235,9 +1261,15 @@ async fn a_step_in_ready_finished_or_cancelled_does_nothing() {
     let mock = MockJira::new(10).await;
     for status in ["ready", "finished", "cancelled"] {
         let run = add_run(&pool, fx.workspace_id, status).await;
-        let result = run_step(&state, run, &mock.source(JiraApi::Cloud), &limits())
-            .await
-            .unwrap();
+        let result = run_step(
+            &state,
+            run,
+            Uuid::nil(),
+            &mock.source(JiraApi::Cloud),
+            &limits(),
+        )
+        .await
+        .unwrap();
         assert_eq!(result.status, status);
         assert_eq!(result.units, 0);
         assert_eq!(result.wait_seconds, 0);
@@ -1262,7 +1294,9 @@ async fn new_token_continues_the_run() {
     let run = add_run(&pool, fx.workspace_id, "listing").await;
     let old = mock.source(JiraApi::Cloud);
 
-    let error = run_step(&state, run, &old, &limits()).await.unwrap_err();
+    let error = run_step(&state, run, Uuid::nil(), &old, &limits())
+        .await
+        .unwrap_err();
     assert!(matches!(error, AppError::SourceCredentials), "{error:?}");
     assert_eq!(
         run_status(&pool, run).await,
@@ -1282,7 +1316,9 @@ async fn new_token_continues_the_run() {
     // A new token carries on from the saved rows.
     mock.set(|s| s.unauthorized_after = None);
     let new = other_login(&mock);
-    let result = run_step(&state, run, &new, &limits()).await.unwrap();
+    let result = run_step(&state, run, Uuid::nil(), &new, &limits())
+        .await
+        .unwrap();
     assert_eq!(result.status, "ready");
     let requests = mock.requests();
     let last = requests.last().unwrap();
@@ -1319,7 +1355,7 @@ async fn credentials_refused_while_listing_keep_the_run_listing() {
     let fx = fixture(&pool, "Owner").await;
     let base = scripted(403, None).await;
     let run = add_run(&pool, fx.workspace_id, "listing").await;
-    let error = run_step(&state, run, &source_for(&base), &limits())
+    let error = run_step(&state, run, Uuid::nil(), &source_for(&base), &limits())
         .await
         .unwrap_err();
     assert!(matches!(error, AppError::SourceCredentials), "{error:?}");
@@ -1337,9 +1373,15 @@ async fn rate_limit_is_returned_as_wait_seconds() {
     let mock = MockJira::new(100).await;
     mock.set(|s| s.rate_limit_every = Some((1, 7)));
     let listing = add_run(&pool, fx.workspace_id, "listing").await;
-    let result = run_step(&state, listing, &mock.source(JiraApi::Cloud), &limits())
-        .await
-        .unwrap();
+    let result = run_step(
+        &state,
+        listing,
+        Uuid::nil(),
+        &mock.source(JiraApi::Cloud),
+        &limits(),
+    )
+    .await
+    .unwrap();
     assert_eq!(result.wait_seconds, 7);
     assert_eq!(result.wait_reason, Some("rate_limited"));
     assert_eq!(result.status, "listing");
@@ -1350,9 +1392,15 @@ async fn rate_limit_is_returned_as_wait_seconds() {
     );
 
     let scanning = scanning_run(&pool, fx.workspace_id, 100).await;
-    let result = run_step(&state, scanning, &mock.source(JiraApi::Cloud), &limits())
-        .await
-        .unwrap();
+    let result = run_step(
+        &state,
+        scanning,
+        Uuid::nil(),
+        &mock.source(JiraApi::Cloud),
+        &limits(),
+    )
+    .await
+    .unwrap();
     assert_eq!(result.wait_seconds, 7);
     assert_eq!(result.wait_reason, Some("rate_limited"));
     assert_eq!(result.units, 0);
@@ -1370,9 +1418,15 @@ async fn rate_limit_is_returned_as_wait_seconds() {
     // Without a Retry-After the server answers 2 and the client doubles it: the
     // server keeps no count between calls.
     let silent = scripted(429, None).await;
-    let result = run_step(&state, scanning, &source_for(&silent), &limits())
-        .await
-        .unwrap();
+    let result = run_step(
+        &state,
+        scanning,
+        Uuid::nil(),
+        &source_for(&silent),
+        &limits(),
+    )
+    .await
+    .unwrap();
     assert_eq!(result.wait_seconds, 2);
     assert_eq!(result.wait_reason, Some("rate_limited"));
     cleanup(&pool, &[fx]).await;
@@ -1389,7 +1443,9 @@ async fn batch_size_halves_on_failure_and_recovers() {
     let run = scanning_run(&pool, fx.workspace_id, 400).await;
     let source = mock.source(JiraApi::Cloud);
 
-    let error = run_step(&state, run, &source, &limits()).await.unwrap_err();
+    let error = run_step(&state, run, Uuid::nil(), &source, &limits())
+        .await
+        .unwrap_err();
     assert!(matches!(error, AppError::SourceUnavailable), "{error:?}");
     // Three failures in a row end the step: 100, 50 and 25 each failed.
     assert_eq!(batch_size(&pool, run).await, 12);
@@ -1428,7 +1484,7 @@ async fn an_issue_that_fails_alone_three_times_is_marked_failed() {
 
     let limits = limits();
     for _ in 0..100 {
-        match run_step(&state, run, &source, &limits).await {
+        match run_step(&state, run, Uuid::nil(), &source, &limits).await {
             Ok(result) if result.status == "ready" => break,
             Ok(_) | Err(AppError::SourceUnavailable) => {}
             Err(other) => panic!("{other:?}"),
@@ -1474,7 +1530,7 @@ async fn step_returns_within_its_time_limit_when_jira_hangs() {
     // Listing hangs.
     let listing = add_run(&pool, fx.workspace_id, "listing").await;
     let started = Instant::now();
-    let error = run_step(&state, listing, &source, &short)
+    let error = run_step(&state, listing, Uuid::nil(), &source, &short)
         .await
         .unwrap_err();
     let took = started.elapsed();
@@ -1485,7 +1541,7 @@ async fn step_returns_within_its_time_limit_when_jira_hangs() {
     // Scanning hangs: the claim is released and the batch gets smaller.
     let scanning = scanning_run(&pool, fx.workspace_id, 200).await;
     let started = Instant::now();
-    let error = run_step(&state, scanning, &source, &short)
+    let error = run_step(&state, scanning, Uuid::nil(), &source, &short)
         .await
         .unwrap_err();
     let took = started.elapsed();
@@ -1514,9 +1570,15 @@ async fn no_unit_starts_after_the_work_limit() {
     };
 
     let started = Instant::now();
-    let result = run_step(&state, run, &mock.source(JiraApi::Cloud), &short)
-        .await
-        .unwrap();
+    let result = run_step(
+        &state,
+        run,
+        Uuid::nil(),
+        &mock.source(JiraApi::Cloud),
+        &short,
+    )
+    .await
+    .unwrap();
     let took = started.elapsed();
     assert!(took >= Duration::from_millis(400), "took {took:?}");
     assert!(took < Duration::from_millis(1200), "took {took:?}");
@@ -1547,7 +1609,9 @@ async fn no_table_contains_the_token() {
     let source = mock.source(JiraApi::Cloud);
     // Include a run that failed with the credentials refused on the way.
     mock.set(|s| s.unauthorized_after = Some(2));
-    assert!(run_step(&state, run, &source, &limits()).await.is_err());
+    assert!(run_step(&state, run, Uuid::nil(), &source, &limits())
+        .await
+        .is_err());
     mock.set(|s| s.unauthorized_after = None);
     drive(&state, run, &source, "ready").await;
 
@@ -1927,7 +1991,9 @@ async fn list_scan_and_plan_80000_issues() {
             let source = mock.source(JiraApi::Cloud);
             let limits = limits();
             loop {
-                let result = run_step(&state, run, &source, &limits).await.unwrap();
+                let result = run_step(&state, run, Uuid::nil(), &source, &limits)
+                    .await
+                    .unwrap();
                 if result.status == "ready" {
                     return;
                 }
