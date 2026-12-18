@@ -5,16 +5,20 @@
 //!
 //! The Jira token and the login email exist only in the `JiraSource` that the
 //! caller hands in. Nothing here stores or logs them. No database connection is
-//! held while Jira is being called: what a unit needs is committed first, the
-//! result is written in a second transaction.
+//! held while Jira is being called: a claim is committed first, the result is
+//! written in a second transaction.
 
-use super::store::{self, Written};
+use super::store::{
+    self, Charge, ScanResult, ScannedIssue, ScannedPerson, Written, MAX_ACCOUNT_ID_BYTES,
+};
 use crate::common::error::AppError;
 use crate::common::state::AppState;
+use crate::domain::workspaces::import_people::SourcePerson;
 use crate::domain::workspaces::jira_content::JiraFetchError;
-use crate::domain::workspaces::jira_source::JiraSource;
+use crate::domain::workspaces::jira_source::{Detail, FetchedBatch, FetchedIssue, JiraSource};
 use serde::Serialize;
 use sqlx::PgPool;
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -41,6 +45,9 @@ pub struct StepLimits {
     pub total: Duration,
     /// How long a lane holds the rows it claimed.
     pub claim: Duration,
+    /// Least time between two attempts charged to an issue when only the project call
+    /// shows that Jira is up.
+    pub attempt_spacing: Duration,
 }
 
 impl Default for StepLimits {
@@ -49,6 +56,7 @@ impl Default for StepLimits {
             work: Duration::from_secs(20),
             total: Duration::from_secs(50),
             claim: Duration::from_secs(90),
+            attempt_spacing: Duration::from_secs(60),
         }
     }
 }
@@ -73,7 +81,7 @@ enum Unit {
     RateLimited(u32),
     /// Other lanes hold everything that is left.
     Busy,
-    /// Jira failed in a way that was handled.
+    /// Jira failed in a way that was handled: the claim is given back.
     Failed,
 }
 
@@ -108,11 +116,15 @@ struct Step<'a> {
     failures: u32,
     /// Times a refused page token was dropped in this step.
     cursor_resets: u32,
+    /// An issue could not be read and only the project call showed that Jira is up: an outage
+    /// of reading cannot be told from the issue's own trouble. What the step listed before does
+    /// not make this good news.
+    unproven: bool,
     phase: Option<&'static str>,
 }
 
-/// Does the next pieces of work for a run: lists the project. In every other
-/// status it does nothing and answers the status.
+/// Does the next pieces of work for a run: lists the project, then scans its
+/// issues. In every other status it does nothing and answers the status.
 ///
 /// Errors: `SourceCredentials` when Jira refuses the login (the run keeps its
 /// state, a new token continues it) and `SourceUnavailable` when Jira failed and
@@ -134,6 +146,7 @@ pub async fn run_step(
         units: 0,
         failures: 0,
         cursor_resets: 0,
+        unproven: false,
         phase: None,
     };
     let mut wait: Option<(u32, &'static str)> = None;
@@ -149,6 +162,11 @@ pub async fn run_step(
             break;
         }
         let outcome = match tokio::time::timeout_at(total_deadline, step.unit()).await {
+            // A login that Jira refused after the run was cancelled (or finished by another lane)
+            // is no news: the step ends with the status of the run, as one that was never refused.
+            Ok(Err(AppError::SourceCredentials)) if !still_working(step.pool, run_id).await => {
+                break;
+            }
             Ok(outcome) => outcome?,
             // Cut off: whatever was not committed is rolled back, claims expire.
             Err(_) => {
@@ -187,8 +205,9 @@ pub async fn run_step(
         status = now.status;
     }
     // Jira trouble is only news while the run still wants Jira: a run cancelled
-    // meanwhile answers with its status.
-    if step.units == 0
+    // meanwhile answers with its status. Units that only listed pages do not hide it when an
+    // issue could not be read.
+    if (step.units == 0 || step.unproven)
         && step.failures > 0
         && wait.is_none()
         && matches!(status.as_str(), "listing" | "scanning")
@@ -204,12 +223,22 @@ pub async fn run_step(
     })
 }
 
+/// Whether the run still wants Jira: it is listing, scanning or importing. A run that cannot be
+/// read counts as working, so that an error is not hidden.
+async fn still_working(pool: &PgPool, run_id: Uuid) -> bool {
+    match store::step_state(pool, run_id).await {
+        Ok(state) => matches!(state.status.as_str(), "listing" | "scanning" | "importing"),
+        Err(_) => true,
+    }
+}
+
 impl Step<'_> {
     /// One unit of work for the run's status, or `None` when there is nothing to do.
     async fn unit(&mut self) -> Result<Option<Unit>, AppError> {
         let run = store::step_state(self.pool, self.run_id).await?;
         match run.status.as_str() {
             "listing" => self.list_page().await.map(Some),
+            "scanning" => self.scan_batch(&run).await.map(Some),
             _ => Ok(None),
         }
     }
@@ -298,5 +327,251 @@ impl Step<'_> {
             Written::Saved => Unit::Done,
             Written::Discarded => Unit::Again,
         })
+    }
+
+    /// Claims a batch of listed issues, reads them from Jira without their
+    /// descriptions and writes what they are.
+    async fn scan_batch(&mut self, run: &store::StepState) -> Result<Unit, AppError> {
+        let project_id = run
+            .source_project_id
+            .as_deref()
+            .ok_or_else(|| AppError::BadRequest("This run has no Jira project".into()))?;
+        let claim = Uuid::new_v4();
+        let rows = store::claim_scan_rows(
+            self.pool,
+            self.run_id,
+            claim,
+            i64::from(run.batch_size),
+            self.limits.claim,
+        )
+        .await?;
+        if rows.ids.is_empty() {
+            let (waiting, held) = store::scan_backlog(self.pool, self.run_id).await?;
+            if waiting == 0 {
+                store::finish_scan(self.pool, self.run_id).await?;
+                return Ok(Unit::Again);
+            }
+            return Ok(if held > 0 { Unit::Busy } else { Unit::Again });
+        }
+        self.phase = Some("scanning");
+        let used = rows.ids.len() as i16;
+        let batch = match self
+            .jira_call(self.jira.fetch(&rows.ids, Detail::Scan))
+            .await
+        {
+            Ok(batch) => batch,
+            Err(error) => {
+                return self
+                    .fetch_failed(project_id, run.batch_size, used, claim, error)
+                    .await;
+            }
+        };
+        let result = scan_result(batch, project_id);
+        match store::write_scan(self.pool, self.run_id, claim, &rows.ids, &result).await? {
+            Written::Saved => {
+                // Issues read alone for being marked `alone` say nothing about batches.
+                if !rows.alone {
+                    store::grow_batch(self.pool, self.run_id, run.batch_size, used).await?;
+                }
+                // The last batch ends the scan, even if the step's work time is over.
+                store::finish_scan(self.pool, self.run_id).await?;
+                Ok(Unit::Done)
+            }
+            Written::Discarded => Ok(Unit::Again),
+        }
+    }
+
+    /// A fetch failed: gives the claim back and decides what it means. Only an
+    /// issue read alone can be charged, and only when Jira shows that it works.
+    /// Credentials and rate limits never count, and a failed batch of several
+    /// issues only makes batches smaller.
+    ///
+    /// The proof for a single issue is, best first: reading an issue of this run
+    /// that was scanned before (reading works, so this issue is the problem; the
+    /// step goes on, the issue is charged at once), or, when there is none or that
+    /// read proves nothing, the project call. The project call only shows that Jira
+    /// is up: reading may be broken for every issue. The issue is then charged at
+    /// most once in the attempt spacing, whatever the number of steps, and the unit
+    /// counts as a failure, so that three in a row end the step, which then answers
+    /// that the source is unavailable. A probe that fails is the outcome of the
+    /// unit and nothing is charged; neither is anything when the run was cancelled
+    /// or the claim taken over meanwhile, and then no probe is sent.
+    async fn fetch_failed(
+        &mut self,
+        project_id: &str,
+        claimed_with: i16,
+        used: i16,
+        claim: Uuid,
+        error: JiraFetchError,
+    ) -> Result<Unit, AppError> {
+        let single = used == 1;
+        let mut fault = classify(&error);
+        if single && matches!(fault, Fault::Failure) {
+            match self.prove_jira_works(project_id, claim).await? {
+                Proof::Reads => {
+                    store::release_claim(self.pool, self.run_id, claim, Charge::Now).await?;
+                    return Ok(Unit::Again);
+                }
+                Proof::ProjectOnly => {
+                    let spaced = Charge::Spaced(self.limits.attempt_spacing);
+                    store::release_claim(self.pool, self.run_id, claim, spaced).await?;
+                    self.unproven = true;
+                    return Ok(Unit::Failed);
+                }
+                Proof::NotOurs => {
+                    store::release_claim(self.pool, self.run_id, claim, Charge::No).await?;
+                    return Ok(Unit::Again);
+                }
+                Proof::Refused(probe) => fault = probe,
+            }
+        }
+        store::release_claim(self.pool, self.run_id, claim, Charge::No).await?;
+        match fault {
+            Fault::Credentials => Err(AppError::SourceCredentials),
+            Fault::RateLimited(seconds) => Ok(Unit::RateLimited(seconds)),
+            Fault::Failure => {
+                if !single {
+                    store::shrink_batch(self.pool, self.run_id, claimed_with, used).await?;
+                }
+                Ok(Unit::Failed)
+            }
+        }
+    }
+}
+
+/// What the probe after a failed read of one issue showed.
+enum Proof {
+    /// An issue scanned before can be read: reading works, this issue is the problem.
+    Reads,
+    /// Only the project call works: Jira is up, but reading may be broken for all.
+    ProjectOnly,
+    /// The run was cancelled or the claim taken over while the read was in flight: no
+    /// request was sent.
+    NotOurs,
+    /// The probe failed: its fault is the outcome and nothing is charged.
+    Refused(Fault),
+}
+
+impl Step<'_> {
+    /// Reads an issue of this run that was scanned before, picked at random, and throws the
+    /// answer away; without one, or when it proves nothing (the issue is gone or
+    /// retriable), asks for the project. Within the step's deadline. Right before each
+    /// request the run must still be scanning and the claim still be this lane's.
+    async fn prove_jira_works(&self, project_id: &str, claim: Uuid) -> Result<Proof, AppError> {
+        // The reference is looked up first: ownership can change while it is, so it is checked
+        // right before each request, not before the lookup.
+        let reference = store::scanned_reference(self.pool, self.run_id).await?;
+        if let Some(reference) = reference {
+            if !store::claim_is_ours(self.pool, self.run_id, claim).await? {
+                return Ok(Proof::NotOurs);
+            }
+            match self
+                .jira_call(
+                    self.jira
+                        .fetch(std::slice::from_ref(&reference), Detail::Scan),
+                )
+                .await
+            {
+                Ok(read) if read.issues.iter().any(|issue| issue.source_id == reference) => {
+                    return Ok(Proof::Reads);
+                }
+                Ok(_) => {}
+                Err(error) => return Ok(Proof::Refused(classify(&error))),
+            }
+        }
+        if !store::claim_is_ours(self.pool, self.run_id, claim).await? {
+            return Ok(Proof::NotOurs);
+        }
+        Ok(match self.jira_call(self.jira.project(project_id)).await {
+            Ok(_) => Proof::ProjectOnly,
+            Err(error) => Proof::Refused(classify(&error)),
+        })
+    }
+}
+
+/// Text for a column: Postgres does not store NUL.
+fn clean(text: &str) -> String {
+    text.replace('\0', "")
+}
+
+/// Everybody an issue names: its reporter, its assignee and the authors of its public comments.
+fn people_of(fetched: &FetchedIssue) -> impl Iterator<Item = &SourcePerson> {
+    let item = &fetched.item;
+    item.reporter
+        .iter()
+        .chain(item.assignee.iter().flatten())
+        .chain(&fetched.comment_authors)
+}
+
+/// What the run keeps of a fetched batch, with every person once. An issue that
+/// Jira places in another project than `project_id`, or in none that Jira names,
+/// is only reported as moved or as unplaced: no title, key or person of it is kept. Neither
+/// is anything of an issue that names a person whose account id is too long to store.
+fn scan_result(batch: FetchedBatch, project_id: &str) -> ScanResult {
+    let mut people: BTreeMap<String, ScannedPerson> = BTreeMap::new();
+    let mut see = |person: &SourcePerson| {
+        let email = person
+            .email
+            .as_deref()
+            .map(str::trim)
+            .filter(|email| !email.is_empty())
+            .map(clean);
+        let entry = people
+            .entry(clean(&person.account_id))
+            .or_insert_with_key(|account_id| ScannedPerson {
+                account_id: account_id.clone(),
+                display_name: String::new(),
+                email: None,
+            });
+        if entry.display_name.is_empty() {
+            entry.display_name = clean(&person.display_name);
+        }
+        if entry.email.is_none() {
+            entry.email = email;
+        }
+    };
+    let mut issues = Vec::with_capacity(batch.issues.len());
+    let mut moved = Vec::new();
+    let mut unplaced = Vec::new();
+    let mut unstorable = Vec::new();
+    for fetched in &batch.issues {
+        match fetched.project_id.as_deref() {
+            None => {
+                unplaced.push(fetched.source_id.clone());
+                continue;
+            }
+            Some(project) if project != project_id => {
+                moved.push(fetched.source_id.clone());
+                continue;
+            }
+            Some(_) => {}
+        }
+        if people_of(fetched).any(|person| clean(&person.account_id).len() > MAX_ACCOUNT_ID_BYTES) {
+            unstorable.push(fetched.source_id.clone());
+            continue;
+        }
+        let item = &fetched.item;
+        people_of(fetched).for_each(&mut see);
+        issues.push(ScannedIssue {
+            source_id: fetched.source_id.clone(),
+            key: clean(&item.external_id),
+            title: clean(&item.title),
+            issue_type: clean(&item.issue_type),
+            status: clean(&item.status),
+            attachment_count: item.attachments.len().min(i32::MAX as usize) as i32,
+            attachment_bytes: item
+                .attachments
+                .iter()
+                .fold(0i64, |sum, file| sum.saturating_add(file.size.max(0))),
+        });
+    }
+    ScanResult {
+        issues,
+        retriable: batch.retriable,
+        moved,
+        unplaced,
+        unstorable,
+        // A `BTreeMap` is in `account_id` order (bytewise, as `COLLATE "C"`).
+        people: people.into_values().collect(),
     }
 }

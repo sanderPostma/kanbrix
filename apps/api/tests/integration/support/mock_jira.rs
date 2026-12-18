@@ -77,10 +77,21 @@ pub struct Settings {
     pub moved: HashSet<u64>,
     /// Issue numbers that appear in `issueErrors` of a bulk fetch.
     pub retriable: HashSet<u64>,
+    /// Issue numbers that appear in `issueErrors` only when a bulk fetch asks
+    /// for more than one issue.
+    pub retriable_in_batches: HashSet<u64>,
     /// Issue numbers whose fetch answers 503.
     pub fail_ids: HashSet<u64>,
     /// Every request answers 503, the project lookup included.
     pub outage: bool,
+    /// Every bulk fetch answers 503 while the project lookup keeps working.
+    pub fetch_outage: bool,
+    /// The Jira account id of the reporter of an issue, instead of the rule's.
+    pub reporters: HashMap<u64, String>,
+    /// The project lookup answers this status (a 429 carries `Retry-After: 3`).
+    pub project_status: Option<u16>,
+    /// The project lookup waits this long before it answers.
+    pub project_delay_ms: u64,
     /// Server answers 400 for `id in (...)` when one id does not exist.
     pub server_400_on_missing: bool,
     /// Every page token is refused with 400.
@@ -89,6 +100,8 @@ pub struct Settings {
     pub empty_page_at: Option<u64>,
     /// Every search answers 400.
     pub search_400: bool,
+    /// Only a search for issues by id (`id in (...)`) answers 400: listing keeps working.
+    pub id_search_400: bool,
     /// Answer 429 with this `Retry-After` on every Nth request.
     pub rate_limit_every: Option<(u64, u64)>,
     /// Answer 401 once this many requests were made.
@@ -127,12 +140,18 @@ impl Default for Settings {
             deleted: HashSet::new(),
             moved: HashSet::new(),
             retriable: HashSet::new(),
+            retriable_in_batches: HashSet::new(),
             fail_ids: HashSet::new(),
             outage: false,
+            fetch_outage: false,
+            reporters: HashMap::new(),
+            project_status: None,
+            project_delay_ms: 0,
             server_400_on_missing: true,
             expire_page_tokens: false,
             empty_page_at: None,
             search_400: false,
+            id_search_400: false,
             rate_limit_every: None,
             unauthorized_after: None,
             delay_ms: 0,
@@ -305,6 +324,11 @@ impl MockJira {
     /// Every request so far, oldest first.
     pub fn requests(&self) -> Vec<Seen> {
         self.shared.seen.lock().unwrap().clone()
+    }
+
+    /// The routes of every request so far, oldest first.
+    pub fn routes(&self) -> Vec<String> {
+        self.requests().into_iter().map(|seen| seen.route).collect()
     }
 
     /// How many requests used this route (`"POST /rest/api/3/issue/bulkfetch"`).
@@ -502,7 +526,11 @@ fn issue_json(s: &Settings, n: u64, wanted: &Wanted, bulk: bool) -> Value {
             json!([])
         },
     );
-    put("reporter", person(n % 5));
+    let mut reporter = person(n % 5);
+    if let Some(account) = s.reporters.get(&n) {
+        reporter["accountId"] = json!(account);
+    }
+    put("reporter", reporter);
     put(
         "assignee",
         if n.is_multiple_of(4) {
@@ -602,6 +630,23 @@ async fn gate(State(shared): Sh, request: Request, next: Next) -> Response {
     }
     if settings.outage {
         return text_error(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    if settings.fetch_outage && parts.uri.path().ends_with("/issue/bulkfetch") {
+        return text_error(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    if parts.uri.path().contains("/project/") {
+        if settings.project_delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(settings.project_delay_ms)).await;
+        }
+        if let Some(status) = settings.project_status {
+            let mut response = text_error(StatusCode::from_u16(status).unwrap());
+            if status == 429 {
+                response
+                    .headers_mut()
+                    .insert("Retry-After", HeaderValue::from(3));
+            }
+            return response;
+        }
     }
     if settings.unauthorized_after.is_some_and(|after| nth > after) {
         return text_error(StatusCode::UNAUTHORIZED);
@@ -869,7 +914,7 @@ async fn bulk_fetch(State(shared): Sh, body: Bytes) -> Response {
         if !exists(&s, shared.count, n) {
             continue;
         }
-        if s.retriable.contains(&n) {
+        if s.retriable.contains(&n) || (ids.len() > 1 && s.retriable_in_batches.contains(&n)) {
             errors.push(json!({"id": issue_id(n), "errorMessage": format!("{LEAK} try later")}));
         } else {
             issues.push(issue_json(&s, n, &wanted, true));
@@ -961,6 +1006,9 @@ fn server_search(shared: &Arc<Shared>, params: SearchParams) -> Response {
     let page = params.max_results.unwrap_or(50).clamp(1, s.server_page_cap);
     let start = params.start_at.unwrap_or(0);
     let jql = params.jql.trim();
+    if s.id_search_400 && jql.starts_with("id in (") {
+        return bad_request("search");
+    }
     let numbers: Vec<u64> = if let Some(list) = jql
         .strip_prefix("id in (")
         .and_then(|rest| rest.strip_suffix(')'))
