@@ -9,6 +9,10 @@ use sqlx::{postgres::PgPoolOptions, PgPool};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+/// Tests that point `STORAGE_LOCAL_PATH` at a scratch directory hold this lock
+/// (through `ScratchStorage`), because the variable is process-wide.
+static ATTACHMENT_STORAGE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub struct Fixture {
     pub user_id: Uuid,
     pub token: String,
@@ -212,5 +216,74 @@ pub async fn cleanup(pool: &PgPool, fixtures: &[Fixture]) {
             .execute(pool)
             .await
             .unwrap();
+    }
+}
+
+/// Fails unless `backend` (the value of `STORAGE_BACKEND`) selects local storage.
+pub fn require_local_storage(backend: Option<&str>) -> Result<(), String> {
+    match backend.map(str::trim) {
+        None | Some("") => Ok(()),
+        Some(name) if name.eq_ignore_ascii_case("local") => Ok(()),
+        Some(name) => Err(format!(
+            "STORAGE_BACKEND={name}: tests that store files only run against local storage, \
+             so they never write to a real bucket"
+        )),
+    }
+}
+
+/// Points attachment storage at a scratch directory for the duration of a test,
+/// and removes it afterwards. Tests that store files use this and nothing else.
+/// It panics first, before anything is written, when `STORAGE_BACKEND` selects
+/// anything but local storage.
+pub struct ScratchStorage {
+    root: std::path::PathBuf,
+    previous: Option<std::ffi::OsString>,
+    _guard: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl ScratchStorage {
+    pub async fn new() -> Self {
+        if let Err(message) =
+            require_local_storage(std::env::var("STORAGE_BACKEND").ok().as_deref())
+        {
+            panic!("{message}");
+        }
+        let guard = ATTACHMENT_STORAGE_LOCK.lock().await;
+        let root = std::env::temp_dir().join(format!("kanbrix-attachments-{}", Uuid::new_v4()));
+        let previous = std::env::var_os("STORAGE_LOCAL_PATH");
+        std::env::set_var("STORAGE_LOCAL_PATH", &root);
+        Self {
+            root,
+            previous,
+            _guard: guard,
+        }
+    }
+}
+
+impl Drop for ScratchStorage {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+        match self.previous.take() {
+            Some(previous) => std::env::set_var("STORAGE_LOCAL_PATH", previous),
+            None => std::env::remove_var("STORAGE_LOCAL_PATH"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::require_local_storage;
+
+    #[test]
+    fn only_local_storage_is_accepted_for_tests_that_write_files() {
+        assert_eq!(require_local_storage(None), Ok(()));
+        assert_eq!(require_local_storage(Some("")), Ok(()));
+        assert_eq!(require_local_storage(Some("local")), Ok(()));
+        assert_eq!(require_local_storage(Some(" Local ")), Ok(()));
+        for remote in ["s3", "S3", "gcs", "azure", "something-else"] {
+            let message = require_local_storage(Some(remote)).unwrap_err();
+            assert!(message.contains("STORAGE_BACKEND"), "{message}");
+            assert!(message.contains(remote), "{message}");
+        }
     }
 }
