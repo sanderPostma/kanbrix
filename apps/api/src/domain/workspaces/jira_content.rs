@@ -146,6 +146,10 @@ pub enum JiraFetchError {
     Incomplete,
     /// The issue answers under another key than the one it was imported under.
     IssueMoved,
+    /// Jira refused the page token that was sent: it is invalid or has expired.
+    ExpiredCursor,
+    /// An answer larger than Kanbrix reads.
+    TooLarge,
 }
 
 impl From<JiraFetchError> for AppError {
@@ -178,10 +182,24 @@ impl From<JiraFetchError> for AppError {
             JiraFetchError::IssueMoved => AppError::BadRequest(
                 "This issue was moved or renamed in Jira after it was imported; fetch the preview and import it again".into(),
             ),
+            JiraFetchError::ExpiredCursor => AppError::BadRequest(
+                "Jira no longer accepts the saved page position. Start the listing again.".into(),
+            ),
+            JiraFetchError::TooLarge => {
+                AppError::BadRequest("Jira sent a response that is too large to read".into())
+            }
             JiraFetchError::Incomplete => AppError::BadRequest(
                 "Jira did not return all comments of this issue (it repeated comments or returned fewer than it reported); none of its comments were copied. Run the import again".into(),
             ),
         }
+    }
+}
+
+/// Adds the login to a request: basic auth when an email is set, else bearer.
+fn authorize(builder: reqwest::RequestBuilder, auth: &JiraAuth) -> reqwest::RequestBuilder {
+    match auth.email.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(mail) => builder.basic_auth(mail, Some(auth.token)),
+        None => builder.bearer_auth(auth.token),
     }
 }
 
@@ -201,11 +219,17 @@ pub(crate) fn jira_get_accepting(
     auth: &JiraAuth,
     accept: &str,
 ) -> reqwest::RequestBuilder {
-    let builder = client.get(url).header("Accept", accept);
-    match auth.email.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(mail) => builder.basic_auth(mail, Some(auth.token)),
-        None => builder.bearer_auth(auth.token),
-    }
+    authorize(client.get(url).header("Accept", accept), auth)
+}
+
+/// Starts a POST request to Jira with authentication; the caller adds the body
+/// (`.json(..)`). Answers are asked for as `application/json`.
+pub(crate) fn jira_post(
+    client: &reqwest::Client,
+    url: &str,
+    auth: &JiraAuth,
+) -> reqwest::RequestBuilder {
+    authorize(client.post(url).header("Accept", "application/json"), auth)
 }
 
 #[derive(Deserialize)]
@@ -944,7 +968,14 @@ pub(crate) async fn read_capped(
     Ok(Some(body))
 }
 
-fn parse_comment(item: &Value) -> Result<JiraComment, JiraFetchError> {
+/// A comment only some people may read: it has a `visibility` (an empty object
+/// counts), or Jira Service Management marks it `jsdPublic: false`, an internal note.
+pub(crate) fn comment_is_restricted(item: &Value) -> bool {
+    item.get("visibility").is_some_and(|v| !v.is_null())
+        || item.get("jsdPublic").and_then(Value::as_bool) == Some(false)
+}
+
+pub(crate) fn parse_comment(item: &Value) -> Result<JiraComment, JiraFetchError> {
     let invalid = |what: &str| JiraFetchError::Http(200, format!("invalid comment: {what}"));
     let id = item
         .get("id")
@@ -962,9 +993,7 @@ fn parse_comment(item: &Value) -> Result<JiraComment, JiraFetchError> {
         .and_then(Value::as_str)
         .and_then(parse_jira_timestamp)
         .unwrap_or(created);
-    // `jsdPublic: false` marks a comment hidden from the service desk's customers.
-    let restricted = item.get("visibility").is_some_and(|v| !v.is_null())
-        || item.get("jsdPublic").and_then(Value::as_bool) == Some(false);
+    let restricted = comment_is_restricted(item);
     Ok(JiraComment {
         id,
         // Neither the text nor the author of a restricted comment is kept.

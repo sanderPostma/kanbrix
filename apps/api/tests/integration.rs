@@ -24,6 +24,8 @@ mod sync_import_write_test;
 mod sync_jira_attachments_test;
 #[path = "integration/sync_jira_content_test.rs"]
 mod sync_jira_content_test;
+#[path = "integration/sync_jira_source_test.rs"]
+mod sync_jira_source_test;
 #[path = "integration/sync_jira_sprints_test.rs"]
 mod sync_jira_sprints_test;
 #[path = "integration/ticket_tools_test.rs"]

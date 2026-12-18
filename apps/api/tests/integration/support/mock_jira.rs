@@ -1,0 +1,918 @@
+//! A Jira site on 127.0.0.1 for tests. It never contacts a real Jira.
+//!
+//! `MockJira::new(80_000).await` serves a project `KEY` (id `10000`) of 80,000
+//! issues. Nothing is stored: every issue is computed from its number `n`
+//! (1 to the count), so the size of the project costs no memory.
+//!
+//! Rules the tests rely on (all computed from `n`):
+//! - Issue `n` has id `100000 + n` and key `KEY-n` (`OTHER-n` when moved, and
+//!   then its `project` has id `10001`).
+//!   Listing is `key DESC`, so the highest number comes first.
+//! - Comments: `n % 100 == 19` has 19, `== 20` has 20, `== 21` has 21;
+//!   `n % 1000 == 500` has 1,200; every other issue has `n % 5`. Search and bulk
+//!   fetch embed at most the first 20; `GET /issue/{key}/comment` pages all of
+//!   them (at most 100 a page). Comment `c` (1-based) has id `n * 10000 + c`.
+//! - A comment is restricted (`visibility` present) when `n % 13 == 0` and `c`
+//!   is even, or when `n % 1000 == 500` and `c % 100 == 0`. Bulk fetch leaves
+//!   `visibility` out when `Settings::bulk_visibility` is false.
+//! - People are `acc-0` to `acc-4`. Odd ones hide their email. The reporter of
+//!   issue `n` is `acc-(n % 5)`; the assignee is `acc-((n + 1) % 5)`, or `null`
+//!   when `n % 4 == 0`. The author of comment `c` is `acc-((n + c) % 5)`.
+//! - Files (Cloud only): `n % 6 == 0` has two files both named `image.png`
+//!   (ids `n * 100 + 1` and `+ 2`); `n % 6 == 1` has one called `spec.pdf`.
+//! - Status, type and priority cycle with `n % 3`, `n % 3`, `n % 4`; labels
+//!   `backend` and `urgent` when `n % 5 == 0`.
+//!
+//! Real limits are enforced: 5,000 ids per search page (100 when other fields
+//! are asked), 100 ids per bulk fetch (1,000 without `comment` or `attachment`),
+//! 20 embedded comments, 100 comments per comment page, and a page cap on the
+//! Server search. Requests are counted per route, the largest response is
+//! recorded, and faults can be switched on through `MockJira::set`.
+
+use axum::{
+    body::{to_bytes, Body, Bytes},
+    extract::{MatchedPath, Path, Query, Request, State},
+    http::{header, HeaderValue, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use kanbrix_api::domain::workspaces::jira_source::{JiraApi, JiraSource};
+use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{
+    atomic::{AtomicU64, AtomicUsize, Ordering},
+    Arc, Mutex,
+};
+use std::time::Duration;
+
+pub const PROJECT_ID: &str = "10000";
+pub const PROJECT_KEY: &str = "KEY";
+pub const TOKEN: &str = "tok-SECRET-123";
+pub const EMAIL: &str = "jane@example.test";
+/// Text that appears in every error body the mock sends; it must never reach
+/// the client's errors.
+pub const LEAK: &str = "LEAK-from-jira";
+const ID_OFFSET: u64 = 100_000;
+
+/// Faults and switches. Change them while the server runs with `MockJira::set`.
+#[derive(Clone)]
+pub struct Settings {
+    /// Jira Cloud (API v3 routes exist). False behaves like Server/Data Center.
+    pub cloud: bool,
+    /// Most issues one Cloud search page returns, below the real 5,000.
+    pub cloud_page_cap: u64,
+    /// Most issues one Server search answer returns (Jira's default is 1,000).
+    pub server_page_cap: u64,
+    /// Issue numbers that no longer exist: fetch leaves them out, listing still
+    /// shows them (as a listing taken before the deletion would).
+    pub deleted: HashSet<u64>,
+    /// Issue numbers that moved to another project: their key is `OTHER-n`.
+    pub moved: HashSet<u64>,
+    /// Issue numbers that appear in `issueErrors` of a bulk fetch.
+    pub retriable: HashSet<u64>,
+    /// Issue numbers whose fetch answers 503.
+    pub fail_ids: HashSet<u64>,
+    /// Server answers 400 for `id in (...)` when one id does not exist.
+    pub server_400_on_missing: bool,
+    /// Every page token is refused with 400.
+    pub expire_page_tokens: bool,
+    /// The page at this offset is empty once, with a token for the rest.
+    pub empty_page_at: Option<u64>,
+    /// Every search answers 400.
+    pub search_400: bool,
+    /// Answer 429 with this `Retry-After` on every Nth request.
+    pub rate_limit_every: Option<(u64, u64)>,
+    /// Answer 401 once this many requests were made.
+    pub unauthorized_after: Option<u64>,
+    /// Wait this long before every answer.
+    pub delay_ms: u64,
+    /// Bulk fetch and search answer with a body of this many bytes, streamed.
+    pub oversize_bytes: Option<u64>,
+    /// Also declare that size in `Content-Length`.
+    pub oversize_declared: bool,
+    /// Embedded `comment.total` reported instead of the real total.
+    pub comment_total_override: Option<u64>,
+    /// Leave `comment.total` out of the embedded comments.
+    pub omit_comment_total: bool,
+    /// Bulk fetch includes `visibility` on embedded comments.
+    pub bulk_visibility: bool,
+    /// Comments `(issue number, comment number)` that are internal notes of a
+    /// service desk: `jsdPublic: false`, no `visibility`.
+    pub internal_notes: HashSet<(u64, u64)>,
+    /// Leave the `project` field out of every issue.
+    pub omit_project: bool,
+    /// Issue numbers that bulk fetch adds to every answer, asked for or not.
+    pub bulk_extra: HashSet<u64>,
+    /// Bulk fetch answers every issue twice.
+    pub bulk_duplicates: bool,
+    /// The last Cloud search page also carries a `nextPageToken`.
+    pub token_on_last_page: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            cloud: true,
+            cloud_page_cap: 5_000,
+            server_page_cap: 1_000,
+            deleted: HashSet::new(),
+            moved: HashSet::new(),
+            retriable: HashSet::new(),
+            fail_ids: HashSet::new(),
+            server_400_on_missing: true,
+            expire_page_tokens: false,
+            empty_page_at: None,
+            search_400: false,
+            rate_limit_every: None,
+            unauthorized_after: None,
+            delay_ms: 0,
+            oversize_bytes: None,
+            oversize_declared: false,
+            comment_total_override: None,
+            omit_comment_total: false,
+            bulk_visibility: true,
+            internal_notes: HashSet::new(),
+            omit_project: false,
+            bulk_extra: HashSet::new(),
+            bulk_duplicates: false,
+            token_on_last_page: false,
+        }
+    }
+}
+
+/// One request the mock received.
+#[derive(Clone, Debug)]
+pub struct Seen {
+    /// `POST /rest/api/3/issue/bulkfetch`, with the route's pattern.
+    pub route: String,
+    pub query: String,
+    pub body: String,
+    pub authorization: Option<String>,
+}
+
+struct Shared {
+    count: u64,
+    settings: Mutex<Settings>,
+    seen: Mutex<Vec<Seen>>,
+    requests: AtomicU64,
+    largest_response: AtomicUsize,
+    streamed: AtomicU64,
+}
+
+type Sh = State<Arc<Shared>>;
+
+pub struct MockJira {
+    base: String,
+    shared: Arc<Shared>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for MockJira {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+impl MockJira {
+    pub async fn new(count: u64) -> Self {
+        let shared = Arc::new(Shared {
+            count,
+            settings: Mutex::new(Settings::default()),
+            seen: Mutex::new(Vec::new()),
+            requests: AtomicU64::new(0),
+            largest_response: AtomicUsize::new(0),
+            streamed: AtomicU64::new(0),
+        });
+        let app = Router::new()
+            .route("/rest/api/3/project/{key}", get(project))
+            .route("/rest/api/2/project/{key}", get(project))
+            .route(
+                "/rest/api/3/search/approximate-count",
+                post(approximate_count),
+            )
+            .route(
+                "/rest/api/3/search/jql",
+                get(cloud_search_get).post(cloud_search_post),
+            )
+            .route("/rest/api/3/issue/bulkfetch", post(bulk_fetch))
+            .route("/rest/api/3/issue/{key}/comment", get(comments))
+            .route("/rest/api/2/issue/{id}", get(server_issue))
+            .route("/rest/api/3/attachment/content/{id}", get(attachment))
+            .route(
+                "/rest/api/2/search",
+                get(server_search_get).post(server_search_post),
+            )
+            .layer(middleware::from_fn_with_state(shared.clone(), gate))
+            .with_state(shared.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        Self {
+            base,
+            shared,
+            server,
+        }
+    }
+
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    /// A client for this mock with the usual test login.
+    pub fn source(&self, api: JiraApi) -> JiraSource {
+        JiraSource::new(
+            reqwest::Client::new(),
+            &self.base,
+            api,
+            Some(EMAIL.to_string()),
+            TOKEN.to_string(),
+        )
+    }
+
+    /// Changes the settings; takes effect for the next request.
+    pub fn set(&self, change: impl FnOnce(&mut Settings)) {
+        change(&mut self.shared.settings.lock().unwrap());
+    }
+
+    /// Every request so far, oldest first.
+    pub fn requests(&self) -> Vec<Seen> {
+        self.shared.seen.lock().unwrap().clone()
+    }
+
+    /// How many requests used this route (`"POST /rest/api/3/issue/bulkfetch"`).
+    pub fn route_count(&self, route: &str) -> usize {
+        self.requests()
+            .iter()
+            .filter(|seen| seen.route == route)
+            .count()
+    }
+
+    pub fn total_requests(&self) -> u64 {
+        self.shared.requests.load(Ordering::SeqCst)
+    }
+
+    /// Size in bytes of the largest response body sent so far.
+    pub fn largest_response(&self) -> usize {
+        self.shared.largest_response.load(Ordering::SeqCst)
+    }
+
+    /// Bytes sent by the `oversize_bytes` fault, to show a client stopped reading.
+    pub fn streamed_bytes(&self) -> u64 {
+        self.shared.streamed.load(Ordering::SeqCst)
+    }
+
+    /// Forgets the recorded requests and sizes.
+    pub fn reset_log(&self) {
+        self.shared.seen.lock().unwrap().clear();
+        self.shared.requests.store(0, Ordering::SeqCst);
+        self.shared.largest_response.store(0, Ordering::SeqCst);
+    }
+}
+
+// ---- the computed project ---------------------------------------------------
+
+pub fn issue_id(n: u64) -> String {
+    (ID_OFFSET + n).to_string()
+}
+
+pub fn issue_number_of_id(id: &str) -> Option<u64> {
+    id.parse::<u64>().ok()?.checked_sub(ID_OFFSET)
+}
+
+/// Number of comments issue `n` has.
+pub fn comment_total(n: u64) -> u64 {
+    match n % 100 {
+        19 => 19,
+        20 => 20,
+        21 => 21,
+        _ if n % 1000 == 500 => 1_200,
+        _ => n % 5,
+    }
+}
+
+pub fn comment_is_restricted(n: u64, c: u64) -> bool {
+    (n.is_multiple_of(13) && c.is_multiple_of(2)) || (n % 1000 == 500 && c.is_multiple_of(100))
+}
+
+/// Id of comment `c` of issue `n`.
+pub fn comment_id(n: u64, c: u64) -> String {
+    (n * 10_000 + c).to_string()
+}
+
+fn person(p: u64) -> Value {
+    let names = ["Jane Doe", "John Roe", "Ann Poe", "Bob Lee", "Cy Fox"];
+    let mut value = json!({
+        "accountId": format!("acc-{p}"),
+        "displayName": names[p as usize],
+    });
+    if p.is_multiple_of(2) {
+        value["emailAddress"] = json!(format!("user{p}@example.test"));
+    }
+    value
+}
+
+fn adf(text: &str) -> Value {
+    json!({"type": "doc", "version": 1, "content": [
+        {"type": "paragraph", "content": [{"type": "text", "text": text}]}
+    ]})
+}
+
+fn timestamp(seconds: u64) -> String {
+    let base = chrono::DateTime::parse_from_rfc3339("2024-03-05T10:00:00Z").unwrap();
+    (base + chrono::Duration::seconds(seconds as i64))
+        .format("%Y-%m-%dT%H:%M:%S%.3f%z")
+        .to_string()
+}
+
+fn comment_json(s: &Settings, n: u64, c: u64, with_visibility: bool) -> Value {
+    let mut value = json!({
+        "id": comment_id(n, c),
+        "author": person((n + c) % 5),
+        "body": adf(&format!("Comment {c} of KEY-{n}")),
+        "created": timestamp(c),
+        "updated": timestamp(c + 1),
+    });
+    if with_visibility && comment_is_restricted(n, c) {
+        value["visibility"] = json!({"type": "role", "value": "Member"});
+    }
+    if s.internal_notes.contains(&(n, c)) {
+        value["jsdPublic"] = json!(false);
+    }
+    value
+}
+
+fn attachment_ids(n: u64) -> Vec<(u64, &'static str)> {
+    match n % 6 {
+        0 => vec![(n * 100 + 1, "image.png"), (n * 100 + 2, "image.png")],
+        1 => vec![(n * 100 + 1, "spec.pdf")],
+        _ => Vec::new(),
+    }
+}
+
+/// Which fields a request asked for.
+struct Wanted(Option<BTreeSet<String>>);
+
+impl Wanted {
+    fn from_list(list: Option<Vec<String>>) -> Self {
+        match list {
+            Some(list) if !list.iter().any(|f| f == "*all" || f == "*navigable") => {
+                Self(Some(list.into_iter().collect()))
+            }
+            _ => Self(None),
+        }
+    }
+    fn has(&self, name: &str) -> bool {
+        self.0.as_ref().is_none_or(|set| set.contains(name))
+    }
+    fn only_ids(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|set| set.iter().all(|f| f == "id" || f == "key"))
+    }
+    fn multi_value(&self) -> bool {
+        self.0.as_ref().is_none_or(|set| {
+            set.iter()
+                .any(|f| matches!(f.as_str(), "comment" | "attachment" | "worklog"))
+        })
+    }
+}
+
+fn pick<'a>(names: &[&'a str], n: u64) -> &'a str {
+    names[(n % names.len() as u64) as usize]
+}
+
+fn issue_json(s: &Settings, n: u64, wanted: &Wanted, bulk: bool) -> Value {
+    let key = if s.moved.contains(&n) {
+        format!("OTHER-{n}")
+    } else {
+        format!("{PROJECT_KEY}-{n}")
+    };
+    if wanted
+        .0
+        .as_ref()
+        .is_some_and(|set| set.is_empty() || wanted.only_ids())
+    {
+        return json!({"id": issue_id(n), "key": key});
+    }
+    let mut fields = serde_json::Map::new();
+    let mut put = |name: &str, value: Value| {
+        if wanted.has(name) {
+            fields.insert(name.to_string(), value);
+        }
+    };
+    if !s.omit_project {
+        // A moved issue belongs to another project, with another id.
+        let project = if s.moved.contains(&n) {
+            "10001"
+        } else {
+            PROJECT_ID
+        };
+        put(
+            "project",
+            json!({"id": project, "key": &key[..key.find('-').unwrap_or(key.len())]}),
+        );
+    }
+    put("summary", json!(format!("Issue {n}")));
+    put("description", adf(&format!("Description of KEY-{n}")));
+    put(
+        "issuetype",
+        json!({"name": pick(&["Task", "Bug", "Story"], n)}),
+    );
+    put(
+        "priority",
+        json!({"name": pick(&["Low", "Medium", "High", "Highest"], n)}),
+    );
+    put(
+        "status",
+        json!({"name": pick(&["To Do", "In Progress", "Done"], n)}),
+    );
+    put(
+        "labels",
+        if n.is_multiple_of(5) {
+            json!(["backend", "urgent"])
+        } else {
+            json!([])
+        },
+    );
+    put("reporter", person(n % 5));
+    put(
+        "assignee",
+        if n.is_multiple_of(4) {
+            Value::Null
+        } else {
+            person((n + 1) % 5)
+        },
+    );
+    if s.cloud {
+        put(
+            "attachment",
+            Value::Array(
+                attachment_ids(n)
+                    .into_iter()
+                    .map(|(id, name)| {
+                        json!({"id": id.to_string(), "filename": name, "size": id % 50 + 1,
+                               "mimeType": "application/octet-stream"})
+                    })
+                    .collect(),
+            ),
+        );
+        let total = comment_total(n);
+        let shown = total.min(20);
+        let visibility = !bulk || s.bulk_visibility;
+        let mut comment = json!({
+            "comments": (1..=shown).map(|c| comment_json(s, n, c, visibility)).collect::<Vec<_>>(),
+            "maxResults": 20,
+            "startAt": 0,
+        });
+        if !s.omit_comment_total {
+            comment["total"] = json!(s.comment_total_override.unwrap_or(total));
+        }
+        put("comment", comment);
+    }
+    json!({"id": issue_id(n), "key": key, "fields": Value::Object(fields)})
+}
+
+fn exists(s: &Settings, count: u64, n: u64) -> bool {
+    n >= 1 && n <= count && !s.deleted.contains(&n)
+}
+
+// ---- middleware: counting, faults, sizes --------------------------------------
+
+fn text_error(status: StatusCode) -> Response {
+    (
+        status,
+        Json(json!({"errorMessages": [format!("{LEAK} {}", status.as_u16())]})),
+    )
+        .into_response()
+}
+
+async fn gate(State(shared): Sh, request: Request, next: Next) -> Response {
+    let nth = shared.requests.fetch_add(1, Ordering::SeqCst) + 1;
+    let settings = shared.settings.lock().unwrap().clone();
+    let (parts, body) = request.into_parts();
+    let bytes = to_bytes(body, 64 * 1024 * 1024).await.unwrap_or_default();
+    let route = format!(
+        "{} {}",
+        parts.method,
+        parts
+            .extensions
+            .get::<MatchedPath>()
+            .map(MatchedPath::as_str)
+            .unwrap_or_else(|| parts.uri.path())
+    );
+    shared.seen.lock().unwrap().push(Seen {
+        route,
+        query: parts.uri.query().unwrap_or_default().to_string(),
+        body: String::from_utf8_lossy(&bytes).into_owned(),
+        authorization: parts
+            .headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string),
+    });
+    if settings.delay_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(settings.delay_ms)).await;
+    }
+    if settings.unauthorized_after.is_some_and(|after| nth > after) {
+        return text_error(StatusCode::UNAUTHORIZED);
+    }
+    if let Some((every, retry_after)) = settings.rate_limit_every {
+        if nth % every == 0 {
+            let mut response = text_error(StatusCode::TOO_MANY_REQUESTS);
+            response
+                .headers_mut()
+                .insert("Retry-After", HeaderValue::from(retry_after));
+            return response;
+        }
+    }
+    if !settings.cloud && parts.uri.path().starts_with("/rest/api/3/") {
+        return text_error(StatusCode::NOT_FOUND);
+    }
+    let request = Request::from_parts(parts, Body::from(bytes));
+    let response = next.run(request).await;
+    let (mut parts, body) = response.into_parts();
+    if parts.headers.contains_key("x-mock-stream") {
+        return Response::from_parts(parts, body);
+    }
+    let bytes = to_bytes(body, usize::MAX).await.unwrap_or_default();
+    shared
+        .largest_response
+        .fetch_max(bytes.len(), Ordering::SeqCst);
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, Body::from(bytes))
+}
+
+/// A streamed body of `size` bytes in 64 KiB chunks that counts what was sent.
+fn oversize_response(shared: &Arc<Shared>, size: u64, declared: bool) -> Response {
+    let shared = shared.clone();
+    let stream = futures_util::stream::unfold(0u64, move |sent| {
+        let shared = shared.clone();
+        async move {
+            if sent >= size {
+                return None;
+            }
+            let chunk = (size - sent).min(64 * 1024);
+            shared.streamed.fetch_add(chunk, Ordering::SeqCst);
+            shared
+                .largest_response
+                .fetch_max((sent + chunk) as usize, Ordering::SeqCst);
+            Some((
+                Ok::<_, std::io::Error>(Bytes::from(vec![b' '; chunk as usize])),
+                sent + chunk,
+            ))
+        }
+    });
+    let mut response = Response::new(Body::from_stream(stream));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
+        .headers_mut()
+        .insert("x-mock-stream", HeaderValue::from_static("1"));
+    if declared {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(size));
+    }
+    response
+}
+
+fn settings_of(shared: &Shared) -> Settings {
+    shared.settings.lock().unwrap().clone()
+}
+
+fn bad_request(message: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({"errorMessages": [format!("{LEAK}: {message}")]})),
+    )
+        .into_response()
+}
+
+// ---- routes -------------------------------------------------------------------
+
+async fn project(Path(key): Path<String>) -> Response {
+    if key.eq_ignore_ascii_case(PROJECT_KEY) || key == PROJECT_ID {
+        Json(json!({"id": PROJECT_ID, "key": PROJECT_KEY, "name": "Example project"}))
+            .into_response()
+    } else {
+        text_error(StatusCode::NOT_FOUND)
+    }
+}
+
+async fn approximate_count(State(shared): Sh, body: Bytes) -> Response {
+    let Ok(body) = serde_json::from_slice::<Value>(&body) else {
+        return bad_request("body");
+    };
+    if body["jql"] != format!("project = {PROJECT_ID}") {
+        return bad_request("jql");
+    }
+    Json(json!({"count": shared.count})).into_response()
+}
+
+/// `project = <id> ORDER BY key DESC` as the client writes it.
+fn parse_project_jql(jql: &str) -> Option<(String, bool)> {
+    let rest = jql.trim().strip_prefix("project = ")?;
+    let (id, order) = match rest.split_once(" ORDER BY key ") {
+        Some((id, order)) => (id, Some(order.trim())),
+        None => (rest, None),
+    };
+    if id != PROJECT_ID {
+        return None;
+    }
+    match order {
+        None | Some("ASC") => Some((id.to_string(), false)),
+        Some("DESC") => Some((id.to_string(), true)),
+        _ => None,
+    }
+}
+
+struct SearchParams {
+    jql: String,
+    fields: Option<Vec<String>>,
+    max_results: Option<u64>,
+    token: Option<String>,
+    start_at: Option<u64>,
+}
+
+fn params_from_json(body: &[u8]) -> Option<SearchParams> {
+    let body: Value = serde_json::from_slice(body).ok()?;
+    let fields = body.get("fields").and_then(|f| match f {
+        Value::Array(list) => Some(
+            list.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect(),
+        ),
+        Value::String(text) => Some(text.split(',').map(|s| s.trim().to_string()).collect()),
+        _ => None,
+    });
+    Some(SearchParams {
+        jql: body.get("jql")?.as_str()?.to_string(),
+        fields,
+        max_results: body.get("maxResults").and_then(Value::as_u64),
+        token: body
+            .get("nextPageToken")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        start_at: body.get("startAt").and_then(Value::as_u64),
+    })
+}
+
+fn params_from_query(query: &HashMap<String, String>) -> Option<SearchParams> {
+    Some(SearchParams {
+        jql: query.get("jql")?.clone(),
+        fields: query
+            .get("fields")
+            .map(|f| f.split(',').map(|s| s.trim().to_string()).collect()),
+        max_results: query.get("maxResults").and_then(|v| v.parse().ok()),
+        token: query.get("nextPageToken").cloned(),
+        start_at: query.get("startAt").and_then(|v| v.parse().ok()),
+    })
+}
+
+async fn cloud_search_post(State(shared): Sh, body: Bytes) -> Response {
+    match params_from_json(&body) {
+        Some(params) => cloud_search(&shared, params),
+        None => bad_request("body"),
+    }
+}
+
+async fn cloud_search_get(
+    State(shared): Sh,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    match params_from_query(&query) {
+        Some(params) => cloud_search(&shared, params),
+        None => bad_request("query"),
+    }
+}
+
+fn cloud_search(shared: &Arc<Shared>, params: SearchParams) -> Response {
+    let s = settings_of(shared);
+    if s.search_400 {
+        return bad_request("search");
+    }
+    if let Some(size) = s.oversize_bytes {
+        return oversize_response(shared, size, s.oversize_declared);
+    }
+    let Some((_, descending)) = parse_project_jql(&params.jql) else {
+        return bad_request("jql");
+    };
+    // Without `fields` a search returns ids only.
+    let wanted = Wanted::from_list(params.fields.or_else(|| Some(vec!["id".to_string()])));
+    let real_cap = if wanted.only_ids() { 5_000 } else { 100 };
+    let size = params
+        .max_results
+        .unwrap_or(50)
+        .clamp(1, real_cap)
+        .min(s.cloud_page_cap);
+    let offset = match params.token.as_deref() {
+        None => 0,
+        Some(_) if s.expire_page_tokens => return bad_request("page token expired"),
+        Some(token) => match token
+            .strip_prefix("tok:")
+            .or_else(|| token.strip_prefix("after-empty:"))
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            Some(offset) => offset,
+            None => return bad_request("page token"),
+        },
+    };
+    let after_empty = params
+        .token
+        .as_deref()
+        .is_some_and(|token| token.starts_with("after-empty:"));
+    if s.empty_page_at == Some(offset) && !after_empty {
+        return Json(json!({
+            "issues": [], "isLast": false, "nextPageToken": format!("after-empty:{offset}"),
+        }))
+        .into_response();
+    }
+    let end = (offset + size).min(shared.count);
+    let issues: Vec<Value> = (offset..end)
+        .map(|i| if descending { shared.count - i } else { i + 1 })
+        .map(|n| issue_json(&s, n, &wanted, false))
+        .collect();
+    let mut body = json!({"issues": issues, "isLast": end >= shared.count});
+    if end < shared.count || s.token_on_last_page {
+        body["nextPageToken"] = json!(format!("tok:{end}"));
+    }
+    Json(body).into_response()
+}
+
+async fn bulk_fetch(State(shared): Sh, body: Bytes) -> Response {
+    let s = settings_of(&shared);
+    let Ok(body) = serde_json::from_slice::<Value>(&body) else {
+        return bad_request("body");
+    };
+    if let Some(size) = s.oversize_bytes {
+        return oversize_response(&shared, size, s.oversize_declared);
+    }
+    let Some(ids) = body["issueIdsOrKeys"].as_array() else {
+        return bad_request("issueIdsOrKeys");
+    };
+    let fields = body.get("fields").and_then(Value::as_array).map(|list| {
+        list.iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect::<Vec<_>>()
+    });
+    let wanted = Wanted::from_list(fields);
+    let limit = if wanted.multi_value() { 100 } else { 1_000 };
+    if ids.is_empty() || ids.len() > limit {
+        return bad_request("number of issues");
+    }
+    let mut numbers = BTreeSet::new();
+    for id in ids {
+        let Some(n) = id.as_str().and_then(issue_number_of_id) else {
+            return bad_request("issue id");
+        };
+        numbers.insert(n);
+    }
+    if numbers.iter().any(|n| s.fail_ids.contains(n)) {
+        return text_error(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let mut issues = Vec::new();
+    let mut errors = Vec::new();
+    numbers.extend(s.bulk_extra.iter().copied());
+    for n in numbers {
+        if !exists(&s, shared.count, n) {
+            continue;
+        }
+        if s.retriable.contains(&n) {
+            errors.push(json!({"id": issue_id(n), "errorMessage": format!("{LEAK} try later")}));
+        } else {
+            issues.push(issue_json(&s, n, &wanted, true));
+            if s.bulk_duplicates {
+                issues.push(issue_json(&s, n, &wanted, true));
+            }
+        }
+    }
+    Json(json!({"issues": issues, "issueErrors": errors})).into_response()
+}
+
+async fn comments(
+    State(shared): Sh,
+    Path(key): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let s = settings_of(&shared);
+    let n = key
+        .strip_prefix("KEY-")
+        .or_else(|| key.strip_prefix("OTHER-"))
+        .and_then(|n| n.parse::<u64>().ok());
+    let Some(n) = n.filter(|n| exists(&s, shared.count, *n)) else {
+        return text_error(StatusCode::NOT_FOUND);
+    };
+    let start = query
+        .get("startAt")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let size = query
+        .get("maxResults")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(50)
+        .min(100);
+    let total = comment_total(n);
+    let end = (start + size).min(total);
+    let list: Vec<Value> = (start..end)
+        .map(|i| comment_json(&s, n, i + 1, true))
+        .collect();
+    Json(json!({"startAt": start, "maxResults": size, "total": total, "comments": list}))
+        .into_response()
+}
+
+/// `GET /rest/api/2/issue/{id}`: 200 for an issue that exists, 404 otherwise.
+async fn server_issue(State(shared): Sh, Path(id): Path<String>) -> Response {
+    let s = settings_of(&shared);
+    match issue_number_of_id(&id).filter(|n| exists(&s, shared.count, *n)) {
+        Some(n) => {
+            Json(json!({"id": issue_id(n), "key": format!("{PROJECT_KEY}-{n}")})).into_response()
+        }
+        None => text_error(StatusCode::NOT_FOUND),
+    }
+}
+
+async fn attachment(Path(id): Path<String>) -> Response {
+    match id.parse::<u64>() {
+        Ok(id) if attachment_ids(id / 100).iter().any(|(a, _)| *a == id) => {
+            (StatusCode::OK, format!("content of attachment {id}")).into_response()
+        }
+        _ => text_error(StatusCode::NOT_FOUND),
+    }
+}
+
+async fn server_search_post(State(shared): Sh, body: Bytes) -> Response {
+    match params_from_json(&body) {
+        Some(params) => server_search(&shared, params),
+        None => bad_request("body"),
+    }
+}
+
+async fn server_search_get(
+    State(shared): Sh,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    match params_from_query(&query) {
+        Some(params) => server_search(&shared, params),
+        None => bad_request("query"),
+    }
+}
+
+fn server_search(shared: &Arc<Shared>, params: SearchParams) -> Response {
+    let s = settings_of(shared);
+    if s.search_400 {
+        return bad_request("search");
+    }
+    if let Some(size) = s.oversize_bytes {
+        return oversize_response(shared, size, s.oversize_declared);
+    }
+    let wanted = Wanted::from_list(params.fields);
+    let page = params.max_results.unwrap_or(50).clamp(1, s.server_page_cap);
+    let start = params.start_at.unwrap_or(0);
+    let jql = params.jql.trim();
+    let numbers: Vec<u64> = if let Some(list) = jql
+        .strip_prefix("id in (")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        let mut numbers = Vec::new();
+        for id in list.split(',') {
+            let Some(n) = issue_number_of_id(id.trim()) else {
+                return bad_request("id");
+            };
+            numbers.push(n);
+        }
+        if numbers.iter().any(|n| s.fail_ids.contains(n)) {
+            return text_error(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        if s.server_400_on_missing && numbers.iter().any(|n| !exists(&s, shared.count, *n)) {
+            return bad_request("an issue does not exist");
+        }
+        numbers.sort_unstable();
+        numbers.retain(|n| exists(&s, shared.count, *n));
+        numbers
+    } else if let Some((_, descending)) = parse_project_jql(jql) {
+        let all: Vec<u64> = (1..=shared.count).collect();
+        if descending {
+            all.into_iter().rev().collect()
+        } else {
+            all
+        }
+    } else {
+        return bad_request("jql");
+    };
+    let total = numbers.len() as u64;
+    let end = (start + page).min(total);
+    let issues: Vec<Value> = numbers
+        .get(start.min(total) as usize..end as usize)
+        .unwrap_or_default()
+        .iter()
+        .map(|n| issue_json(&s, *n, &wanted, false))
+        .collect();
+    Json(json!({"startAt": start, "maxResults": page, "total": total, "issues": issues}))
+        .into_response()
+}

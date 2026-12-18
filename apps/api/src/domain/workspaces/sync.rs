@@ -10,8 +10,9 @@ use crate::domain::workspaces::import_write::{
     create_import_project, find_existing, import_item, lock_matching_issues, resolve_status,
     ExistingMatch, LabelCache, WriteContext, WriteItem, Written, EMPTY_TITLE,
 };
-use crate::domain::workspaces::jira_attachments::{self, SourceAttachment};
+use crate::domain::workspaces::jira_attachments::SourceAttachment;
 use crate::domain::workspaces::jira_content::{jira_get, JiraAuth};
+use crate::domain::workspaces::jira_source::{parse_issue, JiraApi, ParsedIssue};
 use crate::domain::workspaces::jira_sprints::{self, SprintImport, SprintsSkipped, SyncSprint};
 use axum::{
     extract::{Path, State},
@@ -35,7 +36,7 @@ pub struct SyncPreviewRequest {
     pub target: String,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SyncIssueItem {
     pub external_id: String,
     pub title: String,
@@ -376,6 +377,20 @@ pub(crate) async fn pinned_jira_download_client(
     pin_public_destination(url, download_client_builder(DownloadTimeouts::default())).await
 }
 
+/// The `source_id` of a Jira project: the base URL and the project's id (its key
+/// when Jira gave no id), upper-cased. Re-imports match issues on it, so the
+/// preview and import runs must build it the same way.
+pub(crate) fn jira_source_id(base: &str, project: &Value, target: &str) -> String {
+    format!(
+        "jira:{base}:{}",
+        project
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| project.get("key").and_then(Value::as_str).unwrap_or(target))
+            .to_ascii_uppercase()
+    )
+}
+
 async fn preview_jira_with_client(
     client: &reqwest::Client,
     base: &str,
@@ -522,71 +537,23 @@ async fn preview_jira_with_client(
                 "Jira preview exceeds 10,000 issues".into(),
             ));
         }
+        let api = if api_ver == "3" {
+            JiraApi::Cloud
+        } else {
+            JiraApi::Server
+        };
         for item in items {
-            let key = item
-                .get("key")
-                .and_then(Value::as_str)
-                .filter(|key| !key.is_empty())
-                .ok_or_else(|| AppError::BadRequest("Jira returned an issue without a key".into()))?
-                .to_string();
-            let fields = item.get("fields").unwrap_or(&Value::Null);
-            let title = fields
-                .get("summary")
-                .and_then(Value::as_str)
-                .unwrap_or("Untitled issue")
-                .to_string();
-            let description = fields
-                .get("description")
-                .and_then(super::jira_adf::adf_to_html);
-            let status = fields
-                .pointer("/status/name")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let priority = normalize_priority(
-                fields
-                    .pointer("/priority/name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("medium"),
-            );
-            let issue_type = normalize_type(
-                fields
-                    .pointer("/issuetype/name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("task"),
-            );
-            let labels = fields
-                .get("labels")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let reporter = fields.get("reporter").and_then(import_people::jira_person);
-            // `null` is "unassigned"; a missing field or an unreadable user
-            // object stays unknown so an import never clears an assignee on a guess.
-            let assignee = match fields.get("assignee") {
-                Some(Value::Null) => Some(None),
-                Some(value) => import_people::jira_person(value).map(Some),
-                None => None,
-            };
-            let attachments = if api_ver == "3" {
-                jira_attachments::jira_attachments(fields)
-            } else {
-                Vec::new()
-            };
-            let comment_authors = fields
-                .pointer("/comment/comments")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|comment| comment.get("author").and_then(import_people::jira_person));
-            for person in reporter
+            let ParsedIssue {
+                item: issue,
+                comment_authors,
+                sprints: found,
+            } = parse_issue(item, api, sprint_field.as_deref()).ok_or_else(|| {
+                AppError::BadRequest("Jira returned an issue without a key".into())
+            })?;
+            for person in issue
+                .reporter
                 .iter()
-                .chain(assignee.iter().flatten())
+                .chain(issue.assignee.iter().flatten())
                 .cloned()
                 .chain(comment_authors)
             {
@@ -594,34 +561,13 @@ async fn preview_jira_with_client(
                     people.push(person);
                 }
             }
-            // A field that is missing or cannot be read says nothing, so the issue keeps its sprint.
-            let found = sprint_field
-                .as_ref()
-                .and_then(|field| fields.get(field))
-                .and_then(jira_sprints::parse_sprints);
-            let sprint_ids = found
-                .as_ref()
-                .map(|found| found.iter().map(|s| s.external_id.clone()).collect());
             sprints.extend(
                 found
                     .into_iter()
-                    .flatten()
                     .filter(|sprint| seen_sprints.insert(sprint.external_id.clone())),
             );
-            statuses.insert(status.clone());
-            issues.push(SyncIssueItem {
-                external_id: key,
-                title,
-                description,
-                issue_type,
-                priority,
-                status,
-                labels,
-                reporter,
-                assignee,
-                attachments,
-                sprint_ids,
-            });
+            statuses.insert(issue.status.clone());
+            issues.push(issue);
         }
 
         if api_ver == "3" {
@@ -648,17 +594,7 @@ async fn preview_jira_with_client(
 
     Ok(SyncPreviewResponse {
         provider: "jira".into(),
-        source_id: format!(
-            "jira:{base}:{}",
-            proj_json
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or_else(|| proj_json
-                    .get("key")
-                    .and_then(Value::as_str)
-                    .unwrap_or(project_key))
-                .to_ascii_uppercase()
-        ),
+        source_id: jira_source_id(base, &proj_json, project_key),
         project_name: proj_json
             .get("name")
             .and_then(Value::as_str)
@@ -2984,6 +2920,23 @@ mod sync_tests {
         ));
         mapping.status_ids.insert("Todo".into(), destination);
         assert!(validate_import_status_mapping(&mapping, &issues, &columns).is_ok());
+    }
+
+    #[test]
+    fn jira_source_id_uses_the_project_id_then_the_key_in_capitals() {
+        let base = "https://example.atlassian.net";
+        assert_eq!(
+            jira_source_id(base, &json!({"id": "10000", "key": "KEY"}), "key"),
+            "jira:https://example.atlassian.net:10000"
+        );
+        assert_eq!(
+            jira_source_id(base, &json!({"key": "Key"}), "other"),
+            "jira:https://example.atlassian.net:KEY"
+        );
+        assert_eq!(
+            jira_source_id(base, &json!({}), "target"),
+            "jira:https://example.atlassian.net:TARGET"
+        );
     }
 
     #[test]
