@@ -1628,6 +1628,8 @@ export interface operations {
                 sprint_id?: string;
                 /** @description Only issues in a running sprint */
                 active_sprint?: boolean;
+                /** @description Leave out issues in a completed sprint */
+                exclude_completed_sprints?: boolean;
                 /** @description filter by label id */
                 label_id?: string;
                 /** @description comma-separated label ids (issues having ALL specified labels) */
