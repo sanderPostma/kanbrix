@@ -6,6 +6,7 @@ import { useConfiguration } from "../context/useConfiguration";
 import type React from "react";
 import { useState } from "react";
 import { useWorkspace } from "../context/WorkspaceContext";
+import { boardPath } from "../lib/boardFilters";
 import { api, ApiError } from "../lib/api";
 import { Button } from "../components/ui/Button";
 import { Modal } from "../components/ui/Modal";
@@ -1285,7 +1286,7 @@ export function ProjectsPage() {
           workspaceId={currentWorkspace?.id}
           onSelectBoard={(board) => {
             setCurrentProject(managingBoardsProject);
-            navigate(`/kanban?board=${encodeURIComponent(board.id)}`);
+            navigate(boardPath(board));
           }}
         />
       )}

@@ -2,6 +2,7 @@ use crate::common::auth::{verify_workspace_membership, AuthenticatedUser};
 use crate::common::error::AppError;
 use crate::common::outbound::pin_public_destination;
 use crate::common::state::AppState;
+use crate::domain::workspaces::jira_sprints::{self, SprintImport, SprintsSkipped, SyncSprint};
 use axum::{
     extract::{Path, State},
     http::HeaderMap,
@@ -9,7 +10,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -34,6 +35,9 @@ pub struct SyncIssueItem {
     pub status: String,
     #[serde(default)]
     pub labels: Vec<String>,
+    /// Jira IDs of every sprint the issue was in; `None` when the source says nothing about sprints.
+    #[serde(default)]
+    pub sprint_ids: Option<Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -45,6 +49,8 @@ pub struct SyncPreviewResponse {
     pub description: Option<String>,
     pub statuses: Vec<String>,
     pub issues: Vec<SyncIssueItem>,
+    /// `None` when the source has no sprints or Jira would not say which field holds them.
+    pub sprints: Option<Vec<SyncSprint>>,
 }
 
 #[derive(Deserialize)]
@@ -58,6 +64,8 @@ pub struct SyncImportRequest {
     pub status_map: HashMap<String, String>,
     pub status_mapping: Option<ImportStatusMapping>,
     pub issues: Vec<SyncIssueItem>,
+    #[serde(default)]
+    pub sprints: Option<Vec<SyncSprint>>,
 }
 
 #[derive(Deserialize)]
@@ -75,6 +83,9 @@ pub struct SyncImportResponse {
     pub outcomes: Vec<serde_json::Value>,
     pub skipped_count: usize,
     pub unknown_source_count: usize,
+    pub sprint_count: usize,
+    /// Why the sprints were left out; `null` when they were not.
+    pub sprints_skipped: Option<SprintsSkipped>,
 }
 
 fn normalize_key(raw: &str) -> String {
@@ -340,6 +351,24 @@ async fn preview_jira_with_client(
     } else {
         format!("{base}/rest/api/2/search")
     };
+    // Sprints are worth having but not worth failing the import for.
+    let fields: Option<Value> =
+        match apply_auth(client.get(format!("{base}/rest/api/{api_ver}/field")))
+            .send()
+            .await
+        {
+            Ok(response) if response.status().is_success() => response.json().await.ok(),
+            _ => None,
+        };
+    let sprint_field = fields.as_ref().and_then(jira_sprints::sprint_field_id);
+    let mut sprints: Vec<SyncSprint> = Vec::new();
+    let mut seen_sprints = HashSet::new();
+    let mut requested_fields = String::from("summary,description,issuetype,priority,status,labels");
+    if let Some(field) = &sprint_field {
+        requested_fields.push(',');
+        requested_fields.push_str(field);
+    }
+
     let mut statuses = BTreeSet::new();
     let mut issues = Vec::new();
     let mut next_page_token: Option<String> = None;
@@ -355,10 +384,7 @@ async fn preview_jira_with_client(
         let mut params = vec![
             ("jql", format!("project = \"{project_key}\"")),
             ("maxResults", "100".into()),
-            (
-                "fields",
-                "summary,description,issuetype,priority,status,labels".into(),
-            ),
+            ("fields", requested_fields.clone()),
         ];
         if api_ver == "3" {
             if let Some(ref token) = next_page_token {
@@ -437,6 +463,20 @@ async fn preview_jira_with_client(
                         .collect()
                 })
                 .unwrap_or_default();
+            // A field that is missing or cannot be read says nothing, so the issue keeps its sprint.
+            let found = sprint_field
+                .as_ref()
+                .and_then(|field| fields.get(field))
+                .and_then(jira_sprints::parse_sprints);
+            let sprint_ids = found
+                .as_ref()
+                .map(|found| found.iter().map(|s| s.external_id.clone()).collect());
+            sprints.extend(
+                found
+                    .into_iter()
+                    .flatten()
+                    .filter(|sprint| seen_sprints.insert(sprint.external_id.clone())),
+            );
             statuses.insert(status.clone());
             issues.push(SyncIssueItem {
                 external_id: key,
@@ -446,6 +486,7 @@ async fn preview_jira_with_client(
                 priority,
                 status,
                 labels,
+                sprint_ids,
             });
         }
 
@@ -502,6 +543,7 @@ async fn preview_jira_with_client(
             .map(str::to_string),
         statuses: statuses.into_iter().collect(),
         issues,
+        sprints: fields.map(|_| sprints),
     })
 }
 
@@ -669,6 +711,7 @@ async fn preview_forgejo(
                 priority,
                 status,
                 labels,
+                sprint_ids: None,
             });
         }
 
@@ -693,6 +736,7 @@ async fn preview_forgejo(
             .map(str::to_string),
         statuses: statuses.into_iter().collect(),
         issues,
+        sprints: None,
     })
 }
 
@@ -824,6 +868,7 @@ async fn preview_github_with_client(
                 priority: "medium".into(),
                 status,
                 labels,
+                sprint_ids: None,
             });
         }
         if !has_next {
@@ -852,6 +897,7 @@ async fn preview_github_with_client(
             .map(str::to_string),
         statuses: statuses.into_iter().collect(),
         issues,
+        sprints: None,
     })
 }
 
@@ -1002,6 +1048,7 @@ async fn preview_linear_with_client(
                 priority,
                 status,
                 labels,
+                sprint_ids: None,
             });
         }
         let has_next = team
@@ -1029,6 +1076,7 @@ async fn preview_linear_with_client(
                     .map(str::to_string),
                 statuses: statuses.into_iter().collect(),
                 issues,
+                sprints: None,
             });
         }
         let cursor = team
@@ -1067,6 +1115,19 @@ pub async fn import_project(
     )
     .await?;
 
+    let may_manage_sprints = match crate::domain::workspaces::configuration::permit(
+        &state.pool,
+        ws,
+        role.to_str(),
+        "manage_sprints",
+    )
+    .await
+    {
+        Ok(()) => true,
+        Err(AppError::Forbidden(_)) => false,
+        Err(error) => return Err(error),
+    };
+
     let project_name = req.project_name.trim();
     if project_name.is_empty() {
         return Err(AppError::BadRequest("Project name is required".into()));
@@ -1075,6 +1136,7 @@ pub async fn import_project(
     if source_id.is_some_and(|id| id.is_empty() || id.len() > 1024 || id.contains('\0')) {
         return Err(AppError::BadRequest("Invalid import source ID".into()));
     }
+    jira_sprints::validate(source_id, req.sprints.as_deref().unwrap_or_default())?;
     let project_key = normalize_key(&req.project_key);
     if req.status_mapping.is_some() && req.target_project_id.is_none() {
         return Err(AppError::BadRequest(
@@ -1208,6 +1270,7 @@ pub async fn import_project(
     let mut imported_count = 0usize;
     let mut updated_count = 0usize;
     let mut unknown_source_count = 0usize;
+    let mut issue_sprints: Vec<(Uuid, &[String])> = Vec::new();
     let mut outcomes = Vec::with_capacity(req.issues.len());
     for (idx, item) in req.issues.iter().enumerate() {
         let title = item.title.trim();
@@ -1303,6 +1366,10 @@ pub async fn import_project(
             .map_err(AppError::DatabaseError)?
         };
 
+        if let Some(sprint_ids) = &item.sprint_ids {
+            issue_sprints.push((issue_id, sprint_ids));
+        }
+
         let mut attached_ids = Vec::new();
         for raw_label in &item.labels {
             let trimmed = raw_label.trim();
@@ -1345,6 +1412,17 @@ pub async fn import_project(
         imported_count += 1;
     }
 
+    let sprint_import = match (source_id, &req.sprints) {
+        (Some(_), Some(sprints)) if !may_manage_sprints => SprintImport {
+            imported: 0,
+            skipped: (!sprints.is_empty()).then_some(SprintsSkipped::Forbidden),
+        },
+        (Some(source), Some(sprints)) => {
+            jira_sprints::apply(&mut tx, project_id, source, sprints, &issue_sprints).await?
+        }
+        _ => SprintImport::default(),
+    };
+
     sqlx::query("UPDATE projects SET issue_counter = $1 WHERE id = $2")
         .bind(issue_counter)
         .bind(project_id)
@@ -1362,6 +1440,8 @@ pub async fn import_project(
         outcomes,
         skipped_count: req.issues.len() - imported_count,
         unknown_source_count,
+        sprint_count: sprint_import.imported,
+        sprints_skipped: sprint_import.skipped,
     }))
 }
 
@@ -1409,6 +1489,7 @@ pub async fn seed_demo(
             priority: "high".into(),
             status: "Done".into(),
             labels: vec!["backend".into(), "devops".into()],
+            sprint_ids: None,
         },
         SyncIssueItem {
             external_id: "DEMO-2".into(),
@@ -1418,6 +1499,7 @@ pub async fn seed_demo(
             priority: "medium".into(),
             status: "Done".into(),
             labels: vec!["frontend".into()],
+            sprint_ids: None,
         },
         SyncIssueItem {
             external_id: "DEMO-3".into(),
@@ -1427,6 +1509,7 @@ pub async fn seed_demo(
             priority: "medium".into(),
             status: "In Review".into(),
             labels: vec!["frontend".into(), "design".into()],
+            sprint_ids: None,
         },
         SyncIssueItem {
             external_id: "DEMO-4".into(),
@@ -1436,6 +1519,7 @@ pub async fn seed_demo(
             priority: "urgent".into(),
             status: "In Review".into(),
             labels: vec!["backend".into(), "security".into()],
+            sprint_ids: None,
         },
         SyncIssueItem {
             external_id: "DEMO-5".into(),
@@ -1445,6 +1529,7 @@ pub async fn seed_demo(
             priority: "critical".into(),
             status: "In Progress".into(),
             labels: vec!["backend".into()],
+            sprint_ids: None,
         },
         SyncIssueItem {
             external_id: "DEMO-6".into(),
@@ -1454,6 +1539,7 @@ pub async fn seed_demo(
             priority: "high".into(),
             status: "In Progress".into(),
             labels: vec!["frontend".into(), "design".into()],
+            sprint_ids: None,
         },
         SyncIssueItem {
             external_id: "DEMO-7".into(),
@@ -1463,6 +1549,7 @@ pub async fn seed_demo(
             priority: "high".into(),
             status: "Todo".into(),
             labels: vec!["devops".into(), "backend".into()],
+            sprint_ids: None,
         },
         SyncIssueItem {
             external_id: "DEMO-8".into(),
@@ -1472,6 +1559,7 @@ pub async fn seed_demo(
             priority: "medium".into(),
             status: "Todo".into(),
             labels: vec!["devops".into()],
+            sprint_ids: None,
         },
         SyncIssueItem {
             external_id: "DEMO-9".into(),
@@ -1481,6 +1569,7 @@ pub async fn seed_demo(
             priority: "medium".into(),
             status: "Backlog".into(),
             labels: vec!["backend".into(), "security".into()],
+            sprint_ids: None,
         },
         SyncIssueItem {
             external_id: "DEMO-10".into(),
@@ -1490,6 +1579,7 @@ pub async fn seed_demo(
             priority: "low".into(),
             status: "Backlog".into(),
             labels: vec!["backend".into(), "frontend".into()],
+            sprint_ids: None,
         },
     ];
 
@@ -1508,6 +1598,7 @@ pub async fn seed_demo(
             status_map: HashMap::new(),
             status_mapping: None,
             issues: demo_issues,
+            sprints: None,
         }),
     )
     .await?;
@@ -2713,6 +2804,7 @@ mod sync_tests {
             priority: "medium".into(),
             status: "Todo".into(),
             labels: vec![],
+            sprint_ids: None,
         }];
         let mut mapping = ImportStatusMapping {
             workflow_revision: 0,
@@ -2890,5 +2982,96 @@ mod sync_tests {
         assert_eq!(result.issues.len(), 600);
         assert_eq!(result.issues[599].external_id, "SRC-600");
         assert_eq!(result.issues[599].description.as_deref(), Some("Details"));
+    }
+
+    async fn preview_with_fields(fields: Option<Value>) -> SyncPreviewResponse {
+        async fn issues(Query(params): Query<HashMap<String, String>>) -> Json<Value> {
+            let sprint = json!({"id": 12, "name": "Sprint 12", "state": "active"});
+            let older = json!({"id": 11, "name": "Sprint 11", "state": "closed"});
+            let mut issues = json!([
+                {"key": "SRC-1", "fields": {"summary": "Twice", "customfield_10104": [older, sprint]}},
+                {"key": "SRC-2", "fields": {"summary": "Once", "customfield_10104": [sprint]}},
+                {"key": "SRC-3", "fields": {"summary": "Never", "customfield_10104": null}},
+                {"key": "SRC-4", "fields": {"summary": "Left out"}},
+                {"key": "SRC-5", "fields": {"summary": "Unreadable", "customfield_10104": ["?"]}},
+            ]);
+            // Jira only returns the fields it was asked for.
+            if !params["fields"]
+                .split(',')
+                .any(|f| f == "customfield_10104")
+            {
+                for issue in issues.as_array_mut().unwrap() {
+                    let fields = issue["fields"].as_object_mut().unwrap();
+                    fields.remove("customfield_10104");
+                }
+            }
+            Json(json!({ "issues": issues }))
+        }
+        let mut app = Router::new()
+            .route(
+                "/rest/api/3/project/SRC",
+                get(|| async { Json(json!({"name":"Pilot", "key":"SRC"})) }),
+            )
+            .route("/rest/api/3/search/jql", get(issues));
+        if let Some(fields) = fields {
+            app = app.route("/rest/api/3/field", get(|| async move { Json(fields) }));
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result =
+            preview_jira_with_client(&reqwest::Client::new(), &base, None, "fixture", "SRC")
+                .await
+                .unwrap();
+        server.abort();
+        result
+    }
+
+    fn sprint_ids(preview: &SyncPreviewResponse) -> Vec<Option<Vec<&str>>> {
+        preview
+            .issues
+            .iter()
+            .map(|item| {
+                let ids = item.sprint_ids.as_ref()?;
+                Some(ids.iter().map(String::as_str).collect())
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn jira_preview_lists_each_sprint_once_and_links_the_issues_to_it() {
+        let preview = preview_with_fields(Some(json!([
+            {"id": "customfield_10104", "schema": {"custom": "com.pyxis.greenhopper.jira:gh-sprint"}}
+        ])))
+        .await;
+        let names: Vec<&str> = preview
+            .sprints
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|sprint| sprint.name.as_str())
+            .collect();
+        assert_eq!(names, ["Sprint 11", "Sprint 12"]);
+        assert_eq!(
+            sprint_ids(&preview),
+            [
+                Some(vec!["11", "12"]),
+                Some(vec!["12"]),
+                Some(vec![]),
+                None,
+                None
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn jira_preview_tells_a_site_without_sprints_from_one_that_hides_them() {
+        let without = preview_with_fields(Some(json!([{"id": "summary"}]))).await;
+        assert_eq!(without.sprints, Some(vec![]));
+        assert_eq!(sprint_ids(&without), [None, None, None, None, None]);
+
+        let hidden = preview_with_fields(None).await;
+        assert_eq!(hidden.sprints, None);
+        assert_eq!(hidden.issues.len(), 5);
     }
 }

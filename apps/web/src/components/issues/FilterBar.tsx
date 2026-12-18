@@ -26,8 +26,8 @@ interface FilterBarProps {
   onSelectedLabelsChange: (labelIds: string[]) => void;
   additionalFilters: ReactNode;
   additionalActiveFilters: number;
-  memberFilter?: ReactNode;
-  hasMemberFilters?: boolean;
+  quickFilters?: ReactNode;
+  hasQuickFilters?: boolean;
   manageFiltersAction?: ReactNode;
   saveAction?: ReactNode;
   onClear: () => void;
@@ -37,7 +37,7 @@ export function FilterBar({
   search, onSearchChange, priority, onPriorityChange, type, onTypeChange,
   assignment, onAssignmentChange, recentlyUpdated, onRecentlyUpdatedChange,
   overdue, onOverdueChange, flagged, onFlaggedChange, selectedLabels, onSelectedLabelsChange,
-  additionalFilters, additionalActiveFilters, memberFilter, hasMemberFilters, manageFiltersAction, saveAction, onClear,
+  additionalFilters, additionalActiveFilters, quickFilters, hasQuickFilters, manageFiltersAction, saveAction, onClear,
 }: FilterBarProps) {
   const [showMore, setShowMore] = useState(false);
   const advancedId = useId();
@@ -50,7 +50,7 @@ export function FilterBar({
     enabled: !!currentWorkspace && !!currentProject,
   });
   const advancedCount = [priority, type, overdue, recentlyUpdated, flagged, selectedLabels.length > 0].filter(Boolean).length + additionalActiveFilters;
-  const hasFilters = Boolean(search || assignment || hasMemberFilters || advancedCount);
+  const hasFilters = Boolean(search || assignment || hasQuickFilters || advancedCount);
 
   return (
     <div className="rounded-xl border border-border/75 bg-card px-3 py-2.5">
@@ -82,7 +82,7 @@ export function FilterBar({
           <option value="mine">Assigned to me</option>
           <option value="unassigned">Unassigned</option>
         </SelectBox>
-        {memberFilter}
+        {quickFilters}
         <button type="button" aria-expanded={showMore} aria-controls={advancedId} onClick={() => setShowMore(open => !open)}
           className="inline-flex min-h-[var(--control-height)] items-center gap-1.5 rounded-md border border-input px-2.5 text-sm font-medium hover:bg-accent aria-expanded:bg-accent">
           <SlidersHorizontal size={14} aria-hidden="true" />
