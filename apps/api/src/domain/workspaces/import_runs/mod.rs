@@ -12,6 +12,7 @@ use crate::common::auth::AuthenticatedUser;
 use crate::common::error::AppError;
 use crate::common::outbound::pin_public_destination;
 use crate::common::state::AppState;
+use crate::domain::workspaces::import_people::{self, MatchKind};
 use crate::domain::workspaces::jira_content::{
     require_integration_admin, JiraAuth, JiraFetchError,
 };
@@ -301,4 +302,68 @@ pub async fn step(
     Ok(Json(
         run_step(&state, run_id, &source, &StepLimits::default()).await?,
     ))
+}
+
+/// Most people one page of `/people` holds, and its default.
+const PEOPLE_MAX_LIMIT: i64 = 1000;
+const PEOPLE_DEFAULT_LIMIT: i64 = 200;
+
+#[derive(Deserialize)]
+pub struct PeopleQuery {
+    pub after: Option<String>,
+    pub limit: Option<i64>,
+}
+
+/// The run's people that no workspace member matches by email: unmatched, or
+/// matched by name only. Paged by `account_id`; the counts cover every page, so
+/// every call reads and matches all the people of the run.
+pub async fn people(
+    user: AuthenticatedUser,
+    State(state): State<AppState>,
+    Path((ws, run_id)): Path<(Uuid, Uuid)>,
+    Query(query): Query<PeopleQuery>,
+) -> Result<Json<Value>, AppError> {
+    require_integration_admin(&state, ws, user.id).await?;
+    store::load_run(&state.pool, ws, run_id).await?;
+    let limit = query.limit.unwrap_or(PEOPLE_DEFAULT_LIMIT);
+    if !(1..=PEOPLE_MAX_LIMIT).contains(&limit) {
+        return Err(AppError::BadRequest(format!(
+            "The limit must be from 1 to {PEOPLE_MAX_LIMIT}"
+        )));
+    }
+    let members = import_people::workspace_members(&state.pool, ws).await?;
+    let index = import_people::MemberIndex::new(&members);
+    let (mut unmatched_count, mut by_name_count) = (0i64, 0i64);
+    let mut page: Vec<import_people::PersonMatch> = Vec::new();
+    let mut more = false;
+    // Ordered by `account_id` bytewise, the order the `after` cursor is compared in.
+    for person in store::run_people(&state.pool, run_id).await? {
+        let found = index.resolve(&person);
+        match found.matched {
+            MatchKind::Email => continue,
+            MatchKind::Name => by_name_count += 1,
+            MatchKind::None => unmatched_count += 1,
+        }
+        if query
+            .after
+            .as_deref()
+            .is_some_and(|after| person.account_id.as_str() <= after)
+        {
+            continue;
+        }
+        if page.len() as i64 == limit {
+            more = true;
+        } else {
+            page.push(found);
+        }
+    }
+    let next = more
+        .then(|| page.last().map(|last| last.person.account_id.clone()))
+        .flatten();
+    Ok(Json(json!({
+        "unmatched_count": unmatched_count,
+        "by_name_count": by_name_count,
+        "people": page,
+        "next": next,
+    })))
 }
