@@ -434,6 +434,10 @@ async fn issues_can_be_listed_for_the_running_sprints_only() {
     };
     assert_eq!(keys("?active_sprint=true").await, ["KEY-2", "KEY-5"]);
     assert_eq!(keys("?active_sprint=false").await.len(), 5);
+    assert_eq!(
+        keys("?exclude_completed_sprints=true").await,
+        ["KEY-2", "KEY-3", "KEY-4", "KEY-5"]
+    );
     assert_eq!(keys("").await.len(), 5);
     cleanup(&pool, &[owner]).await;
 }
