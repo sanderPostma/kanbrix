@@ -1,4 +1,4 @@
-use super::support::{cleanup, fixture, json_request, test_pool, test_router};
+use super::support::{cleanup, fixture, json_request, test_pool, test_router, Fixture};
 use axum::http::{Method, StatusCode};
 use serde_json::json;
 use uuid::Uuid;
@@ -838,5 +838,394 @@ async fn large_imports_are_accepted_beyond_the_default_body_limit() {
     )
     .await;
     assert_eq!(response["imported_count"], 300);
+    cleanup(&pool, &[owner]).await;
+}
+
+#[tokio::test]
+async fn keep_source_ids_off_numbers_sequentially() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let route = format!("/api/v1/workspaces/{}/sync/import", owner.workspace_id);
+    let issue = |key: &str| {
+        json!({"external_id": key, "title": format!("Issue {key}"), "status": "Todo",
+               "issue_type": "task", "priority": "medium"})
+    };
+    let response = json_request(
+        &app,
+        &owner.token,
+        Method::POST,
+        &route,
+        json!({
+            "source_id": "jira:keys", "project_name": "Sequential import", "project_key": "KEYS",
+            "keep_source_ids": false,
+            "issues": [issue("KEYS-7"), issue("KEYS-3")],
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    let project = response["project_id"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+
+    let numbers: Vec<(String, i32)> = sqlx::query_as(
+        "SELECT external_id, issue_number FROM issues WHERE project_id = $1 ORDER BY issue_number",
+    )
+    .bind(project)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        numbers,
+        vec![("KEYS-7".to_string(), 1), ("KEYS-3".to_string(), 2)]
+    );
+    // Numbering after the highest number in use is no collision.
+    let again = json_request(
+        &app,
+        &owner.token,
+        Method::POST,
+        &route,
+        json!({
+            "target_project_id": project, "source_id": "jira:keys",
+            "project_name": "Sequential import", "project_key": "KEYS",
+            "keep_source_ids": false,
+            "issues": [issue("KEYS-1")],
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(response["number_collisions"], json!([]));
+    assert_eq!(again["number_collisions"], json!([]));
+    cleanup(&pool, &[owner]).await;
+}
+
+fn keyed_issue(key: &str, title: &str) -> serde_json::Value {
+    json!({"external_id": key, "title": title, "status": "Todo",
+           "issue_type": "task", "priority": "medium"})
+}
+
+/// A project with key `KEY` whose only issue was created in Kanbrix and has number 340.
+async fn project_with_issue_340(app: &axum::Router, pool: &sqlx::PgPool, owner: &Fixture) -> Uuid {
+    let project = json_request(
+        app,
+        &owner.token,
+        Method::POST,
+        &format!("/api/v1/workspaces/{}/projects", owner.workspace_id),
+        json!({"name": "Collisions", "project_key": "KEY"}),
+        StatusCode::CREATED,
+    )
+    .await;
+    let project: Uuid = project["id"].as_str().unwrap().parse().unwrap();
+    sqlx::query("UPDATE projects SET issue_counter = 339 WHERE id = $1")
+        .bind(project)
+        .execute(pool)
+        .await
+        .unwrap();
+    let todo: Uuid = sqlx::query_scalar(
+        "SELECT id FROM issue_statuses WHERE project_id = $1 AND category = 'Todo'",
+    )
+    .bind(project)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    json_request(
+        app,
+        &owner.token,
+        Method::POST,
+        &format!("/api/v1/projects/{project}/issues"),
+        json!({"title": "Created in Kanbrix", "status_id": todo}),
+        StatusCode::CREATED,
+    )
+    .await;
+    project
+}
+
+async fn import_keyed(
+    app: &axum::Router,
+    owner: &Fixture,
+    project: Uuid,
+    keep_source_ids: Option<bool>,
+    issues: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    let mut body = json!({
+        "target_project_id": project, "source_id": "jira:collisions",
+        "project_name": "Collisions", "project_key": "KEY", "issues": issues,
+    });
+    if let Some(keep) = keep_source_ids {
+        body["keep_source_ids"] = json!(keep);
+    }
+    json_request(
+        app,
+        &owner.token,
+        Method::POST,
+        &format!("/api/v1/workspaces/{}/sync/import", owner.workspace_id),
+        body,
+        StatusCode::OK,
+    )
+    .await
+}
+
+/// `(external_id or title, issue_number)` of every issue in the project, by number.
+async fn numbers_of(pool: &sqlx::PgPool, project: Uuid) -> Vec<(String, i32)> {
+    sqlx::query_as(
+        "SELECT COALESCE(external_id, title), issue_number FROM issues
+         WHERE project_id = $1 ORDER BY issue_number",
+    )
+    .bind(project)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[derive(Debug, PartialEq, sqlx::FromRow)]
+struct IssueState {
+    title: String,
+    status: String,
+    comments: Vec<String>,
+    updated_at: String,
+}
+
+async fn state_of(pool: &sqlx::PgPool, project: Uuid, number: i32) -> IssueState {
+    sqlx::query_as(
+        "SELECT i.title, s.name AS status, i.updated_at::text AS updated_at,
+                ARRAY(SELECT body FROM comments WHERE issue_id = i.id ORDER BY created_at) AS comments
+         FROM issues i JOIN issue_statuses s ON s.id = i.status_id
+         WHERE i.project_id = $1 AND i.issue_number = $2",
+    )
+    .bind(project)
+    .bind(number)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_merge_event_after_a_collision_reaches_the_issue_that_holds_the_number() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let project = project_with_issue_340(&app, &pool, &owner).await;
+
+    let response = import_keyed(
+        &app,
+        &owner,
+        project,
+        None,
+        vec![keyed_issue("KEY-340", "Imported from Jira")],
+    )
+    .await;
+    assert_eq!(
+        response["number_collisions"],
+        json!([{
+            "row": 1, "external_id": "KEY-340",
+            "issue_id": response["outcomes"][0]["issue_id"],
+            "requested_number": 340, "assigned_number": 341,
+        }])
+    );
+    assert_eq!(
+        numbers_of(&pool, project).await,
+        [
+            ("Created in Kanbrix".to_string(), 340),
+            ("KEY-340".to_string(), 341)
+        ]
+    );
+
+    let token = format!("git-{}", owner.workspace_id);
+    sqlx::query("INSERT INTO integration_settings(workspace_id, token_hash) VALUES($1, $2)")
+        .bind(owner.workspace_id)
+        .bind(kanbrix_api::common::auth::hash_token(&token))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let merge = |title: &'static str| {
+        let app = &app;
+        let token = &token;
+        let route = format!(
+            "/api/v1/workspaces/{}/integrations/git-webhook",
+            owner.workspace_id
+        );
+        async move {
+            json_request(
+                app,
+                token,
+                Method::POST,
+                &route,
+                json!({"action": "closed", "pull_request": {
+                    "title": title, "merged": true,
+                    "html_url": "https://example.test/pull/1",
+                }}),
+                StatusCode::OK,
+            )
+            .await
+        }
+    };
+    let imported_before = state_of(&pool, project, 341).await;
+
+    let answer = merge("KEY-340: fix the login").await;
+    assert_eq!(answer["linked_issues"], json!(["KEY-340"]));
+    let held = state_of(&pool, project, 340).await;
+    assert_eq!(held.title, "Created in Kanbrix");
+    assert_eq!(held.status, "Done");
+    assert_eq!(
+        held.comments,
+        ["Git PR (closed): [KEY-340: fix the login](https://example.test/pull/1)"]
+    );
+    assert_eq!(state_of(&pool, project, 341).await, imported_before);
+
+    let answer = merge("KEY-341: follow up").await;
+    assert_eq!(answer["linked_issues"], json!(["KEY-341"]));
+    let imported = state_of(&pool, project, 341).await;
+    assert_eq!(imported.title, "Imported from Jira");
+    assert_eq!(imported.status, "Done");
+    assert_eq!(
+        imported.comments,
+        ["Git PR (closed): [KEY-341: follow up](https://example.test/pull/1)"]
+    );
+    assert_eq!(state_of(&pool, project, 340).await, held);
+
+    cleanup(&pool, &[owner]).await;
+}
+
+#[tokio::test]
+async fn omitting_keep_source_ids_behaves_like_sending_true() {
+    let pool = test_pool().await;
+    let mut results = Vec::new();
+    for keep_source_ids in [None, Some(true)] {
+        let owner = fixture(&pool, "Owner").await;
+        let app = test_router(pool.clone());
+        let project = project_with_issue_340(&app, &pool, &owner).await;
+        let response = import_keyed(
+            &app,
+            &owner,
+            project,
+            keep_source_ids,
+            ["KEY-7", "KEY-340", "KEY-07", "ENG-340"]
+                .map(|key| keyed_issue(key, key))
+                .to_vec(),
+        )
+        .await;
+        let mut collisions = response["number_collisions"].clone();
+        for entry in collisions.as_array_mut().expect("number_collisions") {
+            entry.as_object_mut().unwrap().remove("issue_id");
+        }
+        results.push((numbers_of(&pool, project).await, collisions));
+        cleanup(&pool, &[owner]).await;
+    }
+    assert_eq!(results[0], results[1]);
+    assert_eq!(
+        results[0].1,
+        json!([
+            {"row": 2, "external_id": "KEY-340", "requested_number": 340, "assigned_number": 341},
+            {"row": 3, "external_id": "KEY-07", "requested_number": 7, "assigned_number": 342},
+        ])
+    );
+}
+
+#[tokio::test]
+async fn importing_again_does_not_report_or_move_a_collided_issue() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let project = project_with_issue_340(&app, &pool, &owner).await;
+    let issues = vec![keyed_issue("KEY-340", "Imported from Jira")];
+
+    import_keyed(&app, &owner, project, None, issues.clone()).await;
+    let again = import_keyed(&app, &owner, project, None, issues).await;
+
+    assert_eq!(again["outcomes"][0]["result"], "updated");
+    assert_eq!(again["number_collisions"], json!([]));
+    assert_eq!(
+        numbers_of(&pool, project).await,
+        [
+            ("Created in Kanbrix".to_string(), 340),
+            ("KEY-340".to_string(), 341)
+        ]
+    );
+    cleanup(&pool, &[owner]).await;
+}
+
+#[tokio::test]
+async fn an_earlier_imported_issue_keeps_its_number_when_its_jira_number_is_free() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let project = project_with_issue_340(&app, &pool, &owner).await;
+    let issues = vec![keyed_issue("KEY-12", "Imported from Jira")];
+
+    import_keyed(&app, &owner, project, Some(false), issues.clone()).await;
+    let again = import_keyed(&app, &owner, project, None, issues).await;
+
+    assert_eq!(again["outcomes"][0]["result"], "updated");
+    assert_eq!(again["number_collisions"], json!([]));
+    assert_eq!(
+        numbers_of(&pool, project).await,
+        [
+            ("Created in Kanbrix".to_string(), 340),
+            ("KEY-12".to_string(), 341)
+        ]
+    );
+    cleanup(&pool, &[owner]).await;
+}
+
+#[tokio::test]
+async fn the_number_of_an_issue_moved_to_another_project_is_not_reused() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let project = project_with_issue_340(&app, &pool, &owner).await;
+    let moved: Uuid = sqlx::query_scalar("SELECT id FROM issues WHERE project_id = $1")
+        .bind(project)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let (other_project, other_status): (Uuid, Uuid) =
+        sqlx::query_as("SELECT project_id, status_id FROM issues WHERE id = $1")
+            .bind(owner.issue_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    // The fixture's issue 1 did not go through the counter.
+    sqlx::query("UPDATE projects SET issue_counter = 1 WHERE id = $1")
+        .bind(other_project)
+        .execute(&pool)
+        .await
+        .unwrap();
+    json_request(
+        &app,
+        &owner.token,
+        Method::POST,
+        &format!("/api/v1/issues/{moved}/move"),
+        json!({"target_project_id": other_project, "target_status_id": other_status}),
+        StatusCode::OK,
+    )
+    .await;
+
+    let response = import_keyed(
+        &app,
+        &owner,
+        project,
+        None,
+        vec![
+            keyed_issue("KEY-340", "Imported from Jira"),
+            keyed_issue("KEY-12", "Free number"),
+        ],
+    )
+    .await;
+
+    // Commits and links that name KEY-340 mean the issue that was moved.
+    assert_eq!(
+        response["number_collisions"],
+        json!([{
+            "row": 1, "external_id": "KEY-340",
+            "issue_id": response["outcomes"][0]["issue_id"],
+            "requested_number": 340, "assigned_number": 341,
+        }])
+    );
+    assert_eq!(
+        numbers_of(&pool, project).await,
+        [("KEY-12".to_string(), 12), ("KEY-340".to_string(), 341)]
+    );
     cleanup(&pool, &[owner]).await;
 }

@@ -2,7 +2,7 @@ use crate::common::auth::{verify_workspace_membership, AuthenticatedUser};
 use crate::common::error::AppError;
 use crate::common::outbound::pin_public_destination;
 use crate::common::state::AppState;
-use crate::domain::workspaces::import_numbers::IssueNumbers;
+use crate::domain::workspaces::import_numbers::{key_issue_number, IssueNumbers};
 use crate::domain::workspaces::import_people::{self, PersonMatch, SourcePerson};
 use crate::domain::workspaces::jira_attachments::{self, SourceAttachment};
 use crate::domain::workspaces::jira_content::{jira_get, JiraAuth};
@@ -104,12 +104,31 @@ pub struct SyncImportRequest {
     pub issues: Vec<SyncIssueItem>,
     #[serde(default)]
     pub sprints: Option<Vec<SyncSprint>>,
+    /// Keep source issue numbers (Jira `KEY-340` becomes issue 340). When false, issues are
+    /// numbered sequentially in import order.
+    #[serde(default = "default_true")]
+    pub keep_source_ids: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
 pub struct ImportStatusMapping {
     workflow_revision: i64,
     status_ids: HashMap<String, Uuid>,
+}
+
+/// A new issue that could not get the number of its source key because it was in use.
+#[derive(Serialize)]
+pub struct NumberCollision {
+    /// Position in the request, counted like `outcomes`.
+    pub row: usize,
+    pub external_id: String,
+    pub issue_id: Uuid,
+    pub requested_number: i32,
+    pub assigned_number: i32,
 }
 
 #[derive(Serialize)]
@@ -124,6 +143,8 @@ pub struct SyncImportResponse {
     pub sprint_count: usize,
     /// Why the sprints were left out; `null` when they were not.
     pub sprints_skipped: Option<SprintsSkipped>,
+    /// In import order.
+    pub number_collisions: Vec<NumberCollision>,
 }
 
 fn normalize_key(raw: &str) -> String {
@@ -1421,7 +1442,7 @@ pub async fn import_project(
         .map(|(id, name)| (name.to_ascii_lowercase(), id))
         .collect();
 
-    let taken_numbers: HashSet<i32> =
+    let mut taken_numbers: HashSet<i32> =
         sqlx::query_scalar::<_, i32>("SELECT issue_number FROM issues WHERE project_id = $1")
             .bind(project_id)
             .fetch_all(&mut *tx)
@@ -1429,18 +1450,39 @@ pub async fn import_project(
             .map_err(AppError::DatabaseError)?
             .into_iter()
             .collect();
-    let mut issue_numbers = IssueNumbers::new(
-        &final_key,
-        taken_numbers,
-        issue_counter,
-        req.issues.iter().map(|item| item.external_id.as_str()),
+    // Links and commits may still name the old key of an issue that was moved to another project,
+    // so its number is not given out again. Read after the numbers in use, so an issue that is
+    // moved meanwhile is found in one of the two.
+    let old_keys: Vec<String> = sqlx::query_scalar(
+        "SELECT old_key FROM issue_key_redirects WHERE workspace_id = $1 AND starts_with(old_key, $2)",
+    )
+    .bind(ws)
+    .bind(format!("{final_key}-"))
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(AppError::DatabaseError)?;
+    taken_numbers.extend(
+        old_keys
+            .iter()
+            .filter_map(|key| key_issue_number(&final_key, key)),
     );
+    // Sequential numbering continues from the counter, never below a number already in use.
+    let mut sequential_counter = taken_numbers.iter().copied().fold(issue_counter, i32::max);
+    let mut issue_numbers = req.keep_source_ids.then(|| {
+        IssueNumbers::new(
+            &final_key,
+            taken_numbers,
+            issue_counter,
+            req.issues.iter().map(|item| item.external_id.as_str()),
+        )
+    });
 
     let mut imported_count = 0usize;
     let mut updated_count = 0usize;
     let mut unknown_source_count = 0usize;
     let mut issue_sprints: Vec<(Uuid, &[String])> = Vec::new();
     let mut outcomes = Vec::with_capacity(req.issues.len());
+    let mut number_collisions = Vec::new();
     for (idx, item) in req.issues.iter().enumerate() {
         let title = item.title.trim();
         if title.is_empty() {
@@ -1546,9 +1588,18 @@ pub async fn import_project(
             .map_err(AppError::DatabaseError)?;
             eid
         } else {
-            let issue_number = issue_numbers.assign(ext_opt);
+            let (issue_number, taken_number) = match issue_numbers.as_mut() {
+                Some(numbers) => {
+                    let assigned = numbers.assign(ext_opt);
+                    (assigned.number, assigned.taken)
+                }
+                None => {
+                    sequential_counter += 1;
+                    (sequential_counter, None)
+                }
+            };
             let position = ((idx as f64) + 1.0) * 1000.0;
-            sqlx::query_scalar::<_, Uuid>(
+            let id = sqlx::query_scalar::<_, Uuid>(
                 r#"
                 INSERT INTO issues (project_id, issue_number, title, description, type, priority, status_id, position, reporter_id, external_id, external_source, assignee_id)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
@@ -1569,7 +1620,17 @@ pub async fn import_project(
             .bind(assignee_id)
             .fetch_one(&mut *tx)
             .await
-            .map_err(AppError::DatabaseError)?
+            .map_err(AppError::DatabaseError)?;
+            if let Some(requested_number) = taken_number {
+                number_collisions.push(NumberCollision {
+                    row: idx + 1,
+                    external_id: item.external_id.clone(),
+                    issue_id: id,
+                    requested_number,
+                    assigned_number: issue_number,
+                });
+            }
+            id
         };
 
         if assignee_known {
@@ -1647,8 +1708,11 @@ pub async fn import_project(
         _ => SprintImport::default(),
     };
 
+    let final_counter = issue_numbers
+        .as_ref()
+        .map_or(sequential_counter, IssueNumbers::counter);
     sqlx::query("UPDATE projects SET issue_counter = $1 WHERE id = $2")
-        .bind(issue_numbers.counter())
+        .bind(final_counter)
         .bind(project_id)
         .execute(&mut *tx)
         .await
@@ -1666,6 +1730,7 @@ pub async fn import_project(
         unknown_source_count,
         sprint_count: sprint_import.imported,
         sprints_skipped: sprint_import.skipped,
+        number_collisions,
     }))
 }
 
@@ -1853,6 +1918,7 @@ pub async fn seed_demo(
             status_mapping: None,
             issues: demo_issues,
             sprints: None,
+            keep_source_ids: true,
         }),
     )
     .await?;
