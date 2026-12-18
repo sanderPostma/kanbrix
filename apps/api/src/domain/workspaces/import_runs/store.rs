@@ -4,7 +4,7 @@ use crate::common::error::AppError;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use sqlx::PgPool;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 /// Runs of a workspace that finished or were cancelled longer ago than this are
@@ -490,23 +490,78 @@ pub async fn run_json(pool: &PgPool, runs: &[ImportRun]) -> Result<Vec<Value>, A
         .collect())
 }
 
-// ---- the step: listing ----------------------------------------------------------
+// ---- the step: listing and scanning ----------------------------------------------
+
+/// Why an issue is `skipped` when Jira does not return it.
+pub(crate) const NO_LONGER_IN_JIRA: &str = "No longer in Jira, or not visible to this account";
+
+/// Why an issue is `skipped` when Jira says it is in another project now.
+pub(crate) const MOVED_IN_JIRA: &str = "Moved in Jira";
+
+/// Why an issue is `skipped` when Jira does not say which project it is in.
+pub(crate) const PROJECT_UNKNOWN: &str = "Jira did not say which project this issue belongs to";
+
+/// Why an issue is `failed` when Jira could not read it three times.
+pub(crate) const UNREADABLE: &str = "Jira could not read this issue after three attempts";
+
+/// Why an issue is `failed` when a person of it has an account id of more than
+/// `MAX_ACCOUNT_ID_BYTES`.
+pub(crate) const ACCOUNT_ID_TOO_LONG: &str =
+    "Jira gave a person of this issue an account id that is too long for Kanbrix";
+
+/// The longest account id a run stores, in bytes. Jira's have at most 128 characters. The id is in
+/// the key of the people of a run, and an index refuses values of some thousand bytes; cut off, two
+/// ids could become one.
+pub(crate) const MAX_ACCOUNT_ID_BYTES: usize = 255;
+
+/// An issue fails after this many attempts: reads of it alone that failed for its own sake.
+const MAX_ATTEMPTS: i16 = 3;
+
+/// Most issues one read asks for, and the largest `batch_size`.
+const MAX_BATCH_SIZE: i16 = 100;
 
 /// The part of a run that a step decides on.
 #[derive(Debug, sqlx::FromRow)]
 pub(crate) struct StepState {
     pub status: String,
+    pub source_project_id: Option<String>,
+    pub batch_size: i16,
 }
 
 pub(crate) async fn step_state(pool: &PgPool, run_id: Uuid) -> Result<StepState, AppError> {
-    sqlx::query_as("SELECT status FROM import_runs WHERE id = $1")
+    sqlx::query_as("SELECT status, source_project_id, batch_size FROM import_runs WHERE id = $1")
         .bind(run_id)
         .fetch_optional(pool)
         .await?
         .ok_or_else(|| AppError::NotFound("Import run not found".into()))
 }
 
-/// What became of a page that was ready to be written.
+/// The Jira id of an issue of this run that was scanned successfully, to find out whether issues
+/// can be read at all. It is picked at random, so that one that cannot be read any more does not
+/// decide every probe: the next such issue from a random `seq` between the first and the last of
+/// them. A plain read, no lock.
+pub(crate) async fn scanned_reference(
+    pool: &PgPool,
+    run_id: Uuid,
+) -> Result<Option<String>, AppError> {
+    const READ: &str = "run_id = $1 AND state = 'pending' AND source_issue_id IS NOT NULL";
+    let sql = format!(
+        "SELECT source_issue_id FROM import_run_issues
+         WHERE {READ} AND seq >= (
+             SELECT first + floor(random() * (last - first + 1))::int
+             FROM (SELECT (SELECT seq FROM import_run_issues WHERE {READ}
+                           ORDER BY seq LIMIT 1) AS first,
+                          (SELECT seq FROM import_run_issues WHERE {READ}
+                           ORDER BY seq DESC LIMIT 1) AS last) AS ends)
+         ORDER BY seq LIMIT 1"
+    );
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(run_id)
+        .fetch_optional(pool)
+        .await?)
+}
+
+/// What became of a page or a batch that was ready to be written.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Written {
     Saved,
@@ -659,4 +714,479 @@ pub(crate) async fn clear_cursor(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// The rows one lane claimed for a read.
+#[derive(Debug)]
+pub struct ScanClaim {
+    /// The Jira ids, in `seq` order. Empty when nothing could be claimed.
+    pub ids: Vec<String>,
+    /// The one row was claimed because it must be read by itself (`alone`), not
+    /// because the batch happened to be one issue.
+    pub alone: bool,
+}
+
+/// Claims up to `count` listed issues, in order, that nobody holds and that are
+/// not marked `alone`; when there are none, one `alone` issue. The claim is
+/// committed before the caller talks to Jira.
+///
+/// The transaction first takes `FOR SHARE` on the run and requires `scanning`:
+/// after `cancel` has committed, nothing is claimed. Rows are taken with
+/// `SKIP LOCKED`, so the claim never waits for a row lock.
+pub async fn claim_scan_rows(
+    pool: &PgPool,
+    run_id: Uuid,
+    claim: Uuid,
+    count: i64,
+    ttl: std::time::Duration,
+) -> Result<ScanClaim, AppError> {
+    let mut tx = pool.begin().await?;
+    if !share_scanning_run(&mut tx, run_id).await? {
+        return Ok(ScanClaim {
+            ids: Vec::new(),
+            alone: false,
+        });
+    }
+    let mut alone = false;
+    let mut rows = claim_rows(&mut tx, run_id, claim, ttl, false, count).await?;
+    if rows.is_empty() {
+        alone = true;
+        rows = claim_rows(&mut tx, run_id, claim, ttl, true, 1).await?;
+    }
+    tx.commit().await?;
+    rows.sort_unstable_by_key(|row| row.0);
+    Ok(ScanClaim {
+        ids: rows.into_iter().map(|row| row.1).collect(),
+        alone,
+    })
+}
+
+/// Takes `FOR SHARE` on the run: `cancel` (which takes it `FOR UPDATE`) cannot
+/// commit while the caller's transaction is open. True when the run is `scanning`.
+async fn share_scanning_run(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    run_id: Uuid,
+) -> Result<bool, AppError> {
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM import_runs WHERE id = $1 FOR SHARE")
+            .bind(run_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    Ok(status.as_deref() == Some("scanning"))
+}
+
+async fn claim_rows(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    run_id: Uuid,
+    claim: Uuid,
+    ttl: std::time::Duration,
+    alone: bool,
+    limit: i64,
+) -> Result<Vec<(i32, String)>, AppError> {
+    // The rows are chosen in a statement of their own that is run once (`MATERIALIZED`): in the
+    // form `WHERE (..) IN (SELECT .. LIMIT n FOR UPDATE SKIP LOCKED)` the choice may be made again
+    // for every row that the update looks at, and more rows than `n` are claimed.
+    Ok(sqlx::query_as(
+        "WITH next AS MATERIALIZED (
+             SELECT run_id, seq FROM import_run_issues
+             WHERE run_id = $1 AND state = 'listed' AND source_issue_id IS NOT NULL
+               AND alone = $5 AND (claimed_until IS NULL OR claimed_until < now())
+             ORDER BY seq LIMIT $4
+             FOR UPDATE SKIP LOCKED)
+         UPDATE import_run_issues i
+         SET claim = $2, claimed_until = now() + make_interval(secs => $3::float8)
+         FROM next
+         WHERE i.run_id = next.run_id AND i.seq = next.seq
+         RETURNING i.seq, i.source_issue_id",
+    )
+    .bind(run_id)
+    .bind(claim)
+    .bind(ttl.as_secs_f64())
+    .bind(limit)
+    .bind(alone)
+    .fetch_all(&mut **tx)
+    .await?)
+}
+
+/// What a handled read error costs the issue that was read alone.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Charge {
+    /// Nothing: the trouble is not the issue's.
+    No,
+    /// An attempt, at once: Jira shows that reading works.
+    Now,
+    /// An attempt, unless one was charged less than this long ago: only the project call
+    /// shows that Jira is up, so an outage cannot be told from the issue's own trouble.
+    Spaced(std::time::Duration),
+}
+
+/// Gives back a claim after a handled error, and counts an attempt as `charge` says. A
+/// charged issue is read alone from now on and fails on the third attempt. Nothing happens
+/// unless the run is still `scanning` (`cancel` has cleared the claims otherwise); the
+/// transaction takes `FOR SHARE` on the run, then the rows by `seq`.
+pub(crate) async fn release_claim(
+    pool: &PgPool,
+    run_id: Uuid,
+    claim: Uuid,
+    charge: Charge,
+) -> Result<(), AppError> {
+    let mut tx = pool.begin().await?;
+    if !share_scanning_run(&mut tx, run_id).await? {
+        return Ok(());
+    }
+    // `spacing` is NULL when an attempt is charged at once.
+    let (charged, spacing) = match charge {
+        Charge::No => (false, None),
+        Charge::Now => (true, None),
+        Charge::Spaced(spacing) => (true, Some(spacing.as_secs_f64())),
+    };
+    sqlx::query(
+        "WITH mine AS (
+             SELECT seq, ($3 AND ($6::float8 IS NULL OR attempted_at IS NULL
+                                  OR attempted_at <= now() - make_interval(secs => $6::float8)))
+                         AS charged
+             FROM import_run_issues
+             WHERE run_id = $1 AND claim = $2 AND state = 'listed' ORDER BY seq FOR UPDATE)
+         UPDATE import_run_issues i
+         SET claim = NULL, claimed_until = NULL,
+             attempts = i.attempts + mine.charged::int::smallint,
+             attempted_at = CASE WHEN mine.charged THEN now() ELSE i.attempted_at END,
+             alone = i.alone OR mine.charged,
+             state = CASE WHEN i.attempts + mine.charged::int >= $4 THEN 'failed' ELSE i.state END,
+             reason = CASE WHEN i.attempts + mine.charged::int >= $4 THEN $5 ELSE i.reason END
+         FROM mine WHERE i.run_id = $1 AND i.seq = mine.seq",
+    )
+    .bind(run_id)
+    .bind(claim)
+    .bind(charged)
+    .bind(MAX_ATTEMPTS)
+    .bind(UNREADABLE)
+    .bind(spacing)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Whether the run is still `scanning` and some listed issue still carries this claim: a lane
+/// that is not told so by this has been cancelled or taken over, and must not call Jira for it.
+pub(crate) async fn claim_is_ours(
+    pool: &PgPool,
+    run_id: Uuid,
+    claim: Uuid,
+) -> Result<bool, AppError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM import_run_issues i JOIN import_runs r ON r.id = i.run_id
+             WHERE i.run_id = $1 AND i.claim = $2 AND i.state = 'listed'
+               AND r.status = 'scanning')",
+    )
+    .bind(run_id)
+    .bind(claim)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// How many issues still wait for a scan, and how many of them another lane
+/// holds. Nothing waits in a run that is not scanning (cancelled meanwhile).
+pub(crate) async fn scan_backlog(pool: &PgPool, run_id: Uuid) -> Result<(i64, i64), AppError> {
+    Ok(sqlx::query_as(
+        "SELECT count(*), count(*) FILTER (WHERE claimed_until >= now())
+         FROM import_run_issues
+         WHERE run_id = $1 AND state = 'listed' AND source_issue_id IS NOT NULL
+           AND EXISTS (SELECT 1 FROM import_runs WHERE id = $1 AND status = 'scanning')",
+    )
+    .bind(run_id)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Moves a scanning run to `ready` once no issue waits for a scan. Failed and
+/// skipped issues do not keep it open, and neither does a row with no Jira id
+/// (the claim cannot take it either).
+pub(crate) async fn finish_scan(pool: &PgPool, run_id: Uuid) -> Result<bool, AppError> {
+    Ok(sqlx::query(
+        "UPDATE import_runs SET status = 'ready'
+         WHERE id = $1 AND status = 'scanning'
+           AND NOT EXISTS (SELECT 1 FROM import_run_issues
+                           WHERE run_id = $1 AND state = 'listed' AND source_issue_id IS NOT NULL)",
+    )
+    .bind(run_id)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
+/// Halves the batch size after a failed batch of `used` issues (more than one),
+/// down to 1. Only while the run is scanning and its size is still the one the
+/// lane claimed with: another lane has halved it already otherwise.
+pub(crate) async fn shrink_batch(
+    pool: &PgPool,
+    run_id: Uuid,
+    claimed_with: i16,
+    used: i16,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "UPDATE import_runs SET batch_size = LEAST(batch_size, GREATEST(1, $3::smallint / 2))
+         WHERE id = $1 AND status = 'scanning' AND batch_size = $2",
+    )
+    .bind(run_id)
+    .bind(claimed_with)
+    .bind(used)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Doubles the batch size after a full batch went through, up to 100. At 100, or
+/// after a batch that was not full, no statement runs at all.
+pub(crate) async fn grow_batch(
+    pool: &PgPool,
+    run_id: Uuid,
+    claimed_with: i16,
+    used: i16,
+) -> Result<(), AppError> {
+    if claimed_with >= MAX_BATCH_SIZE || used < claimed_with {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE import_runs SET batch_size = LEAST($3::smallint, $2::smallint * 2)
+         WHERE id = $1 AND status = 'scanning' AND batch_size = $2",
+    )
+    .bind(run_id)
+    .bind(claimed_with)
+    .bind(MAX_BATCH_SIZE)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// One scanned issue, as the run keeps it. No description, no comment.
+#[derive(Debug)]
+pub(crate) struct ScannedIssue {
+    pub source_id: String,
+    pub key: String,
+    pub title: String,
+    pub issue_type: String,
+    pub status: String,
+    pub attachment_count: i32,
+    pub attachment_bytes: i64,
+}
+
+/// A person seen in a batch. Several sightings of one account are merged by the caller.
+#[derive(Debug)]
+pub(crate) struct ScannedPerson {
+    pub account_id: String,
+    pub display_name: String,
+    pub email: Option<String>,
+}
+
+/// What one lane learned from Jira about the issues it claimed.
+#[derive(Debug)]
+pub(crate) struct ScanResult {
+    pub issues: Vec<ScannedIssue>,
+    /// Ids Jira could not read right now.
+    pub retriable: Vec<String>,
+    /// Ids of issues that are in another project now: nothing of them is kept.
+    pub moved: Vec<String>,
+    /// Ids of issues for which Jira did not say the project: nothing of them is kept either.
+    pub unplaced: Vec<String>,
+    /// Ids of issues with a person whose account id is too long: nothing of them is kept.
+    pub unstorable: Vec<String>,
+    /// Sorted by `account_id`, so parallel lanes lock people rows in the same order.
+    pub people: Vec<ScannedPerson>,
+}
+
+/// Writes a scan result in one transaction: people, then issues. Only rows that
+/// still carry `claim` are touched, and only while the run is `scanning`
+/// (`FOR SHARE` keeps `cancel` out until the commit). Issues Jira did not return
+/// become `skipped`, and one whose people cannot be stored becomes `failed`. A
+/// retriable issue goes back to open: when `claimed` was
+/// more than one issue it is marked `alone` and nothing is counted; when it was
+/// read alone, one attempt is.
+pub(crate) async fn write_scan(
+    pool: &PgPool,
+    run_id: Uuid,
+    claim: Uuid,
+    claimed: &[String],
+    result: &ScanResult,
+) -> Result<Written, AppError> {
+    let mut tx = pool.begin().await?;
+    if !share_scanning_run(&mut tx, run_id).await? {
+        return Ok(Written::Discarded);
+    }
+    // The rows this lane claimed, locked in `seq` order. If one is no longer
+    // ours (the claim expired and another lane took it, or `cancel` cleared it),
+    // this lane is stale: it writes nothing at all, people included.
+    let ours: Vec<String> = sqlx::query_scalar(
+        "SELECT source_issue_id FROM import_run_issues
+         WHERE run_id = $1 AND claim = $2 AND state = 'listed' AND source_issue_id = ANY($3)
+         ORDER BY seq FOR UPDATE",
+    )
+    .bind(run_id)
+    .bind(claim)
+    .bind(claimed)
+    .fetch_all(&mut *tx)
+    .await?;
+    if ours.len() != claimed.len() {
+        return Ok(Written::Discarded);
+    }
+    if !result.people.is_empty() {
+        let ids: Vec<&str> = result
+            .people
+            .iter()
+            .map(|p| p.account_id.as_str())
+            .collect();
+        let names: Vec<&str> = result
+            .people
+            .iter()
+            .map(|p| p.display_name.as_str())
+            .collect();
+        let emails: Vec<Option<&str>> = result.people.iter().map(|p| p.email.as_deref()).collect();
+        // A later sighting with an email fills a missing one; nothing is ever
+        // erased. The rows come in `account_id` order, which is the lock order.
+        sqlx::query(
+            "INSERT INTO import_run_people (run_id, account_id, display_name, email)
+             SELECT $1, t.account_id, t.display_name, t.email
+             FROM unnest($2::text[], $3::text[], $4::text[]) AS t(account_id, display_name, email)
+             ORDER BY t.account_id
+             ON CONFLICT (run_id, account_id) DO UPDATE
+             SET email = COALESCE(import_run_people.email, EXCLUDED.email),
+                 display_name = CASE WHEN import_run_people.display_name = ''
+                                     THEN EXCLUDED.display_name
+                                     ELSE import_run_people.display_name END
+             WHERE (import_run_people.email IS NULL AND EXCLUDED.email IS NOT NULL)
+                OR (import_run_people.display_name = '' AND EXCLUDED.display_name <> '')",
+        )
+        .bind(run_id)
+        .bind(&ids)
+        .bind(&names)
+        .bind(&emails)
+        .execute(&mut *tx)
+        .await?;
+    }
+    if !result.issues.is_empty() {
+        let source: Vec<&str> = result.issues.iter().map(|i| i.source_id.as_str()).collect();
+        let keys: Vec<&str> = result.issues.iter().map(|i| i.key.as_str()).collect();
+        let titles: Vec<&str> = result.issues.iter().map(|i| i.title.as_str()).collect();
+        let types: Vec<&str> = result
+            .issues
+            .iter()
+            .map(|i| i.issue_type.as_str())
+            .collect();
+        let statuses: Vec<&str> = result.issues.iter().map(|i| i.status.as_str()).collect();
+        let counts: Vec<i32> = result.issues.iter().map(|i| i.attachment_count).collect();
+        let bytes: Vec<i64> = result.issues.iter().map(|i| i.attachment_bytes).collect();
+        sqlx::query(
+            "UPDATE import_run_issues r
+             SET external_id = u.key, title = u.title, issue_type = u.issue_type,
+                 source_status = u.status, attachment_count = u.attachments,
+                 attachment_bytes = u.bytes, state = 'pending', attempts = 0, attempted_at = NULL,
+                 alone = false,
+                 claim = NULL, claimed_until = NULL
+             FROM unnest($3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::int[], $9::bigint[])
+                  AS u(source_id, key, title, issue_type, status, attachments, bytes)
+             WHERE r.run_id = $1 AND r.claim = $2 AND r.state = 'listed'
+               AND r.source_issue_id = u.source_id",
+        )
+        .bind(run_id)
+        .bind(claim)
+        .bind(&source)
+        .bind(&keys)
+        .bind(&titles)
+        .bind(&types)
+        .bind(&statuses)
+        .bind(&counts)
+        .bind(&bytes)
+        .execute(&mut *tx)
+        .await?;
+    }
+    if !result.retriable.is_empty() {
+        sqlx::query(
+            "UPDATE import_run_issues
+             SET attempts = attempts + $6::smallint, alone = true,
+                 claim = NULL, claimed_until = NULL,
+                 state = CASE WHEN attempts + $6::smallint >= $4 THEN 'failed' ELSE 'listed' END,
+                 reason = CASE WHEN attempts + $6::smallint >= $4 THEN $5 ELSE reason END
+             WHERE run_id = $1 AND claim = $2 AND state = 'listed' AND source_issue_id = ANY($3)",
+        )
+        .bind(run_id)
+        .bind(claim)
+        .bind(&result.retriable)
+        .bind(MAX_ATTEMPTS)
+        .bind(UNREADABLE)
+        .bind(i16::from(claimed.len() == 1))
+        .execute(&mut *tx)
+        .await?;
+    }
+    if !result.moved.is_empty() {
+        sqlx::query(
+            "UPDATE import_run_issues
+             SET state = 'skipped', reason = $4, claim = NULL, claimed_until = NULL
+             WHERE run_id = $1 AND claim = $2 AND state = 'listed' AND source_issue_id = ANY($3)",
+        )
+        .bind(run_id)
+        .bind(claim)
+        .bind(&result.moved)
+        .bind(MOVED_IN_JIRA)
+        .execute(&mut *tx)
+        .await?;
+    }
+    if !result.unplaced.is_empty() {
+        sqlx::query(
+            "UPDATE import_run_issues
+             SET state = 'skipped', reason = $4, claim = NULL, claimed_until = NULL
+             WHERE run_id = $1 AND claim = $2 AND state = 'listed' AND source_issue_id = ANY($3)",
+        )
+        .bind(run_id)
+        .bind(claim)
+        .bind(&result.unplaced)
+        .bind(PROJECT_UNKNOWN)
+        .execute(&mut *tx)
+        .await?;
+    }
+    if !result.unstorable.is_empty() {
+        sqlx::query(
+            "UPDATE import_run_issues
+             SET state = 'failed', reason = $4, claim = NULL, claimed_until = NULL
+             WHERE run_id = $1 AND claim = $2 AND state = 'listed' AND source_issue_id = ANY($3)",
+        )
+        .bind(run_id)
+        .bind(claim)
+        .bind(&result.unstorable)
+        .bind(ACCOUNT_ID_TOO_LONG)
+        .execute(&mut *tx)
+        .await?;
+    }
+    // Asked for and not answered by any of the lists above: gone or not visible.
+    let answered: HashSet<&str> = result
+        .issues
+        .iter()
+        .map(|issue| issue.source_id.as_str())
+        .chain(result.retriable.iter().map(String::as_str))
+        .chain(result.moved.iter().map(String::as_str))
+        .chain(result.unplaced.iter().map(String::as_str))
+        .chain(result.unstorable.iter().map(String::as_str))
+        .collect();
+    let missing: Vec<&str> = claimed
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !answered.contains(id))
+        .collect();
+    if !missing.is_empty() {
+        sqlx::query(
+            "UPDATE import_run_issues
+             SET state = 'skipped', reason = $4, claim = NULL, claimed_until = NULL
+             WHERE run_id = $1 AND claim = $2 AND state = 'listed' AND source_issue_id = ANY($3)",
+        )
+        .bind(run_id)
+        .bind(claim)
+        .bind(&missing)
+        .bind(NO_LONGER_IN_JIRA)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(Written::Saved)
 }
