@@ -178,6 +178,17 @@ fn media_single(node: &Value, out: &mut String) {
         out.push_str(ATTACHMENT_PLACEHOLDER);
     }
     out.push_str("</p>");
+    for child in content {
+        if child.get("type").and_then(Value::as_str) == Some("caption") {
+            let mut caption = String::new();
+            children(child, &mut caption);
+            if !caption.trim().is_empty() {
+                out.push_str("<p><em>");
+                out.push_str(&caption);
+                out.push_str("</em></p>");
+            }
+        }
+    }
 }
 
 fn text(node: &Value, out: &mut String) {
@@ -390,6 +401,29 @@ mod tests {
                 "<blockquote><p>note</p></blockquote>",
                 "<p><strong>Details</strong></p><p>hidden</p>",
                 "<ul><li>☑ shipped</li><li>☐ pending</li></ul>"
+            ))
+        );
+    }
+
+    #[test]
+    fn image_captions_follow_the_media_in_italics() {
+        let media = json!({"type": "media", "attrs": {"type": "file", "id": "x"}});
+        let adf = doc(json!([
+            {"type": "mediaSingle", "content": [media.clone(), {"type": "caption", "content": [
+                text("Fig 1 "),
+                marked("<b>", json!([{"type": "strong"}])),
+                marked("docs", json!([{"type": "link", "attrs": {"href": "https://example.com/a?b=1&c=2"}}])),
+            ]}]},
+            {"type": "mediaSingle", "content": [media.clone(), {"type": "caption"}]},
+            {"type": "mediaSingle", "content": [media, {"type": "caption", "content": []}]},
+        ]));
+        assert_eq!(
+            adf_to_html(&adf).as_deref(),
+            Some(concat!(
+                "<p><em>[Attachment in Jira]</em></p>",
+                "<p><em>Fig 1 <strong>&lt;b&gt;</strong><a href=\"https://example.com/a?b=1&amp;c=2\">docs</a></em></p>",
+                "<p><em>[Attachment in Jira]</em></p>",
+                "<p><em>[Attachment in Jira]</em></p>"
             ))
         );
     }
