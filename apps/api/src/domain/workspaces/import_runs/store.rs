@@ -1,6 +1,7 @@
 //! Database access for import runs.
 
-use crate::common::error::AppError;
+use crate::common::error::{AppError, IMPORT_COLUMN_MISSING, IMPORT_PROJECT_ARCHIVED};
+use crate::domain::workspaces::jira_source::Detail;
 use crate::domain::workspaces::jira_sprints::{SprintStatus, SyncSprint};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
@@ -28,7 +29,8 @@ macro_rules! run_columns {
     };
 }
 
-/// One row of `import_runs`. It holds no token and no login email: no column can.
+/// One row of `import_runs`. It holds no token and no login email: no column can. An issue of a
+/// run remembers which account read its comments, as a hash of the run and the email.
 #[derive(Debug, sqlx::FromRow)]
 pub struct ImportRun {
     pub id: Uuid,
@@ -124,9 +126,26 @@ pub(crate) async fn lock_run_unless_busy(
     .await
 }
 
+/// The 409 for the destination of an import that was archived: the import goes on when it is
+/// restored, or it is stopped.
+pub(crate) fn archived_destination() -> AppError {
+    AppError::CodedConflict(
+        IMPORT_PROJECT_ARCHIVED,
+        "The destination project was archived. Restore it to go on with the import, or stop the \
+         import."
+            .into(),
+    )
+}
+
+/// The 409 for a column of the mapping that the destination no longer has, with the sentence that
+/// tells a person which one.
+pub(crate) fn column_missing(message: String) -> AppError {
+    AppError::CodedConflict(IMPORT_COLUMN_MISSING, message)
+}
+
 // A change of a run waits at most two seconds for a lock on it: lanes and other changes hold it
 // for milliseconds, a plan that numbers all issues for much longer.
-/// The 409 for a run that stayed locked for longer than `LOCK_WAIT`.
+/// The 409 for a run that stayed locked for longer than that.
 const LOCKED: &str =
     "The import is busy being prepared and cannot be changed yet. Try again in a moment.";
 
@@ -236,12 +255,16 @@ pub async fn cancel_run(pool: &PgPool, ws: Uuid, run_id: Uuid) -> Result<ImportR
         Some("cancelled") => {}
         Some(_) => {
             // Lock order: the run (held), its issues by seq, its files, its people.
-            // A lane that is still reading finds its claim gone and writes nothing.
+            // A lane that is still reading finds its claim gone and writes nothing. What the
+            // issues kept about files in restricted comments goes with the people.
             sqlx::query(
                 "WITH mine AS (
                      SELECT seq FROM import_run_issues
-                     WHERE run_id = $1 AND claim IS NOT NULL ORDER BY seq FOR UPDATE)
-                 UPDATE import_run_issues i SET claim = NULL, claimed_until = NULL
+                     WHERE run_id = $1 AND (claim IS NOT NULL OR comment_files IS NOT NULL)
+                     ORDER BY seq FOR UPDATE)
+                 UPDATE import_run_issues i
+                 SET claim = NULL, claimed_until = NULL, comment_files = NULL,
+                     comments_reader = NULL
                  FROM mine WHERE i.run_id = $1 AND i.seq = mine.seq",
             )
             .bind(run_id)
@@ -658,6 +681,7 @@ const MAX_BATCH_SIZE: i16 = 100;
 /// The part of a run that a step decides on.
 #[derive(Debug, sqlx::FromRow)]
 pub(crate) struct StepState {
+    pub workspace_id: Uuid,
     pub status: String,
     pub source_id: Option<String>,
     pub source_project_id: Option<String>,
@@ -668,7 +692,7 @@ pub(crate) struct StepState {
 
 pub(crate) async fn step_state(pool: &PgPool, run_id: Uuid) -> Result<StepState, AppError> {
     sqlx::query_as(
-        "SELECT status, source_id, source_project_id, batch_size, sprint_field
+        "SELECT workspace_id, status, source_id, source_project_id, batch_size, sprint_field
          FROM import_runs WHERE id = $1",
     )
     .bind(run_id)
@@ -871,6 +895,9 @@ pub struct Phase {
     pub row_state: &'static str,
     /// What a step reports as its phase.
     pub name: &'static str,
+    /// How much of an issue the probe reads: what the phase itself reads of one, because Jira may
+    /// be unable to give some field of any issue while the others can be read.
+    pub probe: Detail,
 }
 
 impl Phase {
@@ -879,12 +906,14 @@ impl Phase {
         run_status: "scanning",
         row_state: "listed",
         name: "scanning",
+        probe: Detail::Scan,
     };
     /// Reading the issues in full and writing them.
     pub const ISSUES: Phase = Phase {
         run_status: "importing",
         row_state: "pending",
         name: "issues",
+        probe: Detail::Full,
     };
 }
 
@@ -947,6 +976,31 @@ pub(crate) async fn share_run(
             .fetch_optional(&mut **tx)
             .await?;
     Ok(status.as_deref() == Some(phase.run_status))
+}
+
+/// Locks the issue rows of a batch that carry this claim (state `pending`), in `seq` order, in a
+/// transaction that holds the run `FOR SHARE` (see `share_run`). True when the run is importing
+/// and every one of `claimed` is still the lane's own. A lane that is told no writes nothing.
+pub(crate) async fn lock_claimed_issues(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    run_id: Uuid,
+    claim: Uuid,
+    claimed: &[String],
+) -> Result<bool, AppError> {
+    if !share_run(tx, Phase::ISSUES, run_id).await? {
+        return Ok(false);
+    }
+    let ours: Vec<i32> = sqlx::query_scalar(
+        "SELECT seq FROM import_run_issues
+         WHERE run_id = $1 AND claim = $2 AND state = 'pending' AND source_issue_id = ANY($3)
+         ORDER BY seq FOR UPDATE",
+    )
+    .bind(run_id)
+    .bind(claim)
+    .bind(claimed)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(ours.len() == claimed.len())
 }
 
 async fn take_rows(
@@ -1047,6 +1101,36 @@ pub(crate) async fn release_claim(
         .await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// Fails the open row that carries this claim, with a reason for people, in a transaction that
+/// holds the run `FOR SHARE` and requires the phase's status. False when the run is not in that
+/// status or the row is no longer the lane's own: nothing was written.
+pub(crate) async fn fail_claimed(
+    pool: &PgPool,
+    phase: Phase,
+    run_id: Uuid,
+    claim: Uuid,
+    reason: &str,
+) -> Result<bool, AppError> {
+    let mut tx = pool.begin().await?;
+    if !share_run(&mut tx, phase, run_id).await? {
+        return Ok(false);
+    }
+    let sql = format!(
+        "UPDATE import_run_issues
+         SET state = 'failed', reason = $3, claim = NULL, claimed_until = NULL
+         WHERE run_id = $1 AND claim = $2 AND state = '{}'",
+        phase.row_state
+    );
+    let failed = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(run_id)
+        .bind(claim)
+        .bind(reason)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(failed.rows_affected() > 0)
 }
 
 /// Whether the run still has the phase's status and some open issue still carries this claim:
@@ -1375,21 +1459,14 @@ pub(crate) async fn write_scan(
         .await?;
     }
     if !result.retriable.is_empty() {
-        sqlx::query(
-            "UPDATE import_run_issues
-             SET attempts = attempts + $6::smallint, alone = true,
-                 claim = NULL, claimed_until = NULL,
-                 state = CASE WHEN attempts + $6::smallint >= $4 THEN 'failed' ELSE 'listed' END,
-                 reason = CASE WHEN attempts + $6::smallint >= $4 THEN $5 ELSE reason END
-             WHERE run_id = $1 AND claim = $2 AND state = 'listed' AND source_issue_id = ANY($3)",
+        mark_retriable(
+            &mut tx,
+            Phase::SCAN,
+            run_id,
+            claim,
+            &result.retriable,
+            claimed.len() == 1,
         )
-        .bind(run_id)
-        .bind(claim)
-        .bind(&result.retriable)
-        .bind(MAX_ATTEMPTS)
-        .bind(UNREADABLE)
-        .bind(i16::from(claimed.len() == 1))
-        .execute(&mut *tx)
         .await?;
     }
     if !result.moved.is_empty() {
@@ -1461,6 +1538,104 @@ pub(crate) async fn write_scan(
     }
     tx.commit().await?;
     Ok(Written::Saved)
+}
+
+/// A row of the run that a lane holds, as the scan left it.
+#[derive(Debug, sqlx::FromRow)]
+pub(crate) struct ClaimedRow {
+    pub seq: i32,
+    pub source_id: String,
+    /// The key the scan saw.
+    pub key: Option<String>,
+    /// The status the scan saw.
+    pub status: Option<String>,
+    /// The number the start reserved; `None` for a row that updates an issue or creates nothing.
+    pub planned_number: Option<i32>,
+}
+
+/// The rows of the phase that carry this claim, in `seq` order. A plain read.
+pub(crate) async fn claimed_rows(
+    pool: &PgPool,
+    phase: Phase,
+    run_id: Uuid,
+    claim: Uuid,
+) -> Result<Vec<ClaimedRow>, AppError> {
+    let sql = format!(
+        "SELECT seq, source_issue_id AS source_id, external_id AS key, source_status AS status,
+                planned_number
+         FROM import_run_issues
+         WHERE run_id = $1 AND claim = $2 AND state = '{}' ORDER BY seq",
+        phase.row_state
+    );
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(run_id)
+        .bind(claim)
+        .fetch_all(pool)
+        .await?)
+}
+
+/// Finishes an importing run in one conditional `UPDATE`, when nothing is open any more: no issue
+/// waits for its import, no thread for its reading, no file for its copy, and the sprints are not
+/// still to be done. Failed and skipped rows do not keep a run open. The same statement deletes
+/// the run's people and what the issues kept about files in restricted comments. True when this
+/// call finished the run.
+pub(crate) async fn finish_run(pool: &PgPool, run_id: Uuid) -> Result<bool, AppError> {
+    let finished: i64 = sqlx::query_scalar(
+        "WITH done AS (
+             UPDATE import_runs SET status = 'finished', finished_at = now()
+             WHERE id = $1 AND status = 'importing'
+               AND NOT EXISTS (SELECT 1 FROM import_run_issues
+                               WHERE run_id = $1 AND state = 'pending')
+               AND NOT EXISTS (SELECT 1 FROM import_run_issues
+                               WHERE run_id = $1 AND comments_state = 'pending')
+               AND NOT EXISTS (SELECT 1 FROM import_run_files
+                               WHERE run_id = $1 AND state = 'pending')
+               AND sprints_state <> 'pending'
+             RETURNING id),
+         people AS (
+             DELETE FROM import_run_people WHERE run_id IN (SELECT id FROM done) RETURNING 1),
+         files AS (
+             UPDATE import_run_issues SET comment_files = NULL, comments_reader = NULL
+             WHERE run_id IN (SELECT id FROM done) AND comment_files IS NOT NULL RETURNING 1)
+         SELECT count(*) FROM done",
+    )
+    .bind(run_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(finished > 0)
+}
+
+/// Gives back the claimed issues that Jira could not read right now (`issueErrors`), to be read
+/// again by themselves: they are marked `alone`. Nothing is charged when `single` is false, the
+/// batch held several issues and the trouble may not be the issue's; read alone, it is one
+/// attempt, and the third one fails the issue. Rows that no longer carry the claim are left alone.
+pub(crate) async fn mark_retriable(
+    conn: &mut sqlx::PgConnection,
+    phase: Phase,
+    run_id: Uuid,
+    claim: Uuid,
+    source_ids: &[String],
+    single: bool,
+) -> Result<(), AppError> {
+    let sql = format!(
+        "UPDATE import_run_issues
+         SET attempts = attempts + $6::smallint, alone = true,
+             claim = NULL, claimed_until = NULL,
+             state = CASE WHEN attempts + $6::smallint >= $4 THEN 'failed' ELSE '{0}' END,
+             reason = CASE WHEN attempts + $6::smallint >= $4 THEN $5 ELSE reason END
+         WHERE run_id = $1 AND claim = $2 AND state = '{0}' AND source_issue_id = ANY($3)",
+        phase.row_state
+    );
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(run_id)
+        .bind(claim)
+        .bind(source_ids)
+        .bind(MAX_ATTEMPTS)
+        .bind(UNREADABLE)
+        .bind(i16::from(single))
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 /// One person of a run, for the matching against workspace members.

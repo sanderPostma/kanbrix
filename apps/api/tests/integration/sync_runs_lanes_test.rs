@@ -86,7 +86,7 @@ async fn drive_through_trouble(
     source: &kanbrix_api::domain::workspaces::jira_source::JiraSource,
 ) {
     for _ in 0..200 {
-        match run_step(state, run, source, &limits()).await {
+        match run_step(state, run, Uuid::nil(), source, &limits()).await {
             Ok(result) if result.status == "ready" => return,
             Ok(_) | Err(AppError::SourceUnavailable) => {}
             Err(other) => panic!("{other:?}"),
@@ -176,7 +176,7 @@ async fn the_last_single_issue_survives_credentials_and_rate_limits_without_an_a
         let run = scanning_run(&pool, fx.workspace_id, 1).await;
         let refusing = source_for(&scripted(status, retry_after).await);
         for _ in 0..5 {
-            let outcome = run_step(&state, run, &refusing, &limits()).await;
+            let outcome = run_step(&state, run, Uuid::nil(), &refusing, &limits()).await;
             if status == 429 {
                 let result = outcome.unwrap();
                 assert_eq!(result.wait_reason, Some("rate_limited"));
@@ -222,7 +222,7 @@ async fn a_total_outage_fails_no_issue_and_everything_is_scanned_after_recovery(
             let source = mock.source(JiraApi::Cloud);
             for _ in 0..6 {
                 // Each step ends after three failures in a row.
-                let _ = run_step(&state, run, &source, &limits()).await;
+                let _ = run_step(&state, run, Uuid::nil(), &source, &limits()).await;
             }
         }));
     }
@@ -306,7 +306,7 @@ async fn a_probe_that_is_refused_or_rate_limited_decides_the_unit_and_charges_no
 
     // The project call is refused: the credentials are the problem, not the issue.
     mock.set(|s| s.project_status = Some(401));
-    let outcome = run_step(&state, run, &source, &limits()).await;
+    let outcome = run_step(&state, run, Uuid::nil(), &source, &limits()).await;
     assert!(
         matches!(outcome, Err(AppError::SourceCredentials)),
         "{outcome:?}"
@@ -318,7 +318,9 @@ async fn a_probe_that_is_refused_or_rate_limited_decides_the_unit_and_charges_no
 
     // The project call is rate limited: the step waits, as for any 429.
     mock.set(|s| s.project_status = Some(429));
-    let result = run_step(&state, run, &source, &limits()).await.unwrap();
+    let result = run_step(&state, run, Uuid::nil(), &source, &limits())
+        .await
+        .unwrap();
     assert_eq!(result.wait_reason, Some("rate_limited"));
     assert_eq!(result.wait_seconds, 3);
     assert_eq!(
@@ -328,7 +330,7 @@ async fn a_probe_that_is_refused_or_rate_limited_decides_the_unit_and_charges_no
 
     // The project call fails too: Jira is down, nobody is charged.
     mock.set(|s| s.project_status = Some(503));
-    let outcome = run_step(&state, run, &source, &limits()).await;
+    let outcome = run_step(&state, run, Uuid::nil(), &source, &limits()).await;
     assert!(
         matches!(outcome, Err(AppError::SourceUnavailable)),
         "{outcome:?}"
@@ -344,7 +346,7 @@ async fn a_probe_that_is_refused_or_rate_limited_decides_the_unit_and_charges_no
     let before = mock.route_count("GET /rest/api/3/project/{key}");
     // Only the project call proves Jira works, so each charge counts as a failed
     // unit: the third ends the step.
-    let outcome = run_step(&state, run, &source, &limits()).await;
+    let outcome = run_step(&state, run, Uuid::nil(), &source, &limits()).await;
     assert!(
         matches!(outcome, Err(AppError::SourceUnavailable)),
         "{outcome:?}"
@@ -353,7 +355,9 @@ async fn a_probe_that_is_refused_or_rate_limited_decides_the_unit_and_charges_no
         row_of(&pool, run, 1).await,
         ("failed".into(), 3, true, false)
     );
-    run_step(&state, run, &source, &limits()).await.unwrap();
+    run_step(&state, run, Uuid::nil(), &source, &limits())
+        .await
+        .unwrap();
     assert_eq!(
         mock.route_count("GET /rest/api/3/project/{key}") - before,
         3
@@ -385,7 +389,14 @@ async fn the_step_deadline_passing_during_the_probe_charges_nothing() {
         attempt_spacing: Duration::ZERO,
     };
     let started = Instant::now();
-    let outcome = run_step(&state, run, &mock.source(JiraApi::Cloud), &short).await;
+    let outcome = run_step(
+        &state,
+        run,
+        Uuid::nil(),
+        &mock.source(JiraApi::Cloud),
+        &short,
+    )
+    .await;
     let took = started.elapsed();
     assert!(
         matches!(outcome, Err(AppError::SourceUnavailable)),
@@ -430,7 +441,7 @@ async fn a_broken_issue_read_charges_nothing_when_issues_were_scanned_before() {
         lanes.push(tokio::spawn(async move {
             let source = mock.source(JiraApi::Cloud);
             for _ in 0..6 {
-                let _ = run_step(&state, run, &source, &limits()).await;
+                let _ = run_step(&state, run, Uuid::nil(), &source, &limits()).await;
             }
         }));
     }
@@ -464,7 +475,7 @@ async fn an_issue_read_that_is_broken_from_the_start_ends_the_step_after_at_most
 
     // Nothing was scanned yet, so only the project call can tell: it works, the
     // issue is charged, but the unit counts as a failure and the step gives up.
-    let outcome = run_step(&state, run, &source, &limits()).await;
+    let outcome = run_step(&state, run, Uuid::nil(), &source, &limits()).await;
     assert!(
         matches!(outcome, Err(AppError::SourceUnavailable)),
         "{outcome:?}"
@@ -511,7 +522,14 @@ async fn a_reference_that_was_deleted_meanwhile_proves_nothing() {
     });
     let run = scanning_run(&pool, fx.workspace_id, 2).await;
     mark_scanned(&pool, run, 1).await;
-    let outcome = run_step(&state, run, &mock.source(JiraApi::Cloud), &limits()).await;
+    let outcome = run_step(
+        &state,
+        run,
+        Uuid::nil(),
+        &mock.source(JiraApi::Cloud),
+        &limits(),
+    )
+    .await;
     // The reference read succeeded without the reference, so the project call
     // decided; the poison issue is charged but each unit counts as a failure.
     assert!(
@@ -676,7 +694,16 @@ async fn a_lane_changes_the_batch_size_only_if_it_still_has_the_value_it_claimed
     let held = mock.hold("POST /rest/api/3/issue/bulkfetch");
     let lane = tokio::spawn({
         let (state, mock, one_unit) = (state.clone(), mock.clone(), one_unit.clone());
-        async move { run_step(&state, run, &mock.source(JiraApi::Cloud), &one_unit).await }
+        async move {
+            run_step(
+                &state,
+                run,
+                Uuid::nil(),
+                &mock.source(JiraApi::Cloud),
+                &one_unit,
+            )
+            .await
+        }
     });
     held.arrived().await;
     set_batch_size(&pool, run, 4).await;
@@ -691,7 +718,16 @@ async fn a_lane_changes_the_batch_size_only_if_it_still_has_the_value_it_claimed
     let held = mock.hold("POST /rest/api/3/issue/bulkfetch");
     let lane = tokio::spawn({
         let (state, mock, one_unit) = (state.clone(), mock.clone(), one_unit.clone());
-        async move { run_step(&state, run, &mock.source(JiraApi::Cloud), &one_unit).await }
+        async move {
+            run_step(
+                &state,
+                run,
+                Uuid::nil(),
+                &mock.source(JiraApi::Cloud),
+                &one_unit,
+            )
+            .await
+        }
     });
     held.arrived().await;
     set_batch_size(&pool, run, 40).await;
@@ -731,9 +767,15 @@ async fn scanning_at_batch_size_100_does_not_touch_the_run_row() {
             .unwrap()
     };
     let before = version().await;
-    let result = run_step(&state, run, &mock.source(JiraApi::Cloud), &limits())
-        .await
-        .unwrap();
+    let result = run_step(
+        &state,
+        run,
+        Uuid::nil(),
+        &mock.source(JiraApi::Cloud),
+        &limits(),
+    )
+    .await
+    .unwrap();
     assert_eq!(result.units, 3);
     assert_eq!(result.wait_reason, Some("busy"));
     assert_eq!(count_state(&pool, run).await.get("pending"), Some(&300));
@@ -819,7 +861,16 @@ async fn a_read_in_flight_when_the_run_is_cancelled_changes_nothing_whatever_it_
     let held = mock.hold("POST /rest/api/3/issue/bulkfetch");
     let lane = tokio::spawn({
         let (state, mock) = (state.clone(), mock.clone());
-        async move { run_step(&state, run, &mock.source(JiraApi::Cloud), &limits()).await }
+        async move {
+            run_step(
+                &state,
+                run,
+                Uuid::nil(),
+                &mock.source(JiraApi::Cloud),
+                &limits(),
+            )
+            .await
+        }
     });
     held.arrived().await;
     assert_eq!(claimed_rows(&pool, run).await, 1, "the claim is committed");
@@ -840,7 +891,16 @@ async fn a_read_in_flight_when_the_run_is_cancelled_changes_nothing_whatever_it_
     let held = mock.hold("POST /rest/api/3/issue/bulkfetch");
     let lane = tokio::spawn({
         let (state, mock) = (state.clone(), mock.clone());
-        async move { run_step(&state, run, &mock.source(JiraApi::Cloud), &limits()).await }
+        async move {
+            run_step(
+                &state,
+                run,
+                Uuid::nil(),
+                &mock.source(JiraApi::Cloud),
+                &limits(),
+            )
+            .await
+        }
     });
     held.arrived().await;
     cancel(&app, &fx, run).await;
@@ -878,9 +938,15 @@ async fn a_claim_after_cancel_returns_nothing_and_a_step_sends_no_request() {
     .unwrap();
     assert!(claimed.ids.is_empty(), "{claimed:?}");
     assert_eq!(claimed_rows(&pool, run).await, 0);
-    let result = run_step(&state, run, &mock.source(JiraApi::Cloud), &limits())
-        .await
-        .unwrap();
+    let result = run_step(
+        &state,
+        run,
+        Uuid::nil(),
+        &mock.source(JiraApi::Cloud),
+        &limits(),
+    )
+    .await
+    .unwrap();
     assert_eq!((result.status.as_str(), result.units), ("cancelled", 0));
     assert_eq!(mock.total_requests(), 0);
     cleanup(&pool, &[fx]).await;
@@ -905,7 +971,16 @@ async fn a_stale_lane_that_returns_late_writes_nothing_when_another_took_one_of_
     let held_a = mock.hold("POST /rest/api/3/issue/bulkfetch");
     let lane_a = tokio::spawn({
         let (state, mock) = (state.clone(), mock.clone());
-        async move { run_step(&state, run, &mock.source(JiraApi::Cloud), &short).await }
+        async move {
+            run_step(
+                &state,
+                run,
+                Uuid::nil(),
+                &mock.source(JiraApi::Cloud),
+                &short,
+            )
+            .await
+        }
     });
     held_a.arrived().await;
     // The claim has expired (a time, not an order); lane B takes row 1 only.
@@ -914,7 +989,16 @@ async fn a_stale_lane_that_returns_late_writes_nothing_when_another_took_one_of_
     let held_b = mock.hold("POST /rest/api/3/issue/bulkfetch");
     let lane_b = tokio::spawn({
         let (state, mock) = (state.clone(), mock.clone());
-        async move { run_step(&state, run, &mock.source(JiraApi::Cloud), &one_unit()).await }
+        async move {
+            run_step(
+                &state,
+                run,
+                Uuid::nil(),
+                &mock.source(JiraApi::Cloud),
+                &one_unit(),
+            )
+            .await
+        }
     });
     held_b.arrived().await;
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -943,7 +1027,16 @@ async fn cancel_between_the_fetch_and_the_write_discards_the_write() {
     let held = mock.hold("POST /rest/api/3/issue/bulkfetch");
     let lane = tokio::spawn({
         let (state, mock) = (state.clone(), mock.clone());
-        async move { run_step(&state, run, &mock.source(JiraApi::Cloud), &limits()).await }
+        async move {
+            run_step(
+                &state,
+                run,
+                Uuid::nil(),
+                &mock.source(JiraApi::Cloud),
+                &limits(),
+            )
+            .await
+        }
     });
     held.arrived().await;
     // The run is locked by what will be the cancel; Jira answers; the lane's
@@ -1012,7 +1105,7 @@ async fn lanes_sharing_people_and_a_cancel_never_deadlock() {
             let source = mock.source(JiraApi::Cloud);
             loop {
                 // Every lane writes the same five people: one error would be a deadlock.
-                let result = run_step(&state, run, &source, &limits())
+                let result = run_step(&state, run, Uuid::nil(), &source, &limits())
                     .await
                     .unwrap_or_else(|error| panic!("{error:?}"));
                 if result.status != "scanning" {
@@ -1099,7 +1192,16 @@ async fn a_lane_whose_lease_expired_cannot_write_its_page() {
     let held = mock.hold(SEARCH);
     let lane = tokio::spawn({
         let (state, mock) = (state.clone(), mock.clone());
-        async move { run_step(&state, run, &mock.source(JiraApi::Cloud), &short).await }
+        async move {
+            run_step(
+                &state,
+                run,
+                Uuid::nil(),
+                &mock.source(JiraApi::Cloud),
+                &short,
+            )
+            .await
+        }
     });
     held.arrived().await;
     // The lease runs out while Jira is slow (a time, not an order of requests).
@@ -1145,7 +1247,16 @@ async fn a_lane_refused_with_400_cannot_clear_the_cursor_of_the_lane_that_holds_
     let held_a = mock.hold(SEARCH);
     let lane_a = tokio::spawn({
         let (state, mock) = (state.clone(), mock.clone());
-        async move { run_step(&state, run, &mock.source(JiraApi::Cloud), &short).await }
+        async move {
+            run_step(
+                &state,
+                run,
+                Uuid::nil(),
+                &mock.source(JiraApi::Cloud),
+                &short,
+            )
+            .await
+        }
     });
     held_a.arrived().await;
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1153,7 +1264,16 @@ async fn a_lane_refused_with_400_cannot_clear_the_cursor_of_the_lane_that_holds_
     let held_b = mock.hold(SEARCH);
     let lane_b = tokio::spawn({
         let (state, mock) = (state.clone(), mock.clone());
-        async move { run_step(&state, run, &mock.source(JiraApi::Cloud), &one_unit()).await }
+        async move {
+            run_step(
+                &state,
+                run,
+                Uuid::nil(),
+                &mock.source(JiraApi::Cloud),
+                &one_unit(),
+            )
+            .await
+        }
     });
     held_b.arrived().await;
 
@@ -1195,23 +1315,44 @@ async fn a_crashed_listing_lane_costs_at_most_the_expiry_and_the_others_are_told
     let held = mock.hold(SEARCH);
     let lane = tokio::spawn({
         let (state, mock) = (state.clone(), mock.clone());
-        async move { run_step(&state, run, &mock.source(JiraApi::Cloud), &short).await }
+        async move {
+            run_step(
+                &state,
+                run,
+                Uuid::nil(),
+                &mock.source(JiraApi::Cloud),
+                &short,
+            )
+            .await
+        }
     });
     held.arrived().await;
     lane.abort();
     let _ = lane.await;
 
     // A lane without the lease is told to come back, and sends no request.
-    let waiting = run_step(&state, run, &mock.source(JiraApi::Cloud), &limits())
-        .await
-        .unwrap();
+    let waiting = run_step(
+        &state,
+        run,
+        Uuid::nil(),
+        &mock.source(JiraApi::Cloud),
+        &limits(),
+    )
+    .await
+    .unwrap();
     assert_eq!((waiting.units, waiting.wait_reason), (0, Some("busy")));
     assert_eq!(mock.route_count(SEARCH), 1);
 
     tokio::time::sleep(Duration::from_millis(700)).await;
-    let result = run_step(&state, run, &mock.source(JiraApi::Cloud), &limits())
-        .await
-        .unwrap();
+    let result = run_step(
+        &state,
+        run,
+        Uuid::nil(),
+        &mock.source(JiraApi::Cloud),
+        &limits(),
+    )
+    .await
+    .unwrap();
     assert_eq!(result.status, "ready");
     assert_eq!(row_count(&pool, run).await, 50);
     cleanup(&pool, &[fx]).await;
@@ -1227,7 +1368,7 @@ async fn the_lease_is_released_on_every_handled_outcome() {
     let source = mock.source(JiraApi::Cloud);
     let run = add_run(&pool, fx.workspace_id, "listing").await;
     mock.set(|s| s.outage = true);
-    let outcome = run_step(&state, run, &source, &limits()).await;
+    let outcome = run_step(&state, run, Uuid::nil(), &source, &limits()).await;
     assert!(
         matches!(outcome, Err(AppError::SourceUnavailable)),
         "{outcome:?}"
@@ -1237,7 +1378,7 @@ async fn the_lease_is_released_on_every_handled_outcome() {
         s.outage = false;
         s.unauthorized_after = Some(0);
     });
-    let outcome = run_step(&state, run, &source, &limits()).await;
+    let outcome = run_step(&state, run, Uuid::nil(), &source, &limits()).await;
     assert!(
         matches!(outcome, Err(AppError::SourceCredentials)),
         "{outcome:?}"
@@ -1247,7 +1388,9 @@ async fn the_lease_is_released_on_every_handled_outcome() {
         s.unauthorized_after = None;
         s.rate_limit_every = Some((1, 5));
     });
-    let result = run_step(&state, run, &source, &limits()).await.unwrap();
+    let result = run_step(&state, run, Uuid::nil(), &source, &limits())
+        .await
+        .unwrap();
     assert_eq!(result.wait_reason, Some("rate_limited"));
     assert!(!leased(&pool, run).await, "rate limited");
     // A step that does one page leaves no lease either (Jira is slow enough
@@ -1256,12 +1399,16 @@ async fn the_lease_is_released_on_every_handled_outcome() {
         s.rate_limit_every = None;
         s.delay_ms = 700;
     });
-    run_step(&state, run, &source, &one_unit()).await.unwrap();
+    run_step(&state, run, Uuid::nil(), &source, &one_unit())
+        .await
+        .unwrap();
     assert_eq!(row_count(&pool, run).await, 100);
     assert!(!leased(&pool, run).await, "saved");
     // A refused page token is cleared, and the lease goes with it.
     mock.set(|s| s.expire_page_tokens = true);
-    run_step(&state, run, &source, &one_unit()).await.unwrap();
+    run_step(&state, run, Uuid::nil(), &source, &one_unit())
+        .await
+        .unwrap();
     assert_eq!(cursor_of(&pool, run).await, None);
     assert!(!leased(&pool, run).await, "expired token");
     cleanup(&pool, &[fx]).await;
@@ -1278,9 +1425,15 @@ async fn the_last_batch_that_ends_after_the_work_limit_makes_the_run_ready() {
     mock.set(|s| s.delay_ms = 600);
     let run = scanning_run(&pool, fx.workspace_id, 10).await;
     // Jira takes longer than the work window: the one batch is the last unit.
-    let result = run_step(&state, run, &mock.source(JiraApi::Cloud), &one_unit())
-        .await
-        .unwrap();
+    let result = run_step(
+        &state,
+        run,
+        Uuid::nil(),
+        &mock.source(JiraApi::Cloud),
+        &one_unit(),
+    )
+    .await
+    .unwrap();
     assert_eq!(result.units, 1);
     assert_eq!(result.status, "ready");
     assert_eq!(run_status(&pool, run).await, "ready");
@@ -1300,9 +1453,15 @@ async fn rows_without_a_source_id_do_not_keep_a_run_scanning() {
         .execute(&pool)
         .await
         .unwrap();
-    let result = run_step(&state, run, &mock.source(JiraApi::Cloud), &limits())
-        .await
-        .unwrap();
+    let result = run_step(
+        &state,
+        run,
+        Uuid::nil(),
+        &mock.source(JiraApi::Cloud),
+        &limits(),
+    )
+    .await
+    .unwrap();
     assert_eq!(result.status, "ready");
     assert_eq!(count_state(&pool, run).await.get("pending"), Some(&3));
     cleanup(&pool, &[fx]).await;
@@ -1341,7 +1500,14 @@ async fn the_first_read_of_the_run_obeys_the_steps_total_deadline() {
     // The only connection is busy for longer than the step may last.
     let busy = starved.acquire().await.unwrap();
     let started = Instant::now();
-    let outcome = run_step(&state, run, &mock.source(JiraApi::Cloud), &short_total()).await;
+    let outcome = run_step(
+        &state,
+        run,
+        Uuid::nil(),
+        &mock.source(JiraApi::Cloud),
+        &short_total(),
+    )
+    .await;
     let took = started.elapsed();
     assert!(outcome.is_err(), "{outcome:?}");
     assert!(took < Duration::from_millis(2500), "took {took:?}");
@@ -1372,7 +1538,16 @@ async fn the_last_read_of_the_run_obeys_the_steps_total_deadline() {
     let started = Instant::now();
     let lane = tokio::spawn({
         let mock = mock.clone();
-        async move { run_step(&state, run, &mock.source(JiraApi::Cloud), &limits).await }
+        async move {
+            run_step(
+                &state,
+                run,
+                Uuid::nil(),
+                &mock.source(JiraApi::Cloud),
+                &limits,
+            )
+            .await
+        }
     });
     first.arrived().await;
     first.release();
@@ -1433,7 +1608,7 @@ async fn only_issue_with_failing_reads(api: JiraApi) {
     let source = mock.source(api);
 
     for step in 1..=8 {
-        let outcome = run_step(&state, run, &source, &spaced()).await;
+        let outcome = run_step(&state, run, Uuid::nil(), &source, &spaced()).await;
         assert!(
             matches!(outcome, Err(AppError::SourceUnavailable)),
             "step {step}: {outcome:?}"
@@ -1491,7 +1666,7 @@ async fn the_issue_is_charged_again_when_the_spacing_has_passed_and_then_fails_w
         .execute(&pool)
         .await
         .unwrap();
-        let outcome = run_step(&state, run, &source, &spaced()).await;
+        let outcome = run_step(&state, run, Uuid::nil(), &source, &spaced()).await;
         assert!(
             matches!(outcome, Err(AppError::SourceUnavailable)),
             "{outcome:?}"
@@ -1506,7 +1681,9 @@ async fn the_issue_is_charged_again_when_the_spacing_has_passed_and_then_fails_w
     .execute(&pool)
     .await
     .unwrap();
-    let result = run_step(&state, run, &source, &spaced()).await.unwrap();
+    let result = run_step(&state, run, Uuid::nil(), &source, &spaced())
+        .await
+        .unwrap();
     assert_eq!(result.status, "ready");
     let (row_state, attempts, reason): (String, i16, Option<String>) =
         sqlx::query_as("SELECT state, attempts, reason FROM import_run_issues WHERE run_id = $1")
@@ -1544,7 +1721,16 @@ async fn a_read_that_fails_after_the_run_was_cancelled_or_taken_over_sends_no_mo
         let held = mock.hold("POST /rest/api/3/issue/bulkfetch");
         let lane = tokio::spawn({
             let (state, mock) = (state.clone(), mock.clone());
-            async move { run_step(&state, run, &mock.source(JiraApi::Cloud), &limits()).await }
+            async move {
+                run_step(
+                    &state,
+                    run,
+                    Uuid::nil(),
+                    &mock.source(JiraApi::Cloud),
+                    &limits(),
+                )
+                .await
+            }
         });
         held.arrived().await;
         if cancelled {
@@ -1573,6 +1759,57 @@ async fn a_read_that_fails_after_the_run_was_cancelled_or_taken_over_sends_no_mo
     cleanup(&pool, &[fx]).await;
 }
 
+#[tokio::test]
+async fn a_refused_login_that_arrives_after_a_cancel_ends_the_step_with_the_status_of_the_run() {
+    let pool = test_pool().await;
+    let state = state_of(&pool);
+    let app = test_router(pool.clone());
+    let fx = fixture(&pool, "Owner").await;
+    // What is held when the run is cancelled: the read of the batch itself, or the read of the
+    // issue that the probe after a failed read uses as its reference.
+    for probe in [false, true] {
+        let mock = Arc::new(MockJira::new(10).await);
+        mock.set(|s| s.fail_ids = [1].into_iter().collect());
+        let run = scanning_run(&pool, fx.workspace_id, 2).await;
+        mark_scanned(&pool, run, 1).await;
+        set_batch_size(&pool, run, 1).await;
+        let reference = issue_id(2);
+        let held = if probe {
+            // The read of issue 1 fails; the probe reads issue 2, which is held.
+            mock.hold_when("POST /rest/api/3/issue/bulkfetch", move |body| {
+                body.contains(&reference)
+            })
+        } else {
+            mock.hold("POST /rest/api/3/issue/bulkfetch")
+        };
+        let lane = tokio::spawn({
+            let (state, mock) = (state.clone(), mock.clone());
+            async move {
+                run_step(
+                    &state,
+                    run,
+                    Uuid::nil(),
+                    &mock.source(JiraApi::Cloud),
+                    &limits(),
+                )
+                .await
+            }
+        });
+        held.arrived().await;
+        cancel(&app, &fx, run).await;
+        // The login is refused from now on: the answer of the held request.
+        mock.set(|s| s.unauthorized_after = Some(0));
+        held.release();
+        let result = lane.await.unwrap();
+        assert!(
+            matches!(&result, Ok(done) if done.status == "cancelled"),
+            "probe {probe}: {result:?}"
+        );
+        assert_eq!(attempts_in_total(&pool, run).await, 0);
+    }
+    cleanup(&pool, &[fx]).await;
+}
+
 // ---- a reference that cannot be read itself ---------------------------------------------------
 
 #[tokio::test]
@@ -1591,14 +1828,14 @@ async fn a_reference_that_cannot_be_read_does_not_keep_another_broken_issue_open
     let source = mock.source(JiraApi::Cloud);
     // Every other probe or so reads issue 399, so a few steps are enough for the first charge.
     for _ in 0..20 {
-        let _ = run_step(&state, run, &source, &limits()).await;
+        let _ = run_step(&state, run, Uuid::nil(), &source, &limits()).await;
         if attempts_in_total(&pool, run).await > 0 {
             break;
         }
     }
     assert_ne!(count_state(&pool, run).await.get("listed"), Some(&398));
     for _ in 0..100 {
-        match run_step(&state, run, &source, &limits()).await {
+        match run_step(&state, run, Uuid::nil(), &source, &limits()).await {
             Ok(result) if result.status == "ready" => break,
             Ok(_) | Err(AppError::SourceUnavailable) => {}
             Err(other) => panic!("{other:?}"),

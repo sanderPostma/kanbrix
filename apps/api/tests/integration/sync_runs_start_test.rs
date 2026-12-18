@@ -2405,6 +2405,36 @@ async fn a_start_that_finds_the_run_locked_answers_preparing_with_a_pool_of_one(
     cleanup(&pool, &[fx]).await;
 }
 
+// ---- a run with nothing to do ----------------------------------------------------------------
+
+#[tokio::test]
+async fn a_start_with_nothing_to_import_finishes_the_run_at_once_and_frees_the_project() {
+    let pool = pool_of_ten().await;
+    let state = state_of(&pool);
+    let fx = fixture(&pool, "Owner").await;
+    let dest = destination(&pool, &fx).await;
+    let done = Row {
+        state: "skipped",
+        ..row("KEY-1", "To Do")
+    };
+    let run = ready_run(&pool, fx.workspace_id, &[done]).await;
+    let StartOutcome::Started(opened) = started(&state, run, fx.user_id, dest.request()).await
+    else {
+        panic!("not started");
+    };
+    // No step came: the start itself saw that nothing is open.
+    assert_eq!(opened.status, "finished");
+    assert_eq!(status_of(&pool, run).await, "finished");
+    // Nothing keeps another run out of the project.
+    let next = ready_run(&pool, fx.workspace_id, &[row("KEY-2", "To Do")]).await;
+    started(&state, next, fx.user_id, dest.request()).await;
+    assert_eq!(status_of(&pool, next).await, "importing");
+    // The same request again changes nothing.
+    let again = started(&state, run, fx.user_id, dest.request()).await;
+    assert!(matches!(again, StartOutcome::Started(run) if run.status == "finished"));
+    cleanup(&pool, &[fx]).await;
+}
+
 // ---- the mapping --------------------------------------------------------------------------------
 
 #[tokio::test]

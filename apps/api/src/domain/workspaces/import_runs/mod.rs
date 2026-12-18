@@ -3,8 +3,11 @@
 //!
 //! The Jira token and the login email exist only in the request that carries
 //! them. Nothing here stores or logs them, and no type that holds the token
-//! derives `Debug`.
+//! derives `Debug`. While a run is open, its issues hold a SHA-256 of the run's
+//! id and the email of the account that read their comments, so that another
+//! account is recognised; it goes when the run ends.
 
+pub mod issues;
 pub mod scan;
 pub mod start;
 pub mod store;
@@ -322,7 +325,7 @@ pub async fn step(
         token.to_string(),
     );
     Ok(Json(
-        run_step(&state, run_id, &source, &StepLimits::default()).await?,
+        run_step(&state, run_id, user.id, &source, &StepLimits::default()).await?,
     ))
 }
 

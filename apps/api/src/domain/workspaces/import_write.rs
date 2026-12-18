@@ -286,6 +286,7 @@ pub async fn import_item(
 /// does remember its new labels, so a caller must not roll back to before such a call and keep
 /// using the cache; it should `ensure` the names of a batch first, outside the savepoints.
 #[doc(hidden)]
+#[derive(Clone)]
 pub struct LabelCache {
     workspace_id: Uuid,
     /// `None` for a cache that was never loaded: it can serve no names.
@@ -317,6 +318,15 @@ impl LabelCache {
             workspace_id,
             known: Some(known),
         })
+    }
+
+    /// A cache that holds exactly these labels (lower-cased name, id) and takes no lock, for a
+    /// transaction whose labels were made before it began (see `create_labels`).
+    pub(crate) fn preloaded(workspace_id: Uuid, known: HashMap<String, Uuid>) -> Self {
+        Self {
+            workspace_id,
+            known: Some(known),
+        }
     }
 
     /// A cache for an import in which no row has a label: it takes no lock and reads nothing.
@@ -363,6 +373,46 @@ impl LabelCache {
         known.extend(created);
         Ok(ids)
     }
+}
+
+/// The longest label name the `labels` table holds, in characters.
+pub(crate) const LABEL_MAX_CHARS: usize = 64;
+
+/// Whether a label name can be stored: not blank, at most 64 characters, no NUL character.
+/// `LabelCache::ensure` trims names, so the length is that of the trimmed name.
+pub(crate) fn label_fits(name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty() && name.chars().count() <= LABEL_MAX_CHARS && !name.contains('\0')
+}
+
+/// Makes the labels of a batch inside the transaction the caller gives, which should be short: it
+/// holds the workspace's label lock until it ends. The caller begins it with whatever guard its
+/// writes need (a run's lane checks that the run is still importing and the rows still its own),
+/// and commits it before the batch is written, so the lock is not held for the whole write.
+/// Names that cannot be stored are left out; an issue that carries one fails by itself when it is
+/// written. The cache that is returned holds the labels of the batch and takes no lock.
+pub(crate) async fn create_labels(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    names: &[&str],
+) -> Result<LabelCache, AppError> {
+    let fitting: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|name| label_fits(name))
+        .collect();
+    if fitting.is_empty() {
+        return Ok(LabelCache::preloaded(workspace_id, HashMap::new()));
+    }
+    let mut cache = LabelCache::load(tx, workspace_id).await?;
+    let ids = cache.ensure(tx, &fitting).await?;
+    // `ensure` answers the ids in the order of the names it was given.
+    let known = fitting
+        .iter()
+        .map(|name| name.trim().to_ascii_lowercase())
+        .zip(ids)
+        .collect();
+    Ok(LabelCache::preloaded(workspace_id, known))
 }
 
 /// Inserts the label, or returns the one that already has this name.

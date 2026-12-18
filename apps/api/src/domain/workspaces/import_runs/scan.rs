@@ -1,4 +1,5 @@
-//! The step: the work of an import run, a little at a time.
+//! The step: the work of an import run, a little at a time. This file holds the loop and the
+//! phases up to the scan; `issues.rs` imports the issues, with the same claims and failure rules.
 //!
 //! A step is a loop of small units. Each unit looks at the run's status afresh,
 //! does one piece of work for that status and saves it before the next begins.
@@ -74,7 +75,7 @@ pub struct StepResult {
 }
 
 /// How one unit ended.
-enum Unit {
+pub(super) enum Unit {
     /// Work was saved.
     Done,
     /// Nothing to save here (a page was discarded, a cursor reset): look at the run again.
@@ -88,13 +89,13 @@ enum Unit {
 }
 
 /// What a Jira error means for the step.
-enum Fault {
+pub(super) enum Fault {
     Credentials,
     RateLimited(u32),
     Failure,
 }
 
-fn classify(error: &JiraFetchError) -> Fault {
+pub(super) fn classify(error: &JiraFetchError) -> Fault {
     match error {
         JiraFetchError::Http(401 | 403, _) => Fault::Credentials,
         JiraFetchError::RateLimited { retry_after_secs } => Fault::RateLimited(
@@ -106,11 +107,14 @@ fn classify(error: &JiraFetchError) -> Fault {
     }
 }
 
-struct Step<'a> {
-    pool: &'a PgPool,
-    run_id: Uuid,
-    jira: &'a JiraSource,
-    limits: &'a StepLimits,
+pub(super) struct Step<'a> {
+    pub(super) pool: &'a PgPool,
+    pub(super) run_id: Uuid,
+    /// The user who calls the step: the importer of the issues when the user who started the
+    /// run is gone.
+    pub(super) caller: Uuid,
+    pub(super) jira: &'a JiraSource,
+    pub(super) limits: &'a StepLimits,
     /// A Jira call that is still running at this time is cut off.
     jira_deadline: Instant,
     units: u32,
@@ -122,18 +126,24 @@ struct Step<'a> {
     /// of reading cannot be told from the issue's own trouble. What the step listed before does
     /// not make this good news.
     unproven: bool,
-    phase: Option<&'static str>,
+    /// A unit failed because the database could not write it, not because of Jira.
+    pub(super) database_failed: bool,
+    pub(super) phase: Option<&'static str>,
 }
 
-/// Does the next pieces of work for a run: lists the project, then scans its
-/// issues. In every other status it does nothing and answers the status.
+/// Does the next pieces of work for a run: lists the project, scans its issues, then imports
+/// them. In every other status it does nothing and answers the status. `caller` is the user who
+/// asks for the step.
 ///
 /// Errors: `SourceCredentials` when Jira refuses the login (the run keeps its
-/// state, a new token continues it) and `SourceUnavailable` when Jira failed and
-/// the step got nowhere.
+/// state, a new token continues it), `SourceUnavailable` when Jira failed and
+/// the step got nowhere, and `Conflict` when the destination cannot take the issues (a mapped
+/// column is gone, or the project was archived): the run keeps its state and goes on once that
+/// is repaired.
 pub async fn run_step(
     state: &AppState,
     run_id: Uuid,
+    caller: Uuid,
     jira: &JiraSource,
     limits: &StepLimits,
 ) -> Result<StepResult, AppError> {
@@ -142,6 +152,7 @@ pub async fn run_step(
     let mut step = Step {
         pool: &state.pool,
         run_id,
+        caller,
         jira,
         limits,
         jira_deadline: started + limits.total.saturating_sub(RESERVE.min(limits.total / 4)),
@@ -149,6 +160,7 @@ pub async fn run_step(
         failures: 0,
         cursor_resets: 0,
         unproven: false,
+        database_failed: false,
         phase: None,
     };
     let mut wait: Option<(u32, &'static str)> = None;
@@ -212,9 +224,14 @@ pub async fn run_step(
     if (step.units == 0 || step.unproven)
         && step.failures > 0
         && wait.is_none()
-        && matches!(status.as_str(), "listing" | "scanning")
+        && matches!(status.as_str(), "listing" | "scanning" | "importing")
     {
-        return Err(AppError::SourceUnavailable);
+        // Jira is not at fault when the database could not write: that is ours to report.
+        return Err(if step.database_failed {
+            AppError::Internal("The issues of the import could not be written".into())
+        } else {
+            AppError::SourceUnavailable
+        });
     }
     Ok(StepResult {
         status,
@@ -241,12 +258,13 @@ impl Step<'_> {
         match run.status.as_str() {
             "listing" => self.list_page().await.map(Some),
             "scanning" => self.scan_batch(&run).await.map(Some),
+            "importing" => self.import_batch(&run).await,
             _ => Ok(None),
         }
     }
 
     /// Runs a Jira call, cut off at the step's deadline.
-    async fn jira_call<T>(
+    pub(super) async fn jira_call<T>(
         &self,
         call: impl Future<Output = Result<T, JiraFetchError>>,
     ) -> Result<T, JiraFetchError> {
@@ -460,10 +478,10 @@ enum Proof {
 }
 
 impl Step<'_> {
-    /// Reads an issue of this run that was scanned before, picked at random, and throws the
-    /// answer away; without one, or when it proves nothing (the issue is gone or
-    /// retriable), asks for the project. Within the step's deadline. Right before each
-    /// request the run must still be scanning and the claim still be this lane's.
+    /// Reads an issue of this run that was scanned before, picked at random, with the fields the
+    /// phase reads, and throws the answer away; without one, or when it proves nothing (the issue
+    /// is gone or retriable), asks for the project. Within the step's deadline. Right before each
+    /// request the run must still be in the phase and the claim still be this lane's.
     async fn prove_jira_works(
         &self,
         phase: Phase,
@@ -478,12 +496,17 @@ impl Step<'_> {
             if !store::claim_is_ours(self.pool, phase, self.run_id, claim).await? {
                 return Ok(Proof::NotOurs);
             }
+            let detail = phase.probe;
+            // Only the scan asks for the sprints.
+            let sprint_field = run
+                .sprint_field
+                .as_deref()
+                .filter(|_| detail == Detail::Scan);
             match self
-                .jira_call(self.jira.fetch(
-                    std::slice::from_ref(&reference),
-                    Detail::Scan,
-                    run.sprint_field.as_deref(),
-                ))
+                .jira_call(
+                    self.jira
+                        .fetch(std::slice::from_ref(&reference), detail, sprint_field),
+                )
                 .await
             {
                 Ok(read) if read.issues.iter().any(|issue| issue.source_id == reference) => {
@@ -504,7 +527,7 @@ impl Step<'_> {
 }
 
 /// Text for a column: Postgres does not store NUL.
-fn clean(text: &str) -> String {
+pub(super) fn clean(text: &str) -> String {
     text.replace('\0', "")
 }
 

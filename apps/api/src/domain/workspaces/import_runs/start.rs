@@ -162,8 +162,10 @@ pub(crate) async fn refuse_while_importing(
     }
 }
 
-/// The same request again on an importing run changes nothing. A different destination or other
-/// options is a conflict; the mapping is changed with `change_mapping`, not by starting again.
+/// The same request again on an importing or a finished run changes nothing: it is the same when
+/// the destination and the options are, whatever mapping and workflow revision it carries. A
+/// different destination or other options is a conflict; the mapping is changed with
+/// `change_mapping`, not by starting again.
 fn same_request(run: &ImportRun, req: &StartRequest) -> Result<(), AppError> {
     if run.project_id == Some(req.target_project_id)
         && run.keep_source_ids == Some(req.keep_source_ids)
@@ -216,6 +218,11 @@ pub async fn start_run(
     match run.status.as_str() {
         "importing" => {
             same_request(&run, &req)?;
+            return Ok(StartOutcome::Started(Box::new(run)));
+        }
+        // A run may finish before its start is repeated (one that had nothing to do is finished by
+        // its start): the same destination and options are answered with the run.
+        "finished" if run.project_id.is_some() && same_request(&run, &req).is_ok() => {
             return Ok(StartOutcome::Started(Box::new(run)));
         }
         "ready" => {}
@@ -359,6 +366,9 @@ async fn plan_in_transaction(
             same_request(&run, req).map_err(refuse)?;
             return Ok(Planned::Opened(Box::new(run)));
         }
+        "finished" if run.project_id.is_some() && same_request(&run, req).is_ok() => {
+            return Ok(Planned::Opened(Box::new(run)));
+        }
         other => return Err(refuse(not_ready(other))),
     }
     if let Some(message) = &run.prepare_error {
@@ -373,6 +383,11 @@ async fn plan_in_transaction(
 
     prepare(&mut tx, &run, user, req, may_manage_sprints).await?;
     tx.commit().await?;
+    // A run that has nothing to import, no sprint, thread or file to do finishes now: it would
+    // otherwise keep other imports out of the project until somebody steps.
+    if let Err(error) = store::finish_run(pool, run_id).await {
+        tracing::error!("Finishing run {run_id} after its start failed: {error:?}");
+    }
     let opened = store::run_by_id(pool, run_id)
         .await
         .map_err(PlanError::Failed)?;

@@ -23,6 +23,7 @@ use crate::domain::workspaces::sync::{
     jira_source_id, normalize_priority, normalize_type, SyncIssueItem,
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -363,6 +364,21 @@ impl JiraSource {
             email: self.email.as_deref(),
             token: &self.token,
         }
+    }
+
+    /// Which account this is, for the rows of one run: a SHA-256 over the run's id and the email in
+    /// lower case. Two logins of one account give the same value, also with another token, and the
+    /// value says nothing outside the run. `None` without an email: a token alone does not say whose
+    /// it is.
+    pub fn reader(&self, run_id: uuid::Uuid) -> Option<String> {
+        let email = self.email.as_deref()?.trim().to_lowercase();
+        if email.is_empty() {
+            return None;
+        }
+        let mut hash = Sha256::new();
+        hash.update(run_id.as_bytes());
+        hash.update(email.as_bytes());
+        Some(hex::encode(hash.finalize()))
     }
 
     /// Sends a request and reads its JSON answer: within the time limit, with
@@ -1020,5 +1036,38 @@ mod tests {
             .collect();
         assert_eq!(restricted, [("1", false), ("2", true), ("3", false)]);
         assert!(list[1].author.is_none() && list[1].body_html.is_none());
+    }
+
+    #[test]
+    fn a_reader_is_the_same_for_one_account_in_one_run_and_never_shows_the_email() {
+        let source = |email: Option<&str>, token: &str| {
+            JiraSource::new(
+                reqwest::Client::new(),
+                "https://example.atlassian.net",
+                JiraApi::Cloud,
+                email.map(str::to_string),
+                token.to_string(),
+            )
+        };
+        let run = uuid::Uuid::from_u128(1);
+        let jane = source(Some("jane@example.test"), "one")
+            .reader(run)
+            .unwrap();
+        assert_eq!(
+            source(Some(" Jane@Example.test"), "two").reader(run),
+            Some(jane.clone())
+        );
+        assert_ne!(
+            source(Some("john@example.test"), "one").reader(run),
+            Some(jane.clone())
+        );
+        assert_ne!(
+            source(Some("jane@example.test"), "one").reader(uuid::Uuid::from_u128(2)),
+            Some(jane.clone())
+        );
+        assert!(jane.len() == 64 && jane.bytes().all(|b| b.is_ascii_hexdigit()));
+        for email in [None, Some(" ")] {
+            assert_eq!(source(email, "one").reader(run), None);
+        }
     }
 }
