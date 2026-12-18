@@ -160,6 +160,7 @@ pub struct IssueFilterQuery {
     pub r#type: Option<String>,
     pub priority: Option<String>,
     pub sprint_id: Option<Uuid>,
+    pub active_sprint: Option<bool>,
     pub label_id: Option<Uuid>,
     #[serde(default, deserialize_with = "deserialize_label_ids")]
     pub label_ids: Option<Vec<Uuid>>,

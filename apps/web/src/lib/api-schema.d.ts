@@ -1626,6 +1626,8 @@ export interface operations {
                 priority?: string;
                 /** @description sprint id */
                 sprint_id?: string;
+                /** @description Only issues in a running sprint */
+                active_sprint?: boolean;
                 /** @description filter by label id */
                 label_id?: string;
                 /** @description comma-separated label ids (issues having ALL specified labels) */

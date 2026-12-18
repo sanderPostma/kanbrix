@@ -46,6 +46,8 @@ A Jira import brings over every sprint its issues were in, including completed o
 - A finished issue without one stays in the last completed sprint it was in. An issue counts as finished when you map its status to a Done column.
 - An unfinished issue that was only in completed sprints goes to the backlog.
 
+The first import that brings sprints sets the **Active sprint** filter on the default board, if one of them is running and the board has no filters yet. The filter follows whichever sprint is running; choose **All sprints** or a single sprint on the board to see more.
+
 Untick **Import sprints** before importing to leave sprints out. Sprints already in the project then stay as they are.
 
 Import again into the same project to update sprints, or to add them to a project imported before Kanbrix read sprints. Jira's sprint names, goals, dates and states then replace those of the imported sprints. When a sprint turns out to be completed in Jira, its unfinished issues go to the backlog, including any you added in Kanbrix. Sprints you created in Kanbrix stay as they are, and an issue only leaves one when Jira has a sprint for it.

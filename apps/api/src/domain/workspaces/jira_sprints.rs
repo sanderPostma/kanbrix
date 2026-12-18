@@ -229,10 +229,14 @@ pub async fn apply(
     if sprints.is_empty() && issues.is_empty() {
         return Ok(SprintImport::default());
     }
-    let enabled: bool = sqlx::query_scalar("SELECT sprint_enabled FROM projects WHERE id = $1")
-        .bind(project_id)
-        .fetch_one(&mut *conn)
-        .await?;
+    let (enabled, imported_before): (bool, bool) = sqlx::query_as(
+        "SELECT sprint_enabled, EXISTS (
+             SELECT 1 FROM sprints s WHERE s.project_id = p.id AND s.external_id IS NOT NULL
+         ) FROM projects p WHERE p.id = $1",
+    )
+    .bind(project_id)
+    .fetch_one(&mut *conn)
+    .await?;
     if !enabled {
         return Ok(SprintImport {
             imported: 0,
@@ -278,6 +282,17 @@ pub async fn apply(
             .await?;
     }
 
+    // Only the first time: whoever clears the filter afterwards wants it gone.
+    let running = by_id.values().any(|s| s.status == SprintStatus::Active);
+    if running && !imported_before {
+        sqlx::query(
+            r#"UPDATE project_boards SET filter_params = '{"sprint":"active"}', updated_at = NOW()
+               WHERE project_id = $1 AND is_default AND filter_params = '{}'"#,
+        )
+        .bind(project_id)
+        .execute(&mut *conn)
+        .await?;
+    }
     Ok(SprintImport {
         imported: by_id.len(),
         skipped: None,

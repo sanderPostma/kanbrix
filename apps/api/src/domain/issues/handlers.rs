@@ -111,7 +111,7 @@ async fn replace_issue_assignees(
     Ok(deduped)
 }
 
-#[utoipa::path(get,path="/api/v1/projects/{project_id}/issues",params(("project_id"=Uuid,Path,description="project id"),("field_id"=Option<String>,Query,description="field id"),("field_value"=Option<String>,Query,description="field value"),("status_id"=Option<Uuid>,Query,description="status id"),("board_id"=Option<Uuid>,Query,description="filter by board id"),("assignee_id"=Option<Uuid>,Query,description="assignee id"),("type"=Option<String>,Query,description="type"),("priority"=Option<String>,Query,description="priority"),("sprint_id"=Option<Uuid>,Query,description="sprint id"),("label_id"=Option<Uuid>,Query,description="filter by label id"),("label_ids"=Option<String>,Query,description="comma-separated label ids (issues having ALL specified labels)"),("search"=Option<String>,Query,description="search"),("limit"=Option<i64>,Query,description="limit"),("offset"=Option<i64>,Query,description="offset"),("unassigned"=Option<bool>,Query,description="unassigned"),("open_only"=Option<bool>,Query,description="Exclude completed issues"),("flagged"=Option<bool>,Query,description="Filter by flagged status"),("recently_updated"=Option<bool>,Query,description="Updated within the last 24 hours"),("due_before"=Option<String>,Query,description="due before")),responses((status=200,body=[IssueResponse])))]
+#[utoipa::path(get,path="/api/v1/projects/{project_id}/issues",params(("project_id"=Uuid,Path,description="project id"),("field_id"=Option<String>,Query,description="field id"),("field_value"=Option<String>,Query,description="field value"),("status_id"=Option<Uuid>,Query,description="status id"),("board_id"=Option<Uuid>,Query,description="filter by board id"),("assignee_id"=Option<Uuid>,Query,description="assignee id"),("type"=Option<String>,Query,description="type"),("priority"=Option<String>,Query,description="priority"),("sprint_id"=Option<Uuid>,Query,description="sprint id"),("active_sprint"=Option<bool>,Query,description="Only issues in a running sprint"),("label_id"=Option<Uuid>,Query,description="filter by label id"),("label_ids"=Option<String>,Query,description="comma-separated label ids (issues having ALL specified labels)"),("search"=Option<String>,Query,description="search"),("limit"=Option<i64>,Query,description="limit"),("offset"=Option<i64>,Query,description="offset"),("unassigned"=Option<bool>,Query,description="unassigned"),("open_only"=Option<bool>,Query,description="Exclude completed issues"),("flagged"=Option<bool>,Query,description="Filter by flagged status"),("recently_updated"=Option<bool>,Query,description="Updated within the last 24 hours"),("due_before"=Option<String>,Query,description="due before")),responses((status=200,body=[IssueResponse])))]
 pub async fn list_project_issues(
     auth_user: AuthenticatedUser,
     Path(project_id): Path<Uuid>,
@@ -235,6 +235,9 @@ pub async fn list_project_issues(
               )
           ))
           AND ($19::boolean IS NULL OR i.flagged = $19)
+          AND (NOT $20::boolean OR EXISTS (
+              SELECT 1 FROM sprints sp WHERE sp.id = i.sprint_id AND sp.status = 'active'
+          ))
         ORDER BY i.position, i.created_at, i.id
         LIMIT $13 OFFSET $14
         "#,
@@ -258,6 +261,7 @@ pub async fn list_project_issues(
     .bind(filters.open_only.unwrap_or(false))
     .bind(filters.board_id)
     .bind(filters.flagged)
+    .bind(filters.active_sprint.unwrap_or(false))
     .fetch_all(&state.pool)
     .await
     .map_err(AppError::DatabaseError)?;
