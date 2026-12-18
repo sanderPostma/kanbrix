@@ -1,5 +1,6 @@
 use super::support::{
-    cleanup, fixture, json_request, test_pool, test_router, wait_until_blocked_by, Fixture,
+    approve_sites, cleanup, fixture, json_request, mark_imported, test_pool, test_router,
+    wait_until_blocked_by, Fixture,
 };
 use axum::http::{Method, StatusCode};
 use chrono::{DateTime, Utc};
@@ -394,28 +395,6 @@ async fn route_requires_manage_integrations() {
 
 const SITE: &str = "https://example.atlassian.net";
 const OTHER_SITE: &str = "https://other.atlassian.net";
-
-async fn approve_sites(pool: &PgPool, fx: &Fixture, sites: &[&str]) {
-    let sites: Vec<String> = sites.iter().map(|site| site.to_string()).collect();
-    sqlx::query(
-        "INSERT INTO integration_settings (workspace_id, jira_allowed_origins) VALUES ($1, $2)",
-    )
-    .bind(fx.workspace_id)
-    .bind(&sites)
-    .execute(pool)
-    .await
-    .unwrap();
-}
-
-async fn mark_imported(pool: &PgPool, fx: &Fixture, key: Option<&str>, source: Option<&str>) {
-    sqlx::query("UPDATE issues SET external_id = $2, external_source = $3 WHERE id = $1")
-        .bind(fx.issue_id)
-        .bind(key)
-        .bind(source)
-        .execute(pool)
-        .await
-        .unwrap();
-}
 
 async fn copy_comments_is_refused(pool: &PgPool, fx: &Fixture) {
     let app = test_router(pool.clone());

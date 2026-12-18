@@ -219,6 +219,29 @@ pub async fn cleanup(pool: &PgPool, fixtures: &[Fixture]) {
     }
 }
 
+/// Approves Jira sites (origins) for the fixture's workspace.
+pub async fn approve_sites(pool: &PgPool, fx: &Fixture, sites: &[&str]) {
+    let sites: Vec<String> = sites.iter().map(|site| site.to_string()).collect();
+    sqlx::query(
+        "INSERT INTO integration_settings (workspace_id, jira_allowed_origins) VALUES ($1, $2)",
+    )
+    .bind(fx.workspace_id)
+    .bind(&sites)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+pub async fn mark_imported(pool: &PgPool, fx: &Fixture, key: Option<&str>, source: Option<&str>) {
+    sqlx::query("UPDATE issues SET external_id = $2, external_source = $3 WHERE id = $1")
+        .bind(fx.issue_id)
+        .bind(key)
+        .bind(source)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
 /// Fails unless `backend` (the value of `STORAGE_BACKEND`) selects local storage.
 pub fn require_local_storage(backend: Option<&str>) -> Result<(), String> {
     match backend.map(str::trim) {
@@ -257,6 +280,26 @@ impl ScratchStorage {
             previous,
             _guard: guard,
         }
+    }
+}
+
+impl ScratchStorage {
+    /// How many files the scratch storage holds right now.
+    pub fn file_count(&self) -> usize {
+        fn count(dir: &std::path::Path) -> usize {
+            std::fs::read_dir(dir)
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .map(|entry| match entry.path() {
+                            path if path.is_dir() => count(&path),
+                            _ => 1,
+                        })
+                        .sum()
+                })
+                .unwrap_or(0)
+        }
+        count(&self.root)
     }
 }
 

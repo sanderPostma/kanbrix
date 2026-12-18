@@ -314,6 +314,41 @@ pub(crate) async fn jira_client_for_url(
     Ok((jira_base(&url), client))
 }
 
+/// Timeouts for downloading attachments, which can be large.
+#[derive(Clone, Copy)]
+pub(crate) struct DownloadTimeouts {
+    pub connect: Duration,
+    /// Longest silence between two chunks.
+    pub idle: Duration,
+    pub total: Duration,
+}
+
+impl Default for DownloadTimeouts {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(10),
+            idle: Duration::from_secs(30),
+            total: Duration::from_secs(600),
+        }
+    }
+}
+
+pub(crate) fn download_client_builder(timeouts: DownloadTimeouts) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(timeouts.connect)
+        .read_timeout(timeouts.idle)
+        .timeout(timeouts.total)
+        .user_agent("Kanbrix-Sync/1.0")
+}
+
+/// Like `pinned_jira_client`, with timeouts that suit large downloads: a short
+/// connect and idle limit, and a generous total.
+pub(crate) async fn pinned_jira_download_client(
+    url: &reqwest::Url,
+) -> Result<reqwest::Client, AppError> {
+    pin_public_destination(url, download_client_builder(DownloadTimeouts::default())).await
+}
+
 async fn preview_jira_with_client(
     client: &reqwest::Client,
     base: &str,

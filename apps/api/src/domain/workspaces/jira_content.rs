@@ -125,9 +125,12 @@ pub struct JiraComment {
     pub restricted: bool,
 }
 
+/// Public so integration tests can simulate download failures.
 #[derive(Debug)]
-pub(crate) enum JiraFetchError {
-    RateLimited { retry_after_secs: Option<u64> },
+pub enum JiraFetchError {
+    RateLimited {
+        retry_after_secs: Option<u64>,
+    },
     Http(u16, String),
     Network(String),
     Timeout,
@@ -135,6 +138,8 @@ pub(crate) enum JiraFetchError {
     CommentTooLarge,
     TextTooLarge,
     Incomplete,
+    /// The issue answers under another key than the one it was imported under.
+    IssueMoved,
 }
 
 impl From<JiraFetchError> for AppError {
@@ -164,6 +169,9 @@ impl From<JiraFetchError> for AppError {
             JiraFetchError::TextTooLarge => AppError::BadRequest(
                 "The comments of this issue contain more text than Kanbrix copies; none of its comments were copied".into(),
             ),
+            JiraFetchError::IssueMoved => AppError::BadRequest(
+                "This issue was moved or renamed in Jira after it was imported; fetch the preview and import it again".into(),
+            ),
             JiraFetchError::Incomplete => AppError::BadRequest(
                 "Jira did not return all comments of this issue (it repeated comments or returned fewer than it reported); none of its comments were copied. Run the import again".into(),
             ),
@@ -172,13 +180,22 @@ impl From<JiraFetchError> for AppError {
 }
 
 /// Starts a GET request to Jira with authentication and `Accept: application/json`.
-/// Callers can override the `Accept` header on the returned builder.
 pub(crate) fn jira_get(
     client: &reqwest::Client,
     url: &str,
     auth: &JiraAuth,
 ) -> reqwest::RequestBuilder {
-    let builder = client.get(url).header("Accept", "application/json");
+    jira_get_accepting(client, url, auth, "application/json")
+}
+
+/// Like `jira_get`, with a different single `Accept` header.
+pub(crate) fn jira_get_accepting(
+    client: &reqwest::Client,
+    url: &str,
+    auth: &JiraAuth,
+    accept: &str,
+) -> reqwest::RequestBuilder {
+    let builder = client.get(url).header("Accept", accept);
     match auth.email.map(str::trim).filter(|s| !s.is_empty()) {
         Some(mail) => builder.basic_auth(mail, Some(auth.token)),
         None => builder.bearer_auth(auth.token),
@@ -316,14 +333,13 @@ pub(crate) fn ensure_imported_from(
     }
 }
 
-/// Imports the Jira comments of one issue that was imported earlier.
-pub async fn import_comments(
-    user: AuthenticatedUser,
-    State(state): State<AppState>,
-    Path(ws): Path<Uuid>,
-    Json(req): Json<ImportJiraContentRequest>,
-) -> Result<Json<CommentCounts>, AppError> {
-    let role = verify_workspace_membership(&state.pool, ws, user.id).await?;
+/// The caller must administer the workspace and may manage integrations.
+pub(crate) async fn require_integration_admin(
+    state: &AppState,
+    ws: Uuid,
+    user_id: Uuid,
+) -> Result<(), AppError> {
+    let role = verify_workspace_membership(&state.pool, ws, user_id).await?;
     if !role.can_manage_workspace() {
         return Err(AppError::Forbidden("Administrator access required".into()));
     }
@@ -333,7 +349,17 @@ pub async fn import_comments(
         role.to_str(),
         "manage_integrations",
     )
-    .await?;
+    .await
+}
+
+/// Imports the Jira comments of one issue that was imported earlier.
+pub async fn import_comments(
+    user: AuthenticatedUser,
+    State(state): State<AppState>,
+    Path(ws): Path<Uuid>,
+    Json(req): Json<ImportJiraContentRequest>,
+) -> Result<Json<CommentCounts>, AppError> {
+    require_integration_admin(&state, ws, user.id).await?;
 
     let token = req.token.trim();
     let issue_key = req.issue_key.trim();
@@ -691,7 +717,7 @@ pub(crate) async fn fetch_comments_with_limits(
     }
 }
 
-fn transport_error(err: reqwest::Error) -> JiraFetchError {
+pub(crate) fn transport_error(err: reqwest::Error) -> JiraFetchError {
     if err.is_timeout() {
         JiraFetchError::Timeout
     } else {
@@ -699,7 +725,7 @@ fn transport_error(err: reqwest::Error) -> JiraFetchError {
     }
 }
 
-fn retry_after(response: &reqwest::Response) -> Option<u64> {
+pub(crate) fn retry_after(response: &reqwest::Response) -> Option<u64> {
     response
         .headers()
         .get(reqwest::header::RETRY_AFTER)
@@ -709,7 +735,7 @@ fn retry_after(response: &reqwest::Response) -> Option<u64> {
 
 /// Reads a response body up to `cap` bytes, also without a `Content-Length`.
 /// `None` when it is larger; the rest is not read.
-async fn read_capped(
+pub(crate) async fn read_capped(
     mut response: reqwest::Response,
     cap: usize,
 ) -> Result<Option<Vec<u8>>, JiraFetchError> {
