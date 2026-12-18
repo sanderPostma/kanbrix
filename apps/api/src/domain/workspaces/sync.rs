@@ -249,10 +249,12 @@ fn jira_request_origin(input: &str) -> Option<String> {
     Some(url.origin().ascii_serialization())
 }
 
-async fn jira_client_for_url(
+/// Checks a Jira base URL and that its origin is approved for the workspace,
+/// without any network access.
+pub(crate) fn approved_jira_url(
     base_url: Option<&str>,
     allowed_origins: &[String],
-) -> Result<(String, reqwest::Client), AppError> {
+) -> Result<reqwest::Url, AppError> {
     let url = base_url
         .map(str::trim)
         .and_then(|value| reqwest::Url::parse(value).ok())
@@ -276,14 +278,32 @@ async fn jira_client_for_url(
             "Jira destination is not approved for this workspace".into(),
         ));
     }
-    let client = pin_public_destination(
-        &url,
+    Ok(url)
+}
+
+/// The base URL as stored in an import's `source_id` and used for requests.
+pub(crate) fn jira_base(url: &reqwest::Url) -> String {
+    url.as_str().trim_end_matches('/').to_owned()
+}
+
+/// Builds the HTTP client for an approved Jira URL, pinned to a public address.
+pub(crate) async fn pinned_jira_client(url: &reqwest::Url) -> Result<reqwest::Client, AppError> {
+    pin_public_destination(
+        url,
         reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .user_agent("Kanbrix-Sync/1.0"),
     )
-    .await?;
-    Ok((url.as_str().trim_end_matches('/').to_owned(), client))
+    .await
+}
+
+pub(crate) async fn jira_client_for_url(
+    base_url: Option<&str>,
+    allowed_origins: &[String],
+) -> Result<(String, reqwest::Client), AppError> {
+    let url = approved_jira_url(base_url, allowed_origins)?;
+    let client = pinned_jira_client(&url).await?;
+    Ok((jira_base(&url), client))
 }
 
 async fn preview_jira_with_client(
@@ -2949,6 +2969,31 @@ mod sync_tests {
         )
         .await
         .is_err());
+    }
+
+    #[test]
+    fn approved_jira_url_checks_the_url_and_origin_without_network_access() {
+        let approved = ["https://jira.example.test".to_string()];
+        let url = approved_jira_url(Some(" https://JIRA.example.test/ "), &approved).unwrap();
+        assert_eq!(jira_base(&url), "https://jira.example.test");
+        let url = approved_jira_url(Some("https://jira.example.test/jira/"), &approved).unwrap();
+        assert_eq!(jira_base(&url), "https://jira.example.test/jira");
+        assert!(matches!(
+            approved_jira_url(Some("https://other.example.test"), &approved),
+            Err(AppError::Forbidden(_))
+        ));
+        for bad in [
+            None,
+            Some("http://jira.example.test"),
+            Some("https://user:pass@jira.example.test"),
+            Some("https://jira.example.test/?q=1"),
+            Some("not a url"),
+        ] {
+            assert!(matches!(
+                approved_jira_url(bad, &approved),
+                Err(AppError::BadRequest(_))
+            ));
+        }
     }
 
     #[tokio::test]
