@@ -2,6 +2,9 @@ use crate::common::auth::{verify_workspace_membership, AuthenticatedUser};
 use crate::common::error::AppError;
 use crate::common::outbound::pin_public_destination;
 use crate::common::state::AppState;
+use crate::domain::workspaces::import_numbers::IssueNumbers;
+use crate::domain::workspaces::import_people::{self, PersonMatch, SourcePerson};
+use crate::domain::workspaces::jira_content::{jira_get, JiraAuth};
 use axum::{
     extract::{Path, State},
     http::HeaderMap,
@@ -9,7 +12,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -34,6 +37,26 @@ pub struct SyncIssueItem {
     pub status: String,
     #[serde(default)]
     pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reporter: Option<SourcePerson>,
+    /// Three states: field absent = unknown (leave assignees alone), `null` =
+    /// unassigned in the source, a person = match it to a member.
+    #[serde(
+        default,
+        deserialize_with = "present_or_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub assignee: Option<Option<SourcePerson>>,
+}
+
+/// Keeps an explicit `null` apart from a missing field: with `default`, a
+/// missing field gives `None` and anything present, `null` included, `Some`.
+fn present_or_null<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Serialize)]
@@ -45,6 +68,12 @@ pub struct SyncPreviewResponse {
     pub description: Option<String>,
     pub statuses: Vec<String>,
     pub issues: Vec<SyncIssueItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub people: Vec<PersonMatch>,
+    /// True when Kanbrix can copy issue content (comments) from the source after
+    /// the import: only a Jira Cloud preview (REST API v3). Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub content_copy: bool,
 }
 
 #[derive(Deserialize)]
@@ -144,7 +173,7 @@ pub async fn preview(
     }
 
     let client = http_client()?;
-    let result = match req.provider.trim().to_ascii_lowercase().as_str() {
+    let mut result = match req.provider.trim().to_ascii_lowercase().as_str() {
         "jira" => {
             let allowed_origins: Vec<String> = sqlx::query_scalar(
                 "SELECT jira_allowed_origins FROM integration_settings WHERE workspace_id = $1",
@@ -172,30 +201,16 @@ pub async fn preview(
         }
     };
 
-    Ok(Json(result))
-}
+    if result.provider == "jira" && !result.people.is_empty() {
+        let members = import_people::workspace_members(&state.pool, ws).await?;
+        result.people = result
+            .people
+            .iter()
+            .map(|matched| import_people::resolve(&matched.person, &members))
+            .collect();
+    }
 
-fn jira_description(value: &Value) -> Option<String> {
-    if let Some(text) = value.as_str() {
-        return Some(text.to_owned());
-    }
-    if let Some(text) = value.get("text").and_then(Value::as_str) {
-        return Some(text.to_owned());
-    }
-    if value.get("type").and_then(Value::as_str) == Some("hardBreak") {
-        return Some("\n".into());
-    }
-    let parts: Vec<_> = value
-        .get("content")?
-        .as_array()?
-        .iter()
-        .filter_map(jira_description)
-        .collect();
-    let separator = match value.get("type").and_then(Value::as_str) {
-        Some("paragraph" | "heading") => "",
-        _ => "\n",
-    };
-    Some(parts.join(separator))
+    Ok(Json(result))
 }
 
 async fn preview_jira(
@@ -238,10 +253,12 @@ fn jira_request_origin(input: &str) -> Option<String> {
     Some(url.origin().ascii_serialization())
 }
 
-async fn jira_client_for_url(
+/// Checks a Jira base URL and that its origin is approved for the workspace,
+/// without any network access.
+pub(crate) fn approved_jira_url(
     base_url: Option<&str>,
     allowed_origins: &[String],
-) -> Result<(String, reqwest::Client), AppError> {
+) -> Result<reqwest::Url, AppError> {
     let url = base_url
         .map(str::trim)
         .and_then(|value| reqwest::Url::parse(value).ok())
@@ -265,14 +282,32 @@ async fn jira_client_for_url(
             "Jira destination is not approved for this workspace".into(),
         ));
     }
-    let client = pin_public_destination(
-        &url,
+    Ok(url)
+}
+
+/// The base URL as stored in an import's `source_id` and used for requests.
+pub(crate) fn jira_base(url: &reqwest::Url) -> String {
+    url.as_str().trim_end_matches('/').to_owned()
+}
+
+/// Builds the HTTP client for an approved Jira URL, pinned to a public address.
+pub(crate) async fn pinned_jira_client(url: &reqwest::Url) -> Result<reqwest::Client, AppError> {
+    pin_public_destination(
+        url,
         reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .user_agent("Kanbrix-Sync/1.0"),
     )
-    .await?;
-    Ok((url.as_str().trim_end_matches('/').to_owned(), client))
+    .await
+}
+
+pub(crate) async fn jira_client_for_url(
+    base_url: Option<&str>,
+    allowed_origins: &[String],
+) -> Result<(String, reqwest::Client), AppError> {
+    let url = approved_jira_url(base_url, allowed_origins)?;
+    let client = pinned_jira_client(&url).await?;
+    Ok((jira_base(&url), client))
 }
 
 async fn preview_jira_with_client(
@@ -282,27 +317,28 @@ async fn preview_jira_with_client(
     token: &str,
     project_key: &str,
 ) -> Result<SyncPreviewResponse, AppError> {
-    let apply_auth = |builder: reqwest::RequestBuilder| -> reqwest::RequestBuilder {
-        let builder = builder.header("Accept", "application/json");
-        if let Some(mail) = email.map(str::trim).filter(|s| !s.is_empty()) {
-            builder.basic_auth(mail, Some(token))
-        } else {
-            builder.bearer_auth(token)
-        }
-    };
+    let auth = JiraAuth { email, token };
 
     let mut api_ver = "3";
-    let mut proj_resp = apply_auth(client.get(format!("{base}/rest/api/3/project/{project_key}")))
-        .send()
-        .await
-        .map_err(|e| AppError::BadRequest(format!("Could not reach Jira: {e}")))?;
+    let mut proj_resp = jira_get(
+        client,
+        &format!("{base}/rest/api/3/project/{project_key}"),
+        &auth,
+    )
+    .send()
+    .await
+    .map_err(|e| AppError::BadRequest(format!("Could not reach Jira: {e}")))?;
 
     if proj_resp.status() == reqwest::StatusCode::NOT_FOUND {
         api_ver = "2";
-        proj_resp = apply_auth(client.get(format!("{base}/rest/api/2/project/{project_key}")))
-            .send()
-            .await
-            .map_err(|e| AppError::BadRequest(format!("Could not reach Jira: {e}")))?;
+        proj_resp = jira_get(
+            client,
+            &format!("{base}/rest/api/2/project/{project_key}"),
+            &auth,
+        )
+        .send()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("Could not reach Jira: {e}")))?;
     }
 
     if !proj_resp.status().is_success() {
@@ -342,6 +378,8 @@ async fn preview_jira_with_client(
     };
     let mut statuses = BTreeSet::new();
     let mut issues = Vec::new();
+    let mut people: Vec<SourcePerson> = Vec::new();
+    let mut seen_people: HashSet<String> = HashSet::new();
     let mut next_page_token: Option<String> = None;
     let mut start_at: usize = 0;
 
@@ -357,7 +395,8 @@ async fn preview_jira_with_client(
             ("maxResults", "100".into()),
             (
                 "fields",
-                "summary,description,issuetype,priority,status,labels".into(),
+                "summary,description,issuetype,priority,status,labels,reporter,assignee,comment"
+                    .into(),
             ),
         ];
         if api_ver == "3" {
@@ -368,7 +407,8 @@ async fn preview_jira_with_client(
             params.push(("startAt", start_at.to_string()));
         }
 
-        let search_resp = apply_auth(client.get(&search_url).query(&params))
+        let search_resp = jira_get(client, &search_url, &auth)
+            .query(&params)
             .send()
             .await
             .map_err(|e| AppError::BadRequest(format!("Could not query Jira issues: {e}")))?;
@@ -409,7 +449,9 @@ async fn preview_jira_with_client(
                 .and_then(Value::as_str)
                 .unwrap_or("Untitled issue")
                 .to_string();
-            let description = fields.get("description").and_then(jira_description);
+            let description = fields
+                .get("description")
+                .and_then(super::jira_adf::adf_to_html);
             let status = fields
                 .pointer("/status/name")
                 .and_then(Value::as_str)
@@ -437,6 +479,30 @@ async fn preview_jira_with_client(
                         .collect()
                 })
                 .unwrap_or_default();
+            let reporter = fields.get("reporter").and_then(import_people::jira_person);
+            // `null` is "unassigned"; a missing field or an unreadable user
+            // object stays unknown so an import never clears an assignee on a guess.
+            let assignee = match fields.get("assignee") {
+                Some(Value::Null) => Some(None),
+                Some(value) => import_people::jira_person(value).map(Some),
+                None => None,
+            };
+            let comment_authors = fields
+                .pointer("/comment/comments")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|comment| comment.get("author").and_then(import_people::jira_person));
+            for person in reporter
+                .iter()
+                .chain(assignee.iter().flatten())
+                .cloned()
+                .chain(comment_authors)
+            {
+                if seen_people.insert(person.account_id.clone()) {
+                    people.push(person);
+                }
+            }
             statuses.insert(status.clone());
             issues.push(SyncIssueItem {
                 external_id: key,
@@ -446,6 +512,8 @@ async fn preview_jira_with_client(
                 priority,
                 status,
                 labels,
+                reporter,
+                assignee,
             });
         }
 
@@ -502,6 +570,13 @@ async fn preview_jira_with_client(
             .map(str::to_string),
         statuses: statuses.into_iter().collect(),
         issues,
+        // Unmatched here; `preview` resolves them against the workspace members.
+        people: people
+            .iter()
+            .map(|person| import_people::resolve(person, &[]))
+            .collect(),
+        // Comments are copied through the Cloud (v3) API only.
+        content_copy: api_ver == "3",
     })
 }
 
@@ -669,6 +744,8 @@ async fn preview_forgejo(
                 priority,
                 status,
                 labels,
+                reporter: None,
+                assignee: None,
             });
         }
 
@@ -693,6 +770,8 @@ async fn preview_forgejo(
             .map(str::to_string),
         statuses: statuses.into_iter().collect(),
         issues,
+        people: Vec::new(),
+        content_copy: false,
     })
 }
 
@@ -824,6 +903,8 @@ async fn preview_github_with_client(
                 priority: "medium".into(),
                 status,
                 labels,
+                reporter: None,
+                assignee: None,
             });
         }
         if !has_next {
@@ -852,6 +933,8 @@ async fn preview_github_with_client(
             .map(str::to_string),
         statuses: statuses.into_iter().collect(),
         issues,
+        people: Vec::new(),
+        content_copy: false,
     })
 }
 
@@ -1002,6 +1085,8 @@ async fn preview_linear_with_client(
                 priority,
                 status,
                 labels,
+                reporter: None,
+                assignee: None,
             });
         }
         let has_next = team
@@ -1029,6 +1114,8 @@ async fn preview_linear_with_client(
                     .map(str::to_string),
                 statuses: statuses.into_iter().collect(),
                 issues,
+                people: Vec::new(),
+                content_copy: false,
             });
         }
         let cursor = team
@@ -1082,9 +1169,21 @@ pub async fn import_project(
         ));
     }
 
+    // Members are read before the transaction opens so one import never holds
+    // two pool connections, and only when an item carries a person.
+    let needs_members = req
+        .issues
+        .iter()
+        .any(|item| item.reporter.is_some() || matches!(item.assignee, Some(Some(_))));
+    let members = if needs_members {
+        import_people::workspace_members(&state.pool, ws).await?
+    } else {
+        Vec::new()
+    };
+
     let mut tx = state.pool.begin().await.map_err(AppError::DatabaseError)?;
 
-    let (project_id, final_key, mut issue_counter): (Uuid, String, i32) = if let Some(pid) =
+    let (project_id, final_key, issue_counter): (Uuid, String, i32) = if let Some(pid) =
         req.target_project_id
     {
         let (id, key, counter, revision, archived) = sqlx::query_as::<_, (Uuid, String, i32, i64, bool)>(
@@ -1205,6 +1304,21 @@ pub async fn import_project(
         .map(|(id, name)| (name.to_ascii_lowercase(), id))
         .collect();
 
+    let taken_numbers: HashSet<i32> =
+        sqlx::query_scalar::<_, i32>("SELECT issue_number FROM issues WHERE project_id = $1")
+            .bind(project_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(AppError::DatabaseError)?
+            .into_iter()
+            .collect();
+    let mut issue_numbers = IssueNumbers::new(
+        &final_key,
+        taken_numbers,
+        issue_counter,
+        req.issues.iter().map(|item| item.external_id.as_str()),
+    );
+
     let mut imported_count = 0usize;
     let mut updated_count = 0usize;
     let mut unknown_source_count = 0usize;
@@ -1258,50 +1372,106 @@ pub async fn import_project(
         }
         let existing_id = existing.map(|(id, _)| id);
 
+        // People are resolved here, never taken from the client. A reporter
+        // that is absent or null leaves the reporter alone; the assignee is
+        // only rewritten when the item says something about it (a person, or
+        // an explicit null for unassigned).
+        let reporter = item
+            .reporter
+            .as_ref()
+            .map(|person| import_people::resolve(person, &members));
+        let assignee_known = item.assignee.is_some();
+        let assignee = item
+            .assignee
+            .as_ref()
+            .and_then(Option::as_ref)
+            .map(|person| import_people::resolve(person, &members));
+        let reporter_id = reporter.as_ref().and_then(|m| m.user_id);
+        let assignee_id = assignee.as_ref().and_then(|m| m.user_id);
+        let description = match reporter
+            .as_ref()
+            .filter(|m| m.user_id.is_none() && !m.person.display_name.trim().is_empty())
+        {
+            Some(unmatched) => Some(import_people::with_reporter_note(
+                "Originally reported by",
+                unmatched.person.display_name.trim(),
+                item.description.as_deref(),
+            )),
+            None => item.description.clone(),
+        };
+
         let issue_id = if let Some(eid) = existing_id {
             updated_count += 1;
             sqlx::query(
                 r#"
                 UPDATE issues
-                SET title = $1, description = $2, type = $3, priority = $4, status_id = $5, updated_at = NOW()
+                SET title = $1, description = $2, type = $3, priority = $4, status_id = $5,
+                    reporter_id = CASE WHEN $7 THEN COALESCE($8, $10) ELSE reporter_id END,
+                    assignee_id = CASE WHEN $9 THEN $11 ELSE assignee_id END,
+                    updated_at = NOW()
                 WHERE id = $6
                 "#,
             )
             .bind(title)
-            .bind(&item.description)
+            .bind(&description)
             .bind(&norm_type)
             .bind(&norm_prio)
             .bind(status_id)
             .bind(eid)
+            .bind(item.reporter.is_some())
+            .bind(reporter_id)
+            .bind(assignee_known)
+            .bind(user.id)
+            .bind(assignee_id)
             .execute(&mut *tx)
             .await
             .map_err(AppError::DatabaseError)?;
             eid
         } else {
-            issue_counter += 1;
+            let issue_number = issue_numbers.assign(ext_opt);
             let position = ((idx as f64) + 1.0) * 1000.0;
             sqlx::query_scalar::<_, Uuid>(
                 r#"
-                INSERT INTO issues (project_id, issue_number, title, description, type, priority, status_id, position, reporter_id, external_id, external_source)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                INSERT INTO issues (project_id, issue_number, title, description, type, priority, status_id, position, reporter_id, external_id, external_source, assignee_id)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
                 RETURNING id
                 "#,
             )
             .bind(project_id)
-            .bind(issue_counter)
+            .bind(issue_number)
             .bind(title)
-            .bind(&item.description)
+            .bind(&description)
             .bind(&norm_type)
             .bind(&norm_prio)
             .bind(status_id)
             .bind(position)
-            .bind(user.id)
+            .bind(reporter_id.unwrap_or(user.id))
             .bind(ext_opt)
             .bind(source_id.filter(|_| ext_opt.is_some()))
+            .bind(assignee_id)
             .fetch_one(&mut *tx)
             .await
             .map_err(AppError::DatabaseError)?
         };
+
+        if assignee_known {
+            // issue_assignees is the primary source; assignee_id mirrors it.
+            sqlx::query("DELETE FROM issue_assignees WHERE issue_id = $1")
+                .bind(issue_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(AppError::DatabaseError)?;
+            if let Some(assignee) = assignee_id {
+                sqlx::query(
+                    "INSERT INTO issue_assignees (issue_id, user_id, position) VALUES ($1, $2, 0)",
+                )
+                .bind(issue_id)
+                .bind(assignee)
+                .execute(&mut *tx)
+                .await
+                .map_err(AppError::DatabaseError)?;
+            }
+        }
 
         let mut attached_ids = Vec::new();
         for raw_label in &item.labels {
@@ -1346,7 +1516,7 @@ pub async fn import_project(
     }
 
     sqlx::query("UPDATE projects SET issue_counter = $1 WHERE id = $2")
-        .bind(issue_counter)
+        .bind(issue_numbers.counter())
         .bind(project_id)
         .execute(&mut *tx)
         .await
@@ -1409,6 +1579,8 @@ pub async fn seed_demo(
             priority: "high".into(),
             status: "Done".into(),
             labels: vec!["backend".into(), "devops".into()],
+            reporter: None,
+            assignee: None,
         },
         SyncIssueItem {
             external_id: "DEMO-2".into(),
@@ -1418,6 +1590,8 @@ pub async fn seed_demo(
             priority: "medium".into(),
             status: "Done".into(),
             labels: vec!["frontend".into()],
+            reporter: None,
+            assignee: None,
         },
         SyncIssueItem {
             external_id: "DEMO-3".into(),
@@ -1427,6 +1601,8 @@ pub async fn seed_demo(
             priority: "medium".into(),
             status: "In Review".into(),
             labels: vec!["frontend".into(), "design".into()],
+            reporter: None,
+            assignee: None,
         },
         SyncIssueItem {
             external_id: "DEMO-4".into(),
@@ -1436,6 +1612,8 @@ pub async fn seed_demo(
             priority: "urgent".into(),
             status: "In Review".into(),
             labels: vec!["backend".into(), "security".into()],
+            reporter: None,
+            assignee: None,
         },
         SyncIssueItem {
             external_id: "DEMO-5".into(),
@@ -1445,6 +1623,8 @@ pub async fn seed_demo(
             priority: "critical".into(),
             status: "In Progress".into(),
             labels: vec!["backend".into()],
+            reporter: None,
+            assignee: None,
         },
         SyncIssueItem {
             external_id: "DEMO-6".into(),
@@ -1454,6 +1634,8 @@ pub async fn seed_demo(
             priority: "high".into(),
             status: "In Progress".into(),
             labels: vec!["frontend".into(), "design".into()],
+            reporter: None,
+            assignee: None,
         },
         SyncIssueItem {
             external_id: "DEMO-7".into(),
@@ -1463,6 +1645,8 @@ pub async fn seed_demo(
             priority: "high".into(),
             status: "Todo".into(),
             labels: vec!["devops".into(), "backend".into()],
+            reporter: None,
+            assignee: None,
         },
         SyncIssueItem {
             external_id: "DEMO-8".into(),
@@ -1472,6 +1656,8 @@ pub async fn seed_demo(
             priority: "medium".into(),
             status: "Todo".into(),
             labels: vec!["devops".into()],
+            reporter: None,
+            assignee: None,
         },
         SyncIssueItem {
             external_id: "DEMO-9".into(),
@@ -1481,6 +1667,8 @@ pub async fn seed_demo(
             priority: "medium".into(),
             status: "Backlog".into(),
             labels: vec!["backend".into(), "security".into()],
+            reporter: None,
+            assignee: None,
         },
         SyncIssueItem {
             external_id: "DEMO-10".into(),
@@ -1490,6 +1678,8 @@ pub async fn seed_demo(
             priority: "low".into(),
             status: "Backlog".into(),
             labels: vec!["backend".into(), "frontend".into()],
+            reporter: None,
+            assignee: None,
         },
     ];
 
@@ -2619,6 +2809,7 @@ pub async fn git_webhook(
     tx.commit().await?;
     Ok(Json(json!({ "linked_issues": linked })))
 }
+
 #[cfg(test)]
 mod sync_tests {
     use super::*;
@@ -2713,6 +2904,8 @@ mod sync_tests {
             priority: "medium".into(),
             status: "Todo".into(),
             labels: vec![],
+            reporter: None,
+            assignee: None,
         }];
         let mut mapping = ImportStatusMapping {
             workflow_revision: 0,
@@ -2785,6 +2978,31 @@ mod sync_tests {
         )
         .await
         .is_err());
+    }
+
+    #[test]
+    fn approved_jira_url_checks_the_url_and_origin_without_network_access() {
+        let approved = ["https://jira.example.test".to_string()];
+        let url = approved_jira_url(Some(" https://JIRA.example.test/ "), &approved).unwrap();
+        assert_eq!(jira_base(&url), "https://jira.example.test");
+        let url = approved_jira_url(Some("https://jira.example.test/jira/"), &approved).unwrap();
+        assert_eq!(jira_base(&url), "https://jira.example.test/jira");
+        assert!(matches!(
+            approved_jira_url(Some("https://other.example.test"), &approved),
+            Err(AppError::Forbidden(_))
+        ));
+        for bad in [
+            None,
+            Some("http://jira.example.test"),
+            Some("https://user:pass@jira.example.test"),
+            Some("https://jira.example.test/?q=1"),
+            Some("not a url"),
+        ] {
+            assert!(matches!(
+                approved_jira_url(bad, &approved),
+                Err(AppError::BadRequest(_))
+            ));
+        }
     }
 
     #[tokio::test]
@@ -2889,6 +3107,193 @@ mod sync_tests {
         server.abort();
         assert_eq!(result.issues.len(), 600);
         assert_eq!(result.issues[599].external_id, "SRC-600");
-        assert_eq!(result.issues[599].description.as_deref(), Some("Details"));
+        assert_eq!(
+            result.issues[599].description.as_deref(),
+            Some("<p>Details</p>")
+        );
+    }
+
+    async fn serve_jira(app: Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, server)
+    }
+
+    #[tokio::test]
+    async fn cloud_preview_can_copy_content_and_says_so() {
+        let app = Router::new()
+            .route(
+                "/rest/api/3/project/SRC",
+                get(|| async { Json(json!({"name":"Pilot", "key":"SRC"})) }),
+            )
+            .route(
+                "/rest/api/3/search/jql",
+                get(|| async { Json(json!({"issues": [{"key": "SRC-1", "fields": {}}]})) }),
+            );
+        let (base, server) = serve_jira(app).await;
+        let result =
+            preview_jira_with_client(&reqwest::Client::new(), &base, None, "fixture", "SRC")
+                .await
+                .unwrap();
+        server.abort();
+        assert!(result.content_copy);
+        assert_eq!(serde_json::to_value(&result).unwrap()["content_copy"], true);
+    }
+
+    #[tokio::test]
+    async fn server_preview_cannot_copy_content_and_omits_the_flag() {
+        let app = Router::new()
+            .route(
+                "/rest/api/2/project/SRC",
+                get(|| async { Json(json!({"name":"Pilot", "key":"SRC"})) }),
+            )
+            .route(
+                "/rest/api/2/search",
+                get(|| async {
+                    Json(json!({"total": 1, "issues": [{"key": "SRC-1", "fields": {}}]}))
+                }),
+            );
+        let (base, server) = serve_jira(app).await;
+        let result =
+            preview_jira_with_client(&reqwest::Client::new(), &base, None, "fixture", "SRC")
+                .await
+                .unwrap();
+        server.abort();
+        assert_eq!(result.issues.len(), 1);
+        assert!(!result.content_copy);
+        assert!(serde_json::to_value(&result)
+            .unwrap()
+            .get("content_copy")
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn preview_distinguishes_unassigned_from_missing_assignee() {
+        async fn page() -> Json<Value> {
+            Json(json!({"issues": [
+                {"key": "SRC-1", "fields": {
+                    "summary": "Unassigned",
+                    "assignee": null
+                }},
+                {"key": "SRC-2", "fields": {"summary": "No assignee field"}},
+                {"key": "SRC-3", "fields": {
+                    "summary": "Assigned",
+                    "assignee": {"accountId": "acc-assignee", "displayName": "John Roe"}
+                }}
+            ]}))
+        }
+
+        let app = Router::new()
+            .route(
+                "/rest/api/3/project/SRC",
+                get(|| async { Json(json!({"name":"Pilot", "key":"SRC"})) }),
+            )
+            .route("/rest/api/3/search/jql", get(page));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result =
+            preview_jira_with_client(&reqwest::Client::new(), &base, None, "fixture", "SRC")
+                .await
+                .unwrap();
+        server.abort();
+
+        let items: Vec<Value> = result
+            .issues
+            .iter()
+            .map(|issue| serde_json::to_value(issue).unwrap())
+            .collect();
+        assert_eq!(items[0].get("assignee"), Some(&Value::Null));
+        assert!(items[1].get("assignee").is_none());
+        assert_eq!(items[2]["assignee"]["account_id"], "acc-assignee");
+    }
+
+    #[test]
+    fn issue_item_keeps_unassigned_and_missing_assignee_apart() {
+        let base = json!({
+            "external_id": "SRC-1", "title": "T", "status": "Todo",
+            "issue_type": "task", "priority": "medium",
+        });
+        let with = |extra: Value| {
+            let mut item = base.clone();
+            item.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let parsed: SyncIssueItem = serde_json::from_value(item).unwrap();
+            serde_json::to_value(parsed).unwrap()
+        };
+        assert!(with(json!({})).get("assignee").is_none());
+        assert_eq!(
+            with(json!({"assignee": null})).get("assignee"),
+            Some(&Value::Null)
+        );
+        let person = json!({"account_id": "a", "display_name": "John Roe"});
+        assert_eq!(
+            with(json!({"assignee": person}))["assignee"]["account_id"],
+            "a"
+        );
+    }
+
+    #[tokio::test]
+    async fn preview_collects_reporters_assignees_and_comment_authors() {
+        async fn page() -> Json<Value> {
+            let reporter = json!({
+                "accountId": "acc-reporter",
+                "displayName": "Jane Doe",
+                "emailAddress": "jane@example.test"
+            });
+            let assignee = json!({"accountId": "acc-assignee", "displayName": "John Roe"});
+            let commenter = json!({"accountId": "acc-commenter", "displayName": "Alex Poe"});
+            Json(json!({"issues": [
+                {"key": "SRC-1", "fields": {
+                    "summary": "First",
+                    "reporter": reporter,
+                    "assignee": assignee,
+                    "comment": {"comments": [{"author": commenter}]}
+                }},
+                {"key": "SRC-2", "fields": {
+                    "summary": "Second",
+                    "reporter": reporter,
+                    "assignee": null,
+                    "comment": {"comments": [{"author": reporter}, {"author": commenter}]}
+                }}
+            ]}))
+        }
+
+        let app = Router::new()
+            .route(
+                "/rest/api/3/project/SRC",
+                get(|| async { Json(json!({"name":"Pilot", "key":"SRC"})) }),
+            )
+            .route("/rest/api/3/search/jql", get(page));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result =
+            preview_jira_with_client(&reqwest::Client::new(), &base, None, "fixture", "SRC")
+                .await
+                .unwrap();
+        server.abort();
+
+        let reporter = result.issues[0].reporter.as_ref().unwrap();
+        assert_eq!(reporter.account_id, "acc-reporter");
+        assert_eq!(reporter.email.as_deref(), Some("jane@example.test"));
+        let assignee = result.issues[0]
+            .assignee
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap();
+        assert_eq!(assignee.account_id, "acc-assignee");
+        assert_eq!(assignee.email, None);
+        assert_eq!(result.issues[1].assignee, Some(None));
+        assert_eq!(result.people.len(), 3);
+        let ids: Vec<_> = result
+            .people
+            .iter()
+            .map(|p| p.person.account_id.as_str())
+            .collect();
+        assert_eq!(ids, ["acc-reporter", "acc-assignee", "acc-commenter"]);
     }
 }

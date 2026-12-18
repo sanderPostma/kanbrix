@@ -72,3 +72,736 @@ async fn remote_imports_match_by_source_and_leave_ambiguous_legacy_issues_untouc
     );
     cleanup(&pool, &[owner]).await;
 }
+
+#[tokio::test]
+async fn imported_issues_keep_their_source_key_numbers() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let route = format!("/api/v1/workspaces/{}/sync/import", owner.workspace_id);
+    let issue = |key: &str| {
+        json!({"external_id": key, "title": format!("Issue {key}"), "status": "Todo",
+               "issue_type": "task", "priority": "medium"})
+    };
+
+    // Jira returns newest first with gaps in the keys; one row has a foreign key.
+    let first = json_request(
+        &app,
+        &owner.token,
+        Method::POST,
+        &route,
+        json!({
+            "source_id": "jira:keys", "project_name": "Keyed import", "project_key": "KEYD",
+            "issues": [issue("KEYD-7"), issue("OTHER-1"), issue("KEYD-3")],
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    let project = first["project_id"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    let second = json_request(
+        &app,
+        &owner.token,
+        Method::POST,
+        &route,
+        json!({
+            "target_project_id": project, "source_id": "jira:keys",
+            "project_name": "Keyed import", "project_key": "KEYD",
+            "issues": [issue("KEYD-3"), issue("KEYD-5")],
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(second["outcomes"][0]["result"], "updated");
+
+    let numbers: Vec<(String, i32)> = sqlx::query_as(
+        "SELECT external_id, issue_number FROM issues WHERE project_id = $1 ORDER BY issue_number",
+    )
+    .bind(project)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        numbers,
+        vec![
+            ("KEYD-3".to_string(), 3),
+            ("KEYD-5".to_string(), 5),
+            ("KEYD-7".to_string(), 7),
+            ("OTHER-1".to_string(), 8),
+        ]
+    );
+    let counter: i32 = sqlx::query_scalar("SELECT issue_counter FROM projects WHERE id = $1")
+        .bind(project)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(counter, 8);
+    cleanup(&pool, &[owner]).await;
+}
+
+async fn add_member(pool: &sqlx::PgPool, workspace_id: Uuid, name: &str, email: &str) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query("INSERT INTO users(id,name,email,password_hash) VALUES($1,$2,$3,'test-hash')")
+        .bind(id)
+        .bind(name)
+        .bind(email)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO workspace_members(workspace_id,user_id,role) VALUES($1,$2,'member')")
+        .bind(workspace_id)
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    id
+}
+
+async fn drop_users(pool: &sqlx::PgPool, ids: &[Uuid]) {
+    for id in ids {
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(*id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+}
+
+fn person(name: &str, email: Option<&str>) -> serde_json::Value {
+    json!({"account_id": format!("acc-{name}"), "display_name": name, "email": email})
+}
+
+/// `None` omits the field (unknown); `Some(Value::Null)` sends an explicit
+/// null (unassigned in Jira).
+fn jira_issue(
+    key: &str,
+    reporter: Option<serde_json::Value>,
+    assignee: Option<serde_json::Value>,
+) -> serde_json::Value {
+    let mut item = json!({
+        "external_id": key, "title": format!("Issue {key}"), "status": "Todo",
+        "issue_type": "task", "priority": "medium", "description": "<p>Body</p>",
+    });
+    if let Some(reporter) = reporter {
+        item["reporter"] = reporter;
+    }
+    if let Some(assignee) = assignee {
+        item["assignee"] = assignee;
+    }
+    item
+}
+
+fn unassigned() -> Option<serde_json::Value> {
+    Some(serde_json::Value::Null)
+}
+
+async fn import(
+    app: &axum::Router,
+    token: &str,
+    workspace_id: Uuid,
+    project: Option<Uuid>,
+    issues: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    json_request(
+        app,
+        token,
+        Method::POST,
+        &format!("/api/v1/workspaces/{workspace_id}/sync/import"),
+        json!({
+            "target_project_id": project, "source_id": "jira:people",
+            "project_name": "People import", "project_key": "PPL", "issues": issues,
+        }),
+        StatusCode::OK,
+    )
+    .await
+}
+
+async fn people_of(
+    pool: &sqlx::PgPool,
+    project: Uuid,
+    key: &str,
+) -> (Uuid, Option<Uuid>, Option<String>) {
+    sqlx::query_as(
+        "SELECT reporter_id, assignee_id, description FROM issues
+         WHERE project_id = $1 AND external_id = $2",
+    )
+    .bind(project)
+    .bind(key)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+fn project_of(response: &serde_json::Value) -> Uuid {
+    response["project_id"].as_str().unwrap().parse().unwrap()
+}
+
+#[tokio::test]
+async fn reporter_and_assignee_map_to_members_by_email() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let tag = Uuid::new_v4();
+    let jane_email = format!("jane-{tag}@example.test");
+    let john_email = format!("john-{tag}@example.test");
+    let jane = add_member(&pool, owner.workspace_id, "Jane Doe", &jane_email).await;
+    let john = add_member(&pool, owner.workspace_id, "John Roe", &john_email).await;
+
+    let response = import(
+        &app,
+        &owner.token,
+        owner.workspace_id,
+        None,
+        vec![jira_issue(
+            "PPL-1",
+            Some(person("Someone", Some(&jane_email.to_uppercase()))),
+            Some(person("Other", Some(&john_email))),
+        )],
+    )
+    .await;
+    let (reporter, assignee, description) = people_of(&pool, project_of(&response), "PPL-1").await;
+    assert_eq!(reporter, jane);
+    assert_eq!(assignee, Some(john));
+    assert_eq!(description.as_deref(), Some("<p>Body</p>"));
+
+    cleanup(&pool, &[owner]).await;
+    drop_users(&pool, &[jane, john]).await;
+}
+
+#[tokio::test]
+async fn unknown_reporter_falls_back_to_importer_with_originally_line() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+
+    let response = import(
+        &app,
+        &owner.token,
+        owner.workspace_id,
+        None,
+        vec![
+            jira_issue(
+                "PPL-1",
+                Some(person("Jane Doe", Some("nobody@example.test"))),
+                Some(person("John Roe", Some("nobody2@example.test"))),
+            ),
+            jira_issue("PPL-2", Some(person("<b>Eve</b>", None)), None),
+        ],
+    )
+    .await;
+    let project = project_of(&response);
+    let (reporter, assignee, description) = people_of(&pool, project, "PPL-1").await;
+    assert_eq!(reporter, owner.user_id);
+    assert_eq!(assignee, None);
+    assert_eq!(
+        description.as_deref(),
+        Some("<p><em>Originally reported by Jane Doe in Jira</em></p><p>Body</p>")
+    );
+    let (_, _, escaped) = people_of(&pool, project, "PPL-2").await;
+    assert_eq!(
+        escaped.as_deref(),
+        Some("<p><em>Originally reported by &lt;b&gt;Eve&lt;/b&gt; in Jira</em></p><p>Body</p>")
+    );
+
+    cleanup(&pool, &[owner]).await;
+}
+
+#[tokio::test]
+async fn ambiguous_display_name_does_not_match() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let tag = Uuid::new_v4();
+    let first = add_member(
+        &pool,
+        owner.workspace_id,
+        "Jane Doe",
+        &format!("jane1-{tag}@example.test"),
+    )
+    .await;
+    let second = add_member(
+        &pool,
+        owner.workspace_id,
+        "Jane Doe",
+        &format!("jane2-{tag}@example.test"),
+    )
+    .await;
+
+    let response = import(
+        &app,
+        &owner.token,
+        owner.workspace_id,
+        None,
+        vec![jira_issue(
+            "PPL-1",
+            Some(person("Jane Doe", None)),
+            Some(person("Jane Doe", None)),
+        )],
+    )
+    .await;
+    let (reporter, assignee, description) = people_of(&pool, project_of(&response), "PPL-1").await;
+    assert_eq!(reporter, owner.user_id);
+    assert_eq!(assignee, None);
+    assert!(description
+        .unwrap()
+        .starts_with("<p><em>Originally reported by Jane Doe in Jira</em></p>"));
+
+    cleanup(&pool, &[owner]).await;
+    drop_users(&pool, &[first, second]).await;
+}
+
+#[tokio::test]
+async fn reimport_after_account_exists_fixes_reporter_and_drops_line() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let jane_email = format!("jane-{}@example.test", Uuid::new_v4());
+    let item = || {
+        jira_issue(
+            "PPL-1",
+            Some(person("Jane Doe", Some(&jane_email))),
+            Some(person("Jane Doe", Some(&jane_email))),
+        )
+    };
+
+    let first = import(&app, &owner.token, owner.workspace_id, None, vec![item()]).await;
+    let project = project_of(&first);
+    let (reporter, assignee, description) = people_of(&pool, project, "PPL-1").await;
+    assert_eq!(reporter, owner.user_id);
+    assert_eq!(assignee, None);
+    assert!(description
+        .unwrap()
+        .contains("Originally reported by Jane Doe"));
+
+    let jane = add_member(&pool, owner.workspace_id, "Jane Doe", &jane_email).await;
+    let again = import(
+        &app,
+        &owner.token,
+        owner.workspace_id,
+        Some(project),
+        vec![item()],
+    )
+    .await;
+    assert_eq!(again["outcomes"][0]["result"], "updated");
+    let (reporter, assignee, description) = people_of(&pool, project, "PPL-1").await;
+    assert_eq!(reporter, jane);
+    assert_eq!(assignee, Some(jane));
+    assert_eq!(description.as_deref(), Some("<p>Body</p>"));
+
+    cleanup(&pool, &[owner]).await;
+    drop_users(&pool, &[jane]).await;
+}
+
+#[tokio::test]
+async fn items_without_people_keep_their_reporter_and_assignee() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let jane_email = format!("jane-{}@example.test", Uuid::new_v4());
+    let jane = add_member(&pool, owner.workspace_id, "Jane Doe", &jane_email).await;
+    let person_item = || {
+        jira_issue(
+            "PPL-1",
+            Some(person("Jane Doe", Some(&jane_email))),
+            Some(person("Jane Doe", Some(&jane_email))),
+        )
+    };
+
+    let first = import(
+        &app,
+        &owner.token,
+        owner.workspace_id,
+        None,
+        vec![person_item()],
+    )
+    .await;
+    let project = project_of(&first);
+    // A provider that has no people (for example GitHub) re-sends the issue.
+    import(
+        &app,
+        &owner.token,
+        owner.workspace_id,
+        Some(project),
+        vec![jira_issue("PPL-1", None, None)],
+    )
+    .await;
+    let (reporter, assignee, _) = people_of(&pool, project, "PPL-1").await;
+    assert_eq!(reporter, jane);
+    assert_eq!(assignee, Some(jane));
+
+    // A Jira issue whose assignee was removed clears the assignee.
+    import(
+        &app,
+        &owner.token,
+        owner.workspace_id,
+        Some(project),
+        vec![jira_issue(
+            "PPL-1",
+            Some(person("Jane Doe", Some(&jane_email))),
+            unassigned(),
+        )],
+    )
+    .await;
+    let (reporter, assignee, _) = people_of(&pool, project, "PPL-1").await;
+    assert_eq!(reporter, jane);
+    assert_eq!(assignee, None);
+
+    cleanup(&pool, &[owner]).await;
+    drop_users(&pool, &[jane]).await;
+}
+
+async fn assignee_rows(pool: &sqlx::PgPool, project: Uuid, key: &str) -> Vec<Uuid> {
+    sqlx::query_scalar(
+        "SELECT a.user_id FROM issue_assignees a JOIN issues i ON i.id = a.issue_id
+         WHERE i.project_id = $1 AND i.external_id = $2 ORDER BY a.position",
+    )
+    .bind(project)
+    .bind(key)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn reimport_replaces_issue_assignees_with_the_jira_assignee() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let tag = Uuid::new_v4();
+    let jane_email = format!("jane-{tag}@example.test");
+    let jane = add_member(&pool, owner.workspace_id, "Jane Doe", &jane_email).await;
+    let john = add_member(
+        &pool,
+        owner.workspace_id,
+        "John Roe",
+        &format!("john-{tag}@example.test"),
+    )
+    .await;
+
+    let first = import(
+        &app,
+        &owner.token,
+        owner.workspace_id,
+        None,
+        vec![jira_issue(
+            "PPL-1",
+            Some(person("Jane Doe", Some(&jane_email))),
+            None,
+        )],
+    )
+    .await;
+    let project = project_of(&first);
+    assert!(assignee_rows(&pool, project, "PPL-1").await.is_empty());
+
+    // Someone assigns the issue in the UI: both representations are written.
+    sqlx::query(
+        "INSERT INTO issue_assignees (issue_id, user_id, position)
+         SELECT id, $2, 0 FROM issues WHERE project_id = $1 AND external_id = 'PPL-1'",
+    )
+    .bind(project)
+    .bind(john)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE issues SET assignee_id = $2 WHERE project_id = $1 AND external_id = 'PPL-1'",
+    )
+    .bind(project)
+    .bind(john)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // A re-import without people leaves the UI assignment alone.
+    import(
+        &app,
+        &owner.token,
+        owner.workspace_id,
+        Some(project),
+        vec![jira_issue("PPL-1", None, None)],
+    )
+    .await;
+    assert_eq!(assignee_rows(&pool, project, "PPL-1").await, vec![john]);
+
+    // Jira says Jane: the stale UI assignee is replaced in both places.
+    import(
+        &app,
+        &owner.token,
+        owner.workspace_id,
+        Some(project),
+        vec![jira_issue(
+            "PPL-1",
+            Some(person("Jane Doe", Some(&jane_email))),
+            Some(person("Jane Doe", Some(&jane_email))),
+        )],
+    )
+    .await;
+    assert_eq!(assignee_rows(&pool, project, "PPL-1").await, vec![jane]);
+    assert_eq!(people_of(&pool, project, "PPL-1").await.1, Some(jane));
+
+    // Unassigned in Jira: both are cleared.
+    import(
+        &app,
+        &owner.token,
+        owner.workspace_id,
+        Some(project),
+        vec![jira_issue(
+            "PPL-1",
+            Some(person("Jane Doe", Some(&jane_email))),
+            unassigned(),
+        )],
+    )
+    .await;
+    assert!(assignee_rows(&pool, project, "PPL-1").await.is_empty());
+    assert_eq!(people_of(&pool, project, "PPL-1").await.1, None);
+
+    // First import of a new issue with an assignee writes both as well.
+    import(
+        &app,
+        &owner.token,
+        owner.workspace_id,
+        Some(project),
+        vec![jira_issue(
+            "PPL-2",
+            None,
+            Some(person(
+                "John Roe",
+                Some(&format!("john-{tag}@example.test")),
+            )),
+        )],
+    )
+    .await;
+    assert_eq!(assignee_rows(&pool, project, "PPL-2").await, vec![john]);
+    assert_eq!(people_of(&pool, project, "PPL-2").await.1, Some(john));
+
+    cleanup(&pool, &[owner]).await;
+    drop_users(&pool, &[jane, john]).await;
+}
+
+/// Imports PPL-1 assigned to Jane (both columns), returning what the next
+/// re-import needs.
+async fn assigned_issue(
+    pool: &sqlx::PgPool,
+    app: &axum::Router,
+    owner: &super::support::Fixture,
+    jane_email: &str,
+) -> Uuid {
+    let first = import(
+        app,
+        &owner.token,
+        owner.workspace_id,
+        None,
+        vec![jira_issue(
+            "PPL-1",
+            Some(person("Jane Doe", Some(jane_email))),
+            Some(person("Jane Doe", Some(jane_email))),
+        )],
+    )
+    .await;
+    let project = project_of(&first);
+    assert_eq!(assignee_rows(pool, project, "PPL-1").await.len(), 1);
+    project
+}
+
+#[tokio::test]
+async fn explicit_null_assignee_clears_both_places_without_a_reporter() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let jane_email = format!("jane-{}@example.test", Uuid::new_v4());
+    let jane = add_member(&pool, owner.workspace_id, "Jane Doe", &jane_email).await;
+    let project = assigned_issue(&pool, &app, &owner, &jane_email).await;
+    assert_eq!(people_of(&pool, project, "PPL-1").await.1, Some(jane));
+
+    import(
+        &app,
+        &owner.token,
+        owner.workspace_id,
+        Some(project),
+        vec![jira_issue("PPL-1", None, unassigned())],
+    )
+    .await;
+    assert!(assignee_rows(&pool, project, "PPL-1").await.is_empty());
+    let (reporter, assignee, _) = people_of(&pool, project, "PPL-1").await;
+    assert_eq!(assignee, None);
+    assert_eq!(reporter, jane);
+
+    cleanup(&pool, &[owner]).await;
+    drop_users(&pool, &[jane]).await;
+}
+
+#[tokio::test]
+async fn reporter_without_assignee_field_keeps_the_assignee_in_both_places() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let jane_email = format!("jane-{}@example.test", Uuid::new_v4());
+    let jane = add_member(&pool, owner.workspace_id, "Jane Doe", &jane_email).await;
+    let project = assigned_issue(&pool, &app, &owner, &jane_email).await;
+
+    import(
+        &app,
+        &owner.token,
+        owner.workspace_id,
+        Some(project),
+        vec![jira_issue(
+            "PPL-1",
+            Some(person("Jane Doe", Some(&jane_email))),
+            None,
+        )],
+    )
+    .await;
+    assert_eq!(assignee_rows(&pool, project, "PPL-1").await, vec![jane]);
+    assert_eq!(people_of(&pool, project, "PPL-1").await.1, Some(jane));
+
+    cleanup(&pool, &[owner]).await;
+    drop_users(&pool, &[jane]).await;
+}
+
+#[tokio::test]
+async fn unmatched_assignee_clears_both_places() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let jane_email = format!("jane-{}@example.test", Uuid::new_v4());
+    let jane = add_member(&pool, owner.workspace_id, "Jane Doe", &jane_email).await;
+    let project = assigned_issue(&pool, &app, &owner, &jane_email).await;
+
+    import(
+        &app,
+        &owner.token,
+        owner.workspace_id,
+        Some(project),
+        vec![jira_issue(
+            "PPL-1",
+            None,
+            Some(person("Nobody", Some("nobody@example.test"))),
+        )],
+    )
+    .await;
+    assert!(assignee_rows(&pool, project, "PPL-1").await.is_empty());
+    assert_eq!(people_of(&pool, project, "PPL-1").await.1, None);
+
+    cleanup(&pool, &[owner]).await;
+    drop_users(&pool, &[jane]).await;
+}
+
+#[tokio::test]
+async fn import_with_people_needs_only_one_pool_connection() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let jane_email = format!("jane-{}@example.test", Uuid::new_v4());
+    let jane = add_member(&pool, owner.workspace_id, "Jane Doe", &jane_email).await;
+
+    let single = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(2))
+        .connect(&std::env::var("DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let app = test_router(single);
+    let response = import(
+        &app,
+        &owner.token,
+        owner.workspace_id,
+        None,
+        vec![jira_issue(
+            "PPL-1",
+            Some(person("Jane Doe", Some(&jane_email))),
+            Some(person("Jane Doe", Some(&jane_email))),
+        )],
+    )
+    .await;
+    let (reporter, assignee, _) = people_of(&pool, project_of(&response), "PPL-1").await;
+    assert_eq!(reporter, jane);
+    assert_eq!(assignee, Some(jane));
+
+    cleanup(&pool, &[owner]).await;
+    drop_users(&pool, &[jane]).await;
+}
+
+fn issue_with_description(
+    key: &str,
+    reporter: serde_json::Value,
+    description: Option<&str>,
+) -> serde_json::Value {
+    let mut item = jira_issue(key, Some(reporter), None);
+    item["description"] = json!(description);
+    item
+}
+
+#[tokio::test]
+async fn unmatched_reporter_note_keeps_plain_text_descriptions_plain() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let literal = "Example: <img src=\"https://example.test/pixel\">\nSecond line";
+
+    let response = import(
+        &app,
+        &owner.token,
+        owner.workspace_id,
+        None,
+        vec![
+            issue_with_description(
+                "PPL-1",
+                person("Jane Doe", Some("nobody@example.test")),
+                Some(literal),
+            ),
+            issue_with_description("PPL-2", person("*A_b* [c] <d>", None), Some("Plain text")),
+            issue_with_description("PPL-3", person("Jane Doe", None), None),
+            issue_with_description("PPL-4", person("Jane Doe", None), Some("  ")),
+            issue_with_description("PPL-5", person("Jane Doe", None), Some("  <p>Body</p>")),
+        ],
+    )
+    .await;
+    let project = project_of(&response);
+    let description = |key: &'static str| {
+        let pool = pool.clone();
+        async move { people_of(&pool, project, key).await.2 }
+    };
+    assert_eq!(
+        description("PPL-1").await.as_deref(),
+        Some(format!("*Originally reported by Jane Doe in Jira*\n\n{literal}").as_str())
+    );
+    assert_eq!(
+        description("PPL-2").await.as_deref(),
+        Some("*Originally reported by \\*A\\_b\\* \\[c\\] \\<d\\> in Jira*\n\nPlain text")
+    );
+    assert_eq!(
+        description("PPL-3").await.as_deref(),
+        Some("<p><em>Originally reported by Jane Doe in Jira</em></p>")
+    );
+    assert_eq!(
+        description("PPL-4").await.as_deref(),
+        Some("<p><em>Originally reported by Jane Doe in Jira</em></p>")
+    );
+    assert_eq!(
+        description("PPL-5").await.as_deref(),
+        Some("<p><em>Originally reported by Jane Doe in Jira</em></p>  <p>Body</p>")
+    );
+
+    // Importing again replaces the description; the note is not stacked.
+    let again = import(
+        &app,
+        &owner.token,
+        owner.workspace_id,
+        Some(project),
+        vec![issue_with_description(
+            "PPL-1",
+            person("Jane Doe", Some("nobody@example.test")),
+            Some(literal),
+        )],
+    )
+    .await;
+    assert_eq!(again["outcomes"][0]["result"], "updated");
+    assert_eq!(
+        description("PPL-1").await.as_deref(),
+        Some(format!("*Originally reported by Jane Doe in Jira*\n\n{literal}").as_str())
+    );
+
+    cleanup(&pool, &[owner]).await;
+}

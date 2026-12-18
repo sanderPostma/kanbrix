@@ -7,8 +7,10 @@ import type { Workflow } from "../context/useWorkflow";
 import { useWorkspace } from "../context/WorkspaceContext";
 import { useToast } from "./ui/Toast";
 import { Button } from "./ui/Button";
+import { ImportPeopleWarning } from "./ImportPeopleWarning";
 import { Input } from "./ui/Input";
 import { SelectBox } from "./ui/SelectBox";
+import { copyIssueContent, type ContentItem, type JiraCredentials } from "../lib/jiraContentCopy";
 import {
   issuesToCsv,
   parseImportFile,
@@ -19,6 +21,10 @@ type Provider = "jira" | "github" | "forgejo" | "linear" | "file";
 type DestinationWorkflow = Pick<Workflow, "revision" | "columns">;
 
 const DEFAULT_STATUS_TARGETS = ["Todo", "In Progress", "In Review", "Done"];
+
+type ImportOutcome = { row: number; external_id: string; issue_id?: string; result: string; reason?: string };
+// The token is cleared from the form after the preview, so the copy pass keeps
+// the credentials in memory only (a ref, never rendered).
 
 function sourceStatusName(status: string) {
   return status.trim() || "No Jira status";
@@ -55,6 +61,8 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
   } | null>(null);
   const [importError, setImportError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [copyProgress, setCopyProgress] = useState<{ done: number; total: number } | null>(null);
+  const jiraCredentials = useRef<JiraCredentials | null>(null);
   const [lastResult, setLastResult] = useState<{
     projectKey: string;
     importedCount: number;
@@ -62,9 +70,14 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
     updated: number;
     skipped: number;
     unknownSource: number;
+    contentFailures: number;
+    restrictedComments: number;
+    removedComments: number;
   } | null>(null);
 
   const isJira = preview?.provider === "jira";
+  // Only a Jira Cloud preview says so; an older saved preview has no flag.
+  const copiesContent = isJira && preview.content_copy === true;
   const destination = projects.find(project => project.id === targetProjectId);
   const workflow = useQuery({
     queryKey: ["import-destination-workflow", workspaceId, destination?.id],
@@ -96,6 +109,7 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
       Object.fromEntries(data.statuses.map((s) => [s, guessTargetStatus(s)])));
     setJiraMapping(null);
     setLastResult(null);
+    setCopyProgress(null);
   }
 
   async function handleFetchPreview(e: React.FormEvent) {
@@ -122,7 +136,14 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
         },
       );
       applyPreview(data);
-      if (provider === "jira") setToken("");
+      if (provider === "jira") {
+        jiraCredentials.current = {
+          baseUrl: baseUrl.trim() || undefined,
+          email: email.trim() || undefined,
+          token: token.trim(),
+        };
+        setToken("");
+      }
       toast(`Fetched ${data.issues.length} tickets from ${provider}`, "success");
     } catch (err) {
       const message = err instanceof Error ? err.message : "Could not fetch external project";
@@ -153,17 +174,32 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
     }
   }
 
+  async function copyContent(outcomes: ImportOutcome[]) {
+    const credentials = jiraCredentials.current;
+    const items = outcomes.flatMap<ContentItem>(outcome =>
+      (outcome.result === "created" || outcome.result === "updated") && outcome.issue_id
+        ? [{ issueId: outcome.issue_id, issueKey: outcome.external_id }] : []);
+    if (!credentials) return { failures: [], restricted: [], removed: [], empty: [] };
+    return copyIssueContent({
+      workspaceId,
+      credentials,
+      items,
+      onProgress: (done, total) => setCopyProgress({ done, total }),
+    });
+  }
+
   async function handleImport() {
     if (!preview || busy || !preview.issues.length || cannotSyncJira) return;
     setImportError("");
     setLastResult(null);
+    setCopyProgress(null);
     setBusy(true);
     try {
       const res = await request<{
         project_id: string;
         project_key: string;
         imported_count: number;
-        outcomes?: {row:number; external_id:string; issue_id?:string; result:string; reason?:string}[];
+        outcomes?: ImportOutcome[];
         updated_count: number;
         skipped_count: number;
         unknown_source_count?: number;
@@ -185,15 +221,23 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
       });
       await refreshProjects();
       await client.invalidateQueries();
+      const { failures: contentFailures, restricted, removed, empty } = copiesContent
+        ? await copyContent(res.outcomes ?? []) : { failures: [], restricted: [], removed: [], empty: [] };
+      if (copiesContent) await client.invalidateQueries();
       setLastResult({
         projectKey: res.project_key,
         importedCount: res.imported_count,
         report: JSON.stringify({project:res.project_key, source:preview.provider,
           created:res.imported_count-res.updated_count, updated:res.updated_count, skipped:res.skipped_count,
-          excluded_fields:["attachments","comments","assignees"], outcomes:res.outcomes}, null, 2),
+          excluded_fields:copiesContent?["attachments"]:isJira?["attachments","comments"]:["attachments","comments","assignees"],
+          outcomes:res.outcomes,
+          ...(isJira ? {content_failures:contentFailures, restricted_comments:restricted, removed_comments:removed, empty_comments:empty} : {})}, null, 2),
         updated: res.updated_count,
         skipped: res.skipped_count,
         unknownSource: res.unknown_source_count ?? 0,
+        contentFailures: contentFailures.length,
+        restrictedComments: restricted.reduce((sum, issue) => sum + issue.count, 0),
+        removedComments: removed.reduce((sum, issue) => sum + issue.count, 0),
       });
       toast(
         `Synced ${res.imported_count} tickets into ${res.project_key}`,
@@ -318,6 +362,8 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
               setProvider(id);
               setPreview(null);
               setLastResult(null);
+              setCopyProgress(null);
+              jiraCredentials.current = null;
               setImportError("");
               setTargetProjectId("");
               setToken("");
@@ -513,7 +559,11 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
             )}
           </div>
 
-          <p className="max-w-prose text-sm text-muted-foreground">Imports title, description, type, priority, status, labels and source ID. Attachments, comments and assignees are excluded.</p>
+          <p className="max-w-prose text-sm text-muted-foreground">{isJira
+            ? copiesContent
+              ? "Imports title, description, type, priority, status, labels, reporter, assignee, comments and source ID. Attachments are excluded."
+              : "Imports title, description, type, priority, status, labels, reporter, assignee and source ID. Attachments and comments are excluded."
+            : "Imports title, description, type, priority, status, labels and source ID. Attachments, comments and assignees are excluded."}</p>
           {isJira && !destination && <p className="text-sm text-muted-foreground">
             {targetProjectId ? "This destination is no longer available. Choose another project." : "Choose a destination project to load its workflow columns."}
           </p>}
@@ -571,6 +621,8 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
             </fieldset>
           )}
 
+          {isJira && !!preview.people?.length && <ImportPeopleWarning people={preview.people} />}
+
           <div className="max-h-48 overflow-y-auto rounded-lg border border-border/60 bg-card divide-y divide-border/50 text-xs">
             {preview.issues.slice(0, 10).map((issue) => (
               <div key={`${issue.external_id}-${issue.title}`} className="flex items-center gap-2 px-3 py-2">
@@ -604,6 +656,12 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
               <span>Sync {preview.issues.length} {preview.issues.length === 1 ? "Ticket" : "Tickets"} to Kanbrix</span>
             </Button>
             {importError && <p role="alert">{importError}</p>}
+            {copyProgress && (
+              <div aria-live="polite" className="text-xs text-muted-foreground">
+                <p>{`Copying comments: ${copyProgress.done} / ${copyProgress.total} issues`}</p>
+                {busy && <p>Keep this tab open until copying finishes.</p>}
+              </div>
+            )}
             {lastResult && <Button size="sm" variant="outline" onClick={() => {
               const url = URL.createObjectURL(new Blob([lastResult.report], {type:"application/json"}));
               const anchor = document.createElement("a");
@@ -617,6 +675,19 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
                 {lastResult.projectKey}: {lastResult.importedCount - lastResult.updated} created, {lastResult.updated} updated, {lastResult.skipped} skipped.
                 {lastResult.unknownSource > 0 && (
                   <> {lastResult.unknownSource} matched existing issues with an unknown source. See the import report for details.</>
+                )}
+                {lastResult.restrictedComments > 0 && (
+                  <> {lastResult.restrictedComments === 1
+                    ? "1 restricted comment was not copied."
+                    : `${lastResult.restrictedComments} restricted comments were not copied.`}</>
+                )}
+                {lastResult.removedComments > 0 && (
+                  <> {lastResult.removedComments === 1
+                    ? "1 comment that Jira no longer returns was removed."
+                    : `${lastResult.removedComments} comments that Jira no longer returns were removed.`}</>
+                )}
+                {lastResult.contentFailures > 0 && (
+                  <> {lastResult.contentFailures} {lastResult.contentFailures === 1 ? "issue" : "issues"} could not be fully copied. See the import report for details.</>
                 )}
               </span>
             )}
