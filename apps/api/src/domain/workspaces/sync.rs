@@ -59,6 +59,14 @@ pub struct SyncImportRequest {
     pub status_map: HashMap<String, String>,
     pub status_mapping: Option<ImportStatusMapping>,
     pub issues: Vec<SyncIssueItem>,
+    /// Keep source issue numbers (Jira `KEY-340` becomes issue 340). When false, issues are
+    /// numbered sequentially in import order.
+    #[serde(default = "default_true")]
+    pub keep_source_ids: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
@@ -1193,12 +1201,16 @@ pub async fn import_project(
             .map_err(AppError::DatabaseError)?
             .into_iter()
             .collect();
-    let mut issue_numbers = IssueNumbers::new(
-        &final_key,
-        taken_numbers,
-        issue_counter,
-        req.issues.iter().map(|item| item.external_id.as_str()),
-    );
+    // Sequential numbering continues from the counter, never below a number already in use.
+    let mut sequential_counter = taken_numbers.iter().copied().fold(issue_counter, i32::max);
+    let mut issue_numbers = req.keep_source_ids.then(|| {
+        IssueNumbers::new(
+            &final_key,
+            taken_numbers,
+            issue_counter,
+            req.issues.iter().map(|item| item.external_id.as_str()),
+        )
+    });
 
     let mut imported_count = 0usize;
     let mut updated_count = 0usize;
@@ -1273,7 +1285,13 @@ pub async fn import_project(
             .map_err(AppError::DatabaseError)?;
             eid
         } else {
-            let issue_number = issue_numbers.assign(ext_opt);
+            let issue_number = match issue_numbers.as_mut() {
+                Some(numbers) => numbers.assign(ext_opt),
+                None => {
+                    sequential_counter += 1;
+                    sequential_counter
+                }
+            };
             let position = ((idx as f64) + 1.0) * 1000.0;
             sqlx::query_scalar::<_, Uuid>(
                 r#"
@@ -1340,8 +1358,11 @@ pub async fn import_project(
         imported_count += 1;
     }
 
+    let final_counter = issue_numbers
+        .as_ref()
+        .map_or(sequential_counter, IssueNumbers::counter);
     sqlx::query("UPDATE projects SET issue_counter = $1 WHERE id = $2")
-        .bind(issue_numbers.counter())
+        .bind(final_counter)
         .bind(project_id)
         .execute(&mut *tx)
         .await
@@ -1503,6 +1524,7 @@ pub async fn seed_demo(
             status_map: HashMap::new(),
             status_mapping: None,
             issues: demo_issues,
+            keep_source_ids: true,
         }),
     )
     .await?;

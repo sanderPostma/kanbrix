@@ -141,3 +141,46 @@ async fn imported_issues_keep_their_source_key_numbers() {
     assert_eq!(counter, 8);
     cleanup(&pool, &[owner]).await;
 }
+
+#[tokio::test]
+async fn keep_source_ids_off_numbers_sequentially() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let route = format!("/api/v1/workspaces/{}/sync/import", owner.workspace_id);
+    let issue = |key: &str| {
+        json!({"external_id": key, "title": format!("Issue {key}"), "status": "Todo",
+               "issue_type": "task", "priority": "medium"})
+    };
+    let response = json_request(
+        &app,
+        &owner.token,
+        Method::POST,
+        &route,
+        json!({
+            "source_id": "jira:keys", "project_name": "Sequential import", "project_key": "KEYS",
+            "keep_source_ids": false,
+            "issues": [issue("KEYS-7"), issue("KEYS-3")],
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    let project = response["project_id"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+
+    let numbers: Vec<(String, i32)> = sqlx::query_as(
+        "SELECT external_id, issue_number FROM issues WHERE project_id = $1 ORDER BY issue_number",
+    )
+    .bind(project)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        numbers,
+        vec![("KEYS-7".to_string(), 1), ("KEYS-3".to_string(), 2)]
+    );
+    cleanup(&pool, &[owner]).await;
+}
