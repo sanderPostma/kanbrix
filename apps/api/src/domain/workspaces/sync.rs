@@ -4,6 +4,7 @@ use crate::common::outbound::pin_public_destination;
 use crate::common::state::AppState;
 use crate::domain::workspaces::import_numbers::IssueNumbers;
 use crate::domain::workspaces::import_people::{self, PersonMatch, SourcePerson};
+use crate::domain::workspaces::jira_content::{jira_get, JiraAuth};
 use axum::{
     extract::{Path, State},
     http::HeaderMap,
@@ -292,27 +293,28 @@ async fn preview_jira_with_client(
     token: &str,
     project_key: &str,
 ) -> Result<SyncPreviewResponse, AppError> {
-    let apply_auth = |builder: reqwest::RequestBuilder| -> reqwest::RequestBuilder {
-        let builder = builder.header("Accept", "application/json");
-        if let Some(mail) = email.map(str::trim).filter(|s| !s.is_empty()) {
-            builder.basic_auth(mail, Some(token))
-        } else {
-            builder.bearer_auth(token)
-        }
-    };
+    let auth = JiraAuth { email, token };
 
     let mut api_ver = "3";
-    let mut proj_resp = apply_auth(client.get(format!("{base}/rest/api/3/project/{project_key}")))
-        .send()
-        .await
-        .map_err(|e| AppError::BadRequest(format!("Could not reach Jira: {e}")))?;
+    let mut proj_resp = jira_get(
+        client,
+        &format!("{base}/rest/api/3/project/{project_key}"),
+        &auth,
+    )
+    .send()
+    .await
+    .map_err(|e| AppError::BadRequest(format!("Could not reach Jira: {e}")))?;
 
     if proj_resp.status() == reqwest::StatusCode::NOT_FOUND {
         api_ver = "2";
-        proj_resp = apply_auth(client.get(format!("{base}/rest/api/2/project/{project_key}")))
-            .send()
-            .await
-            .map_err(|e| AppError::BadRequest(format!("Could not reach Jira: {e}")))?;
+        proj_resp = jira_get(
+            client,
+            &format!("{base}/rest/api/2/project/{project_key}"),
+            &auth,
+        )
+        .send()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("Could not reach Jira: {e}")))?;
     }
 
     if !proj_resp.status().is_success() {
@@ -381,7 +383,8 @@ async fn preview_jira_with_client(
             params.push(("startAt", start_at.to_string()));
         }
 
-        let search_resp = apply_auth(client.get(&search_url).query(&params))
+        let search_resp = jira_get(client, &search_url, &auth)
+            .query(&params)
             .send()
             .await
             .map_err(|e| AppError::BadRequest(format!("Could not query Jira issues: {e}")))?;
