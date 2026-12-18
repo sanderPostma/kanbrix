@@ -10,11 +10,38 @@ Try the migration with one project first. Kanbrix previews the issues and lets y
 4. For a direct Jira connection, choose a destination project. Kanbrix shows its actual workflow columns next to each Jira status. Resolve any unmapped statuses before importing, and match completed statuses to a Done column. Create a destination project first if you want to set up a new workflow.
 5. Run the import, review the created, updated, and skipped counts, then open the board and check a few representative issues. Download the import report if you need to review the outcome with your team.
 
+## Keep Jira IDs
+
+A Jira import shows a **Keep Jira IDs** checkbox, which is ticked by default.
+
+- **Ticked.** A new issue gets the number of its Jira key when the destination project uses the same key and the number is free: Jira `KEY-340` becomes Kanbrix `KEY-340`, whatever order Jira returns the issues in. Issues whose key belongs to another project, or whose number is above 1,000,000,000, are numbered after the highest number that the destination has used so far or that the import asks for.
+- **Unticked.** New issues are numbered in import order, after the highest number the destination has used so far.
+
+API clients set this with `keep_source_ids`; leaving it out is the same as sending `true`.
+
+**When a number is taken**, for example by an issue created in Kanbrix, the new issue gets the next free number after the highest one that the destination has used so far or that the import asks for. The number of an issue that was moved to another project counts as taken too, because links and commits may still name its old key. The import status says how many issues this happened to (*1 issue got another number because its own was already in use.*), and the downloaded import report lists them under `number_collisions`:
+
+```json
+{
+  "source_key": "KEY-340",
+  "issue_key": "KEY-341",
+  "row": 1,
+  "external_id": "KEY-340",
+  "issue_id": "6f1c2a9e-4b7d-4f0a-9c3e-2d8b5a1e7c40",
+  "requested_number": 340,
+  "assigned_number": 341
+}
+```
+
+`source_key` is the key in Jira, `issue_key` the key the issue has in Kanbrix, and `row` its position among the previewed issues, starting at 1. The response of the import API has the same list without `source_key` and `issue_key`. Unticking the option produces no collisions.
+
+**Numbers never move.** Existing issues keep theirs during an import, because links, commits and pull requests refer to them. This includes issues imported before: they keep the number they have, also when it differs from their Jira key and that number is free. After a collision, a Git event for `KEY-340` goes to the issue that has `KEY-340` in Kanbrix, which is not the imported one, so refer to the imported issue by its new key. If the issue that had `KEY-340` was moved to another project, the event updates no issue.
+
 ## Check what transferred
 
 Jira Cloud descriptions keep their formatting: headings, lists, bold, italic, underline, strikethrough, highlight, subscript and superscript, inline code, links, code blocks, tables (including merged cells; a table wider than 1,000 columns or covering more than 20,000 cells keeps its text but not its merged cells), quotes, panels and expand sections. Action items become checklists that you can tick in the editor. Image captions are kept as italic text under the image. Mentions and emoji become text, and status lozenges become inline code. Text colours and panel colours are not kept. Images and files embedded in a description are copied when **Import attachments** is on (see [Attachments](#attachments)). An image that Jira only links to by URL becomes a link to that URL instead of an embedded image. Jira Server and Data Center descriptions (wiki markup) are imported as their source text.
 
-Jira preview fetches up to 10,000 issues. The import sends the previewed issues in one request of at most 32 MiB. Imported issues keep their number when the destination project uses the same key as the source: Jira `KEY-340` becomes Kanbrix `KEY-340`, whatever order Jira returns the issues in. Issues whose key belongs to another project, whose number is above 1,000,000,000, or whose number is already taken in the destination, get the next number after the highest imported one. For an import you plan to repeat, use the same destination project and keep the original issue keys. Kanbrix uses source IDs to update previous imports in that project.
+Jira preview fetches up to 10,000 issues. The import sends the previewed issues in one request of at most 32 MiB. By default, imported issues keep their Jira number when it is free; see [Keep Jira IDs](#keep-jira-ids). For an import you plan to repeat, use the same destination project and keep the original issue keys. Kanbrix uses source IDs to update previous imports in that project.
 
 ## People
 

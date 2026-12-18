@@ -23,6 +23,9 @@ type DestinationWorkflow = Pick<Workflow, "revision" | "columns">;
 const DEFAULT_STATUS_TARGETS = ["Todo", "In Progress", "In Review", "Done"];
 
 type ImportOutcome = { row: number; external_id: string; issue_id?: string; result: string; reason?: string };
+type NumberCollision = {
+  row: number; external_id: string; issue_id: string; requested_number: number; assigned_number: number;
+};
 // The token is cleared from the form after the preview, so the copy pass keeps
 // the credentials in memory only (a ref, never rendered).
 
@@ -59,6 +62,7 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
     revision: number;
     statuses: Map<string, string>;
   } | null>(null);
+  const [keepSourceIds, setKeepSourceIds] = useState(true);
   const [importError, setImportError] = useState("");
   const [busy, setBusy] = useState(false);
   const [copyProgress, setCopyProgress] = useState<{ done: number; total: number } | null>(null);
@@ -94,6 +98,7 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
     removedComments: number;
     sprints: number;
     sprintsSkipped: "disabled" | "forbidden" | null;
+    numberCollisions: number;
   } | null>(null);
 
   const [importSprints, setImportSprints] = useState(true);
@@ -253,6 +258,7 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
         unknown_source_count?: number;
         sprint_count?: number;
         sprints_skipped?: "disabled" | "forbidden" | null;
+        number_collisions?: NumberCollision[];
       }>(`/workspaces/${workspaceId}/sync/import`, {
         method: "POST",
         body: JSON.stringify({
@@ -266,6 +272,7 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
             workflow_revision: workflow.data!.revision,
             status_ids: jiraStatusMap,
           } : undefined,
+          keep_source_ids: isJira ? keepSourceIds : undefined,
           issues: preview.issues,
           sprints: importSprints ? preview.sprints : undefined,
         }),
@@ -281,6 +288,11 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
       copying.current = null;
       if (copiesContent) await client.invalidateQueries();
       if (left.current) return;
+      const numberCollisions = (res.number_collisions ?? []).map(collision => ({
+        source_key: collision.external_id.trim(),
+        issue_key: `${res.project_key}-${collision.assigned_number}`,
+        ...collision,
+      }));
       setLastResult({
         projectKey: res.project_key,
         importedCount: res.imported_count,
@@ -289,6 +301,7 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
           sprints:res.sprint_count ?? 0,
           excluded_fields:[...(copiesContent?(attachmentsExcluded?["attachments"]:[]):isJira?["attachments","comments"]:["attachments","comments","assignees"]),...(sprintsExcluded ? ["sprints"] : [])],
           outcomes:res.outcomes,
+          number_collisions:numberCollisions,
           ...(isJira ? {content_failures:contentFailures, restricted_comments:restricted, restricted_files:restrictedFiles, removed_files:removedFiles, removed_comments:removed, empty_comments:empty} : {})}, null, 2),
         updated: res.updated_count,
         skipped: res.skipped_count,
@@ -300,6 +313,7 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
         removedComments: removed.reduce((sum, issue) => sum + issue.count, 0),
         sprints: res.sprint_count ?? 0,
         sprintsSkipped: res.sprints_skipped ?? null,
+        numberCollisions: numberCollisions.length,
       });
       toast(
         `Synced ${res.imported_count} tickets into ${res.project_key}`,
@@ -631,6 +645,21 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
           {isJira && preview.sprints === null && <p role="note" className="max-w-prose text-sm text-foreground">
             Jira did not share its sprint field, so this import leaves sprints out. Check that the account may read Jira fields, then fetch the preview again.
           </p>}
+          {isJira && <div className="max-w-prose space-y-1">
+            <label className="flex items-center gap-2 text-sm font-medium text-foreground">
+              <input
+                type="checkbox"
+                checked={keepSourceIds}
+                disabled={busy}
+                aria-describedby="keep-jira-ids-hint"
+                onChange={(e) => setKeepSourceIds(e.target.checked)}
+              />
+              Keep Jira IDs
+            </label>
+            <p id="keep-jira-ids-hint" className="text-sm text-muted-foreground">
+              Imported issues get their Jira number when it is free. Existing issues never move; when a number is taken, the imported issue gets the next free one.
+            </p>
+          </div>}
           {isJira && !destination && <p className="text-sm text-muted-foreground">
             {targetProjectId ? "This destination is no longer available. Choose another project." : "Choose a destination project to load its workflow columns."}
           </p>}
@@ -772,6 +801,11 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
                 {lastResult.sprintsSkipped === "disabled" && <> Sprints are turned off for this project, so none were imported.</>}
                 {lastResult.unknownSource > 0 && (
                   <> {lastResult.unknownSource} matched existing issues with an unknown source. See the import report for details.</>
+                )}
+                {lastResult.numberCollisions > 0 && (
+                  <> {lastResult.numberCollisions === 1
+                    ? "1 issue got another number because its own was already in use."
+                    : `${lastResult.numberCollisions} issues got another number because theirs were already in use.`}</>
                 )}
                 {lastResult.restrictedComments > 0 && (
                   <> {lastResult.restrictedComments === 1

@@ -830,6 +830,124 @@ describe("ExternalSyncPanel", () => {
     expect(screen.queryByRole("checkbox", { name: /Import sprints/ })).not.toBeInTheDocument();
   });
 
+  describe("Keep Jira IDs", () => {
+    async function previewAndMap(importResponse: Record<string, unknown> = {}) {
+      vi.mocked(request).mockReset();
+      vi.mocked(request).mockImplementation(async path => {
+        if (path.endsWith("/sync/preview")) return {
+          provider: "jira",
+          project_name: "Platform",
+          project_key: "KEY",
+          statuses: ["To Do"],
+          issues: [{
+            external_id: "KEY-340", title: "Migrate auth tokens", description: null,
+            issue_type: "feature", priority: "high", status: "To Do", labels: [],
+          }],
+        };
+        if (path === "/projects/p-1/workflow") return { revision: 1, columns: [{ id: "column-1", name: "To Do" }] };
+        return {
+          project_id: "p-1", project_key: "KEY",
+          imported_count: 1, updated_count: 0, skipped_count: 0,
+          outcomes: [],
+          ...importResponse,
+        };
+      });
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <MemoryRouter>
+            <ExternalSyncPanel workspaceId="ws-1" jiraOnly />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+      fireEvent.change(screen.getByLabelText("Jira Base URL"), { target: { value: "https://example.atlassian.net" } });
+      fireEvent.change(screen.getByLabelText("Jira API Token"), { target: { value: "secret-token" } });
+      fireEvent.change(screen.getByLabelText("Jira Project Key"), { target: { value: "KEY" } });
+      fireEvent.click(screen.getByRole("button", { name: /Fetch & Preview Tickets/ }));
+      await screen.findByText("1 Jira ticket in preview");
+      fireEvent.change(screen.getByRole("combobox", { name: "Destination project" }), { target: { value: "p-1" } });
+      await screen.findByRole("combobox", { name: "Map status To Do" });
+      await waitFor(() => expect(screen.getByRole("button", { name: "Sync 1 Ticket to Kanbrix" })).toBeEnabled());
+    }
+
+    function importBodies() {
+      return vi.mocked(request).mock.calls
+        .filter(([path]) => path.endsWith("/sync/import"))
+        .map(([, options]) => JSON.parse(String(options?.body)));
+    }
+
+    it("sends keep_source_ids true by default for Jira", async () => {
+      await previewAndMap();
+      const checkbox = screen.getByRole("checkbox", { name: "Keep Jira IDs" });
+      expect(checkbox).toBeChecked();
+      expect(screen.getByText("Imported issues get their Jira number when it is free. Existing issues never move; when a number is taken, the imported issue gets the next free one.")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Sync 1 Ticket to Kanbrix" }));
+      await screen.findByRole("status");
+      expect(importBodies()).toHaveLength(1);
+      expect(importBodies()[0].keep_source_ids).toBe(true);
+    });
+
+    it("sends keep_source_ids false when unticked", async () => {
+      await previewAndMap();
+      fireEvent.click(screen.getByRole("checkbox", { name: "Keep Jira IDs" }));
+      expect(screen.getByRole("checkbox", { name: "Keep Jira IDs" })).not.toBeChecked();
+      fireEvent.click(screen.getByRole("button", { name: "Sync 1 Ticket to Kanbrix" }));
+      await screen.findByRole("status");
+      expect(importBodies()[0].keep_source_ids).toBe(false);
+    });
+
+    const collision = (row: number, requested: number, assigned: number) => ({
+      row, external_id: `KEY-${requested}`, issue_id: `issue-${row}`,
+      requested_number: requested, assigned_number: assigned,
+    });
+
+    async function importAndReadReport(importResponse: Record<string, unknown>) {
+      const blobs: Blob[] = [];
+      const originalUrl = { create: URL.createObjectURL, revoke: URL.revokeObjectURL };
+      URL.createObjectURL = (blob: Blob) => { blobs.push(blob); return "blob:report"; };
+      URL.revokeObjectURL = () => {};
+      const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+      onTestFinished(() => {
+        URL.createObjectURL = originalUrl.create;
+        URL.revokeObjectURL = originalUrl.revoke;
+        click.mockRestore();
+      });
+      await previewAndMap(importResponse);
+      fireEvent.click(screen.getByRole("button", { name: "Sync 1 Ticket to Kanbrix" }));
+      const status = await screen.findByRole("status");
+      fireEvent.click(screen.getByRole("button", { name: "Download import report" }));
+      return { status, report: JSON.parse(await readBlob(blobs[blobs.length - 1])) };
+    }
+
+    it("says that one issue got another number", async () => {
+      const { status } = await importAndReadReport({ number_collisions: [collision(1, 340, 341)] });
+      expect(status).toHaveTextContent("1 issue got another number because its own was already in use.");
+    });
+
+    it("says how many issues got another number", async () => {
+      const { status } = await importAndReadReport({
+        number_collisions: [collision(1, 340, 342), collision(2, 341, 343)],
+      });
+      expect(status).toHaveTextContent("2 issues got another number because theirs were already in use.");
+    });
+
+    it("lists the source key and the new key of each collision in the report", async () => {
+      const { report } = await importAndReadReport({ number_collisions: [collision(1, 340, 341)] });
+      expect(report.number_collisions).toEqual([
+        { source_key: "KEY-340", issue_key: "KEY-341", ...collision(1, 340, 341) },
+      ]);
+    });
+
+    it.each([
+      ["no collision", { number_collisions: [] }],
+      ["a server that does not send the field", {}],
+    ])("says nothing about numbers and reports an empty list for %s", async (_, response) => {
+      const { status, report } = await importAndReadReport(response);
+      expect(status).toHaveTextContent("1 created");
+      expect(status).not.toHaveTextContent("another number");
+      expect(report.number_collisions).toEqual([]);
+    });
+  });
+
   it("stops copying when the panel is closed: no new requests, no toast, nothing reported", async () => {
     const issues = Array.from({ length: 6 }, (_, i) => ({
       external_id: `PLAT-${i + 1}`, title: `Ticket ${i + 1}`, description: null, issue_type: "task",
