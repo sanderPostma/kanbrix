@@ -280,6 +280,54 @@ pub fn attachment_placeholder(filename: &str) -> String {
     format!("<em>[Attachment in Jira: {}]</em>", escape_html(filename))
 }
 
+/// The media nodes of a document that stand for one of the issue's own files, in
+/// document order. An external image (`type: external`) is a link to somewhere
+/// else, not a file of the issue, and is left out. A `mediaSingle` or
+/// `mediaGroup` without media children stands for itself, as its placeholder
+/// does.
+fn file_nodes(value: &Value) -> Vec<&Value> {
+    fn walk<'a>(node: &'a Value, out: &mut Vec<&'a Value>) {
+        let kind = node.get("type").and_then(Value::as_str);
+        let children = node.get("content").and_then(Value::as_array);
+        let embeds_itself = match kind {
+            Some("media" | "mediaInline") => true,
+            Some("mediaSingle" | "mediaGroup") => !children.is_some_and(|c| {
+                c.iter()
+                    .any(|child| child.get("type").and_then(Value::as_str) == Some("media"))
+            }),
+            _ => false,
+        };
+        if embeds_itself && attr_str(node, "type") != Some("external") {
+            out.push(node);
+        }
+        for child in children.into_iter().flatten() {
+            walk(child, out);
+        }
+    }
+    let mut nodes = Vec::new();
+    walk(value, &mut nodes);
+    nodes
+}
+
+/// Names of the files a document embeds (the `alt` of its media nodes), in
+/// document order; the same names the placeholders carry. External images have
+/// none.
+pub fn media_names(value: &Value) -> Vec<String> {
+    file_nodes(value)
+        .into_iter()
+        .filter_map(|node| attr_str(node, "alt").filter(|name| !name.is_empty()))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether the document embeds a file (not an external image) that has no usable
+/// name, so no placeholder can say which of the issue's files it is.
+pub fn has_unnamed_file(value: &Value) -> bool {
+    file_nodes(value)
+        .into_iter()
+        .any(|node| attr_str(node, "alt").is_none_or(str::is_empty))
+}
+
 fn media_placeholder(node: &Value, out: &mut String) {
     match attr_str(node, "alt") {
         Some(filename) => out.push_str(&attachment_placeholder(filename)),
@@ -478,6 +526,15 @@ pub(crate) fn escape_html(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     escape_into(text, &mut out);
     out
+}
+
+/// Reverses [`escape_html`].
+pub(crate) fn unescape_html(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
 }
 
 fn escape_into(text: &str, out: &mut String) {
@@ -1069,5 +1126,70 @@ mod tests {
             adf_to_html(&adf).as_deref(),
             Some("<p>&lt;script&gt;&quot;x&quot; &amp; &#39;y&#39;&lt;/script&gt;</p>")
         );
+    }
+
+    #[test]
+    fn media_names_lists_the_files_a_document_embeds_in_order() {
+        use super::media_names;
+        let doc = json!({"type": "doc", "content": [
+            {"type": "mediaSingle", "content": [{"type": "media", "attrs": {"alt": "a&b.png"}}]},
+            {"type": "paragraph", "content": [{"type": "mediaInline", "attrs": {"alt": "clip.mp4"}}]},
+            {"type": "mediaGroup", "content": [
+                {"type": "media", "attrs": {"alt": "x.pdf"}},
+                {"type": "media", "attrs": {"alt": ""}},
+                {"type": "media", "attrs": {}}
+            ]},
+            {"type": "mediaSingle", "attrs": {"alt": "own.png"}},
+            {"type": "paragraph", "attrs": {"alt": "not-media.png"}}
+        ]});
+        assert_eq!(
+            media_names(&doc),
+            ["a&b.png", "clip.mp4", "x.pdf", "own.png"]
+        );
+        assert!(media_names(&json!("Server text")).is_empty());
+    }
+
+    #[test]
+    fn external_media_is_no_file_and_nameless_files_are_noticed() {
+        use super::{has_unnamed_file, media_names};
+        let file = |attrs: serde_json::Value| json!({"type": "mediaSingle", "content": [{"type": "media", "attrs": attrs}]});
+        let doc = |nodes: serde_json::Value| json!({"type": "doc", "content": nodes});
+        // An external image is a link, never one of the issue's files.
+        let external = doc(json!([file(
+            json!({"type": "external", "url": "https://example.test/a.png", "alt": "plan.pdf"})
+        )]));
+        assert!(media_names(&external).is_empty());
+        assert!(!has_unnamed_file(&external));
+        let external_nameless = doc(json!([file(
+            json!({"type": "external", "url": "https://example.test/a.png"})
+        )]));
+        assert!(!has_unnamed_file(&external_nameless));
+        // A file without an `alt`, or with an empty one, is a file nobody can name.
+        for attrs in [
+            json!({"type": "file", "id": "x"}),
+            json!({"type": "file", "id": "x", "alt": ""}),
+            json!({"id": "x"}),
+        ] {
+            assert!(has_unnamed_file(&doc(json!([file(attrs)]))));
+        }
+        let inline = doc(
+            json!([{"type": "paragraph", "content": [{"type": "mediaInline", "attrs": {"id": "y"}}]}]),
+        );
+        assert!(has_unnamed_file(&inline));
+        // Named files are fine, and so is a document without media.
+        let named = doc(json!([file(
+            json!({"type": "file", "id": "x", "alt": "a.png"})
+        )]));
+        assert!(!has_unnamed_file(&named));
+        assert_eq!(media_names(&named), ["a.png"]);
+        assert!(!has_unnamed_file(&json!("Server text")));
+        // A file with an alt next to an external one: only the file counts.
+        let mixed = doc(json!([
+            file(
+                json!({"type": "external", "url": "https://example.test/a.png", "alt": "ext.png"})
+            ),
+            file(json!({"type": "file", "id": "x", "alt": "own.png"})),
+        ]));
+        assert_eq!(media_names(&mixed), ["own.png"]);
     }
 }
