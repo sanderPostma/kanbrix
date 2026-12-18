@@ -518,3 +518,210 @@ async fn active_content_attachments_force_download_even_with_inline() {
         std::env::remove_var("STORAGE_LOCAL_PATH");
     }
 }
+
+#[tokio::test]
+async fn attachment_download_supports_byte_ranges() {
+    let _storage_lock = ATTACHMENT_STORAGE_LOCK.lock().await;
+    let storage_root = std::env::temp_dir().join(format!("kanbrix-ranges-{}", Uuid::new_v4()));
+    let previous_storage_root = std::env::var_os("STORAGE_LOCAL_PATH");
+    std::env::set_var("STORAGE_LOCAL_PATH", &storage_root);
+
+    let pool = test_pool().await;
+    let member = fixture(&pool, "Member").await;
+    let outsider = fixture(&pool, "Member").await;
+    let app = test_router(pool.clone());
+    let payload = b"0123456789abcdef";
+    let uploaded = app
+        .clone()
+        .oneshot(attachment_upload_request_with_type(
+            member.issue_id,
+            &member.token,
+            "range-test-boundary",
+            "clip.mp4",
+            "file",
+            "video/mp4",
+            payload,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(uploaded.status(), StatusCode::CREATED);
+    let attachment: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(uploaded.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let uri = format!(
+        "/api/v1/issues/{}/attachments/{}?inline=true",
+        member.issue_id,
+        attachment["id"].as_str().unwrap()
+    );
+    let get = |range: Option<&str>, token: &str| {
+        let mut request = bearer_request(uri.clone(), token);
+        if let Some(range) = range {
+            request
+                .headers_mut()
+                .insert(header::RANGE, range.parse().unwrap());
+        }
+        app.clone().oneshot(request)
+    };
+
+    /// Range header, status, Content-Range and body.
+    type Case<'a> = (Option<&'a str>, StatusCode, Option<&'a str>, &'a [u8]);
+    let cases: [Case; 8] = [
+        (None, StatusCode::OK, None, payload),
+        (
+            Some("bytes=0-3"),
+            StatusCode::PARTIAL_CONTENT,
+            Some("bytes 0-3/16"),
+            b"0123",
+        ),
+        (
+            Some("bytes=10-"),
+            StatusCode::PARTIAL_CONTENT,
+            Some("bytes 10-15/16"),
+            b"abcdef",
+        ),
+        (
+            Some("bytes=-4"),
+            StatusCode::PARTIAL_CONTENT,
+            Some("bytes 12-15/16"),
+            b"cdef",
+        ),
+        (
+            Some("bytes=14-999"),
+            StatusCode::PARTIAL_CONTENT,
+            Some("bytes 14-15/16"),
+            b"ef",
+        ),
+        (
+            Some("bytes=16-"),
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            Some("bytes */16"),
+            b"",
+        ),
+        // Multiple ranges and other units are ignored, as RFC 9110 allows.
+        (Some("bytes=0-1,4-5"), StatusCode::OK, None, payload),
+        (Some("items=0-1"), StatusCode::OK, None, payload),
+    ];
+    for (range, status, content_range, body) in cases {
+        let response = get(range, &member.token).await.unwrap();
+        assert_eq!(response.status(), status, "{range:?}");
+        let headers = response.headers().clone();
+        assert_eq!(headers[header::ACCEPT_RANGES], "bytes", "{range:?}");
+        assert_eq!(
+            headers
+                .get(header::CONTENT_RANGE)
+                .map(|v| v.to_str().unwrap()),
+            content_range,
+            "{range:?}"
+        );
+        assert_eq!(
+            headers[header::CONTENT_LENGTH],
+            body.len().to_string().as_str(),
+            "{range:?}"
+        );
+        assert_eq!(headers["content-security-policy"], "sandbox", "{range:?}");
+        // An error describes no file, so it must not carry the type or name of one.
+        let has_file = status != StatusCode::RANGE_NOT_SATISFIABLE;
+        assert_eq!(
+            headers
+                .get(header::CONTENT_TYPE)
+                .map(|v| v.to_str().unwrap()),
+            has_file.then_some("video/mp4"),
+            "{range:?}"
+        );
+        assert_eq!(
+            headers.contains_key(header::CONTENT_DISPOSITION),
+            has_file,
+            "{range:?}"
+        );
+        let received = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(received.as_ref(), body, "{range:?}");
+    }
+
+    // No validator is sent, so If-Range can never match: serve the whole file.
+    let mut request = bearer_request(uri.clone(), &member.token);
+    request
+        .headers_mut()
+        .insert(header::RANGE, "bytes=0-3".parse().unwrap());
+    request
+        .headers_mut()
+        .insert(header::IF_RANGE, "\"stale\"".parse().unwrap());
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let received = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(received.as_ref(), payload);
+
+    // Ranges are only defined for GET: HEAD always describes the whole file.
+    for range in ["bytes=0-3", "bytes=16-"] {
+        let mut request = bearer_request(uri.clone(), &member.token);
+        *request.method_mut() = Method::HEAD;
+        request
+            .headers_mut()
+            .insert(header::RANGE, range.parse().unwrap());
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{range}");
+        assert_eq!(response.headers()[header::CONTENT_LENGTH], "16", "{range}");
+        assert!(!response.headers().contains_key(header::CONTENT_RANGE));
+        let received = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(received.is_empty(), "{range}");
+    }
+
+    let response = get(Some("bytes=0-3"), &outsider.token).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // Storage decides the size, also when the attachment row says otherwise.
+    let stored = storage_root.join(attachment["id"].as_str().unwrap());
+    for (content, range, status, content_range, body) in [
+        (
+            "0123456789",
+            "bytes=8-",
+            StatusCode::PARTIAL_CONTENT,
+            "bytes 8-9/10",
+            "89",
+        ),
+        (
+            "0123456789",
+            "bytes=12-",
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            "bytes */10",
+            "",
+        ),
+        (
+            "0123456789abcdefghij",
+            "bytes=-4",
+            StatusCode::PARTIAL_CONTENT,
+            "bytes 16-19/20",
+            "ghij",
+        ),
+    ] {
+        tokio::fs::write(&stored, content).await.unwrap();
+        let response = get(Some(range), &member.token).await.unwrap();
+        assert_eq!(response.status(), status, "{range}");
+        assert_eq!(response.headers()[header::CONTENT_RANGE], content_range);
+        let received = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(received.as_ref(), body.as_bytes(), "{range}");
+    }
+    tokio::fs::remove_file(&stored).await.unwrap();
+    for range in ["bytes=0-3", "bytes=99-"] {
+        let response = get(Some(range), &member.token).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{range}");
+    }
+
+    cleanup(&pool, &[member, outsider]).await;
+    let _ = tokio::fs::remove_dir_all(&storage_root).await;
+    if let Some(previous) = previous_storage_root {
+        std::env::set_var("STORAGE_LOCAL_PATH", previous);
+    } else {
+        std::env::remove_var("STORAGE_LOCAL_PATH");
+    }
+}
