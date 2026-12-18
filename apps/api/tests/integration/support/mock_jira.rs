@@ -28,6 +28,10 @@
 //! 20 embedded comments, 100 comments per comment page, and a page cap on the
 //! Server search. Requests are counted per route, the largest response is
 //! recorded, and faults can be switched on through `MockJira::set`.
+//!
+//! Order-dependent tests do not sleep: `MockJira::hold(route)` stops the next
+//! request on that route when it arrives, `Held::arrived` waits for it and
+//! `Held::release` lets it go on. Its answer is computed after the release.
 
 use axum::{
     body::{to_bytes, Body, Bytes},
@@ -46,6 +50,7 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::Duration;
+use tokio::sync::Semaphore;
 
 pub const PROJECT_ID: &str = "10000";
 pub const PROJECT_KEY: &str = "KEY";
@@ -74,6 +79,8 @@ pub struct Settings {
     pub retriable: HashSet<u64>,
     /// Issue numbers whose fetch answers 503.
     pub fail_ids: HashSet<u64>,
+    /// Every request answers 503, the project lookup included.
+    pub outage: bool,
     /// Server answers 400 for `id in (...)` when one id does not exist.
     pub server_400_on_missing: bool,
     /// Every page token is refused with 400.
@@ -121,6 +128,7 @@ impl Default for Settings {
             moved: HashSet::new(),
             retriable: HashSet::new(),
             fail_ids: HashSet::new(),
+            outage: false,
             server_400_on_missing: true,
             expire_page_tokens: false,
             empty_page_at: None,
@@ -152,8 +160,40 @@ pub struct Seen {
     pub authorization: Option<String>,
 }
 
+/// One request that the mock stops until the test lets it go on.
+struct Hold {
+    route: String,
+    matches: Box<dyn Fn(&str) -> bool + Send + Sync>,
+    taken: bool,
+    arrived: Arc<Semaphore>,
+    release: Arc<Semaphore>,
+}
+
+/// The test's end of a `MockJira::hold`.
+pub struct Held {
+    arrived: Arc<Semaphore>,
+    release: Arc<Semaphore>,
+}
+
+impl Held {
+    /// Waits until the held request has reached the mock. Fails the test after 10 seconds.
+    pub async fn arrived(&self) {
+        let permit = tokio::time::timeout(Duration::from_secs(10), self.arrived.acquire())
+            .await
+            .expect("the request this hold waits for never arrived")
+            .unwrap();
+        permit.forget();
+    }
+
+    /// Lets the held request go on.
+    pub fn release(&self) {
+        self.release.add_permits(1);
+    }
+}
+
 struct Shared {
     count: u64,
+    holds: Mutex<Vec<Hold>>,
     settings: Mutex<Settings>,
     seen: Mutex<Vec<Seen>>,
     requests: AtomicU64,
@@ -179,6 +219,7 @@ impl MockJira {
     pub async fn new(count: u64) -> Self {
         let shared = Arc::new(Shared {
             count,
+            holds: Mutex::new(Vec::new()),
             settings: Mutex::new(Settings::default()),
             seen: Mutex::new(Vec::new()),
             requests: AtomicU64::new(0),
@@ -231,6 +272,29 @@ impl MockJira {
             Some(EMAIL.to_string()),
             TOKEN.to_string(),
         )
+    }
+
+    /// Stops the next request on `route` (`"POST /rest/api/3/issue/bulkfetch"`)
+    /// that no other hold has taken, until `release`.
+    pub fn hold(&self, route: &str) -> Held {
+        self.hold_when(route, |_| true)
+    }
+
+    /// Like `hold`, for the next request whose body satisfies `matches`.
+    pub fn hold_when(
+        &self,
+        route: &str,
+        matches: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) -> Held {
+        let (arrived, release) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+        self.shared.holds.lock().unwrap().push(Hold {
+            route: route.to_string(),
+            matches: Box::new(matches),
+            taken: false,
+            arrived: arrived.clone(),
+            release: release.clone(),
+        });
+        Held { arrived, release }
     }
 
     /// Changes the settings; takes effect for the next request.
@@ -504,18 +568,40 @@ async fn gate(State(shared): Sh, request: Request, next: Next) -> Response {
             .map(MatchedPath::as_str)
             .unwrap_or_else(|| parts.uri.path())
     );
+    let body_text = String::from_utf8_lossy(&bytes).into_owned();
+    let held = {
+        let mut holds = shared.holds.lock().unwrap();
+        holds
+            .iter_mut()
+            .find(|hold| !hold.taken && hold.route == route && (hold.matches)(&body_text))
+            .map(|hold| {
+                hold.taken = true;
+                (hold.arrived.clone(), hold.release.clone())
+            })
+    };
     shared.seen.lock().unwrap().push(Seen {
         route,
         query: parts.uri.query().unwrap_or_default().to_string(),
-        body: String::from_utf8_lossy(&bytes).into_owned(),
+        body: body_text,
         authorization: parts
             .headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string),
     });
+    let settings = if let Some((arrived, release)) = held {
+        arrived.add_permits(1);
+        release.acquire().await.unwrap().forget();
+        // What the test changed while the request waited applies to its answer.
+        shared.settings.lock().unwrap().clone()
+    } else {
+        settings
+    };
     if settings.delay_ms > 0 {
         tokio::time::sleep(Duration::from_millis(settings.delay_ms)).await;
+    }
+    if settings.outage {
+        return text_error(StatusCode::SERVICE_UNAVAILABLE);
     }
     if settings.unauthorized_after.is_some_and(|after| nth > after) {
         return text_error(StatusCode::UNAUTHORIZED);
