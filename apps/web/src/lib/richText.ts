@@ -10,7 +10,7 @@ export function sanitizeRichText(content: string) {
       "div", "p", "br", "strong", "b", "em", "i", "u", "s", "strike",
       "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "blockquote",
       "code", "pre", "a", "img", "video", "source", "table", "thead", "tbody", "tr", "th", "td",
-      "del", "ins", "mark", "hr", "span",
+      "del", "ins", "mark", "hr", "span", "sub", "sup",
     ],
     ALLOWED_ATTR: [
       "href", "src", "alt", "title", "class", "align", "colspan", "rowspan", "start",

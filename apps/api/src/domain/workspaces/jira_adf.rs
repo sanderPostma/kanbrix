@@ -360,6 +360,20 @@ mod tests {
     }
 
     #[test]
+    fn sub_and_superscript_are_kept() {
+        let adf = doc(json!([{"type": "paragraph", "content": [
+            text("H"),
+            marked("2", json!([{"type": "subsup", "attrs": {"type": "sub"}}])),
+            text("O x"),
+            marked("2", json!([{"type": "subsup", "attrs": {"type": "sup"}}])),
+        ]}]));
+        assert_eq!(
+            adf_to_html(&adf).as_deref(),
+            Some("<p>H<sub>2</sub>O x<sup>2</sup></p>")
+        );
+    }
+
+    #[test]
     fn media_is_noted_and_empty_documents_are_none() {
         let adf = doc(
             json!([{"type": "mediaSingle", "content": [{"type": "media", "attrs": {"type": "file", "id": "x"}}]}]),
