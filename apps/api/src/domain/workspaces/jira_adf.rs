@@ -138,7 +138,7 @@ fn render(node: &Value, out: &mut String) {
             }
         }
         "mediaSingle" => media_single(node, out),
-        "mediaGroup" => out.push_str("<p><em>[Attachment in Jira]</em></p>"),
+        "mediaGroup" => media_group(node, out),
         "media" | "mediaInline" => media(node, out),
         // Unknown and macro nodes: keep whatever readable content they carry.
         _ => children(node, out),
@@ -274,15 +274,52 @@ fn table_cell(tag: &str, node: &Value, spans: bool, out: &mut String) {
     out.push('>');
 }
 
-const ATTACHMENT_PLACEHOLDER: &str = "<em>[Attachment in Jira]</em>";
+/// The inline note that stands in for an embedded Jira attachment. Named after the
+/// file when Jira gives its name (`alt`), so the attachment import can find and replace it.
+pub fn attachment_placeholder(filename: &str) -> String {
+    format!("<em>[Attachment in Jira: {}]</em>", escape_html(filename))
+}
 
-/// Jira attachments cannot be fetched, so they stay a placeholder. An external image is a
+fn media_placeholder(node: &Value, out: &mut String) {
+    match attr_str(node, "alt") {
+        Some(filename) => out.push_str(&attachment_placeholder(filename)),
+        None => out.push_str(UNNAMED_PLACEHOLDER),
+    }
+}
+
+const UNNAMED_PLACEHOLDER: &str = "<em>[Attachment in Jira]</em>";
+
+/// Jira attachments become a placeholder that the attachment import links. An external image is a
 /// link, never an embed: embedding would make every reader's browser call a third party.
 fn media(node: &Value, out: &mut String) {
-    let external = attr_str(node, "type") == Some("external");
-    match attr_str(node, "url").filter(|u| external && safe_href(u)) {
+    if attr_str(node, "type") != Some("external") {
+        return media_placeholder(node, out);
+    }
+    match attr_str(node, "url").filter(|u| safe_href(u)) {
         Some(url) => link(url, attr_str(node, "alt").unwrap_or(url), out),
-        None => out.push_str(ATTACHMENT_PLACEHOLDER),
+        // No name: it is not one of the issue's files, so it must not be linked to one.
+        None => out.push_str(UNNAMED_PLACEHOLDER),
+    }
+}
+
+/// One paragraph per file, so each placeholder can be replaced on its own.
+fn media_group(node: &Value, out: &mut String) {
+    let media_nodes: Vec<&Value> = node
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|child| child.get("type").and_then(Value::as_str) == Some("media"))
+        .collect();
+    if media_nodes.is_empty() {
+        out.push_str("<p>");
+        media_placeholder(node, out);
+        out.push_str("</p>");
+    }
+    for item in media_nodes {
+        out.push_str("<p>");
+        media(item, out);
+        out.push_str("</p>");
     }
 }
 
@@ -301,7 +338,7 @@ fn media_single(node: &Value, out: &mut String) {
         }
     }
     if !any {
-        out.push_str(ATTACHMENT_PLACEHOLDER);
+        media_placeholder(node, out);
     }
     out.push_str("</p>");
     for child in content {
@@ -458,7 +495,7 @@ fn escape_into(text: &str, out: &mut String) {
 
 #[cfg(test)]
 mod tests {
-    use super::adf_to_html;
+    use super::{adf_to_html, attachment_placeholder};
     use serde_json::json;
 
     fn text(t: &str) -> serde_json::Value {
@@ -992,6 +1029,27 @@ mod tests {
         );
         assert_eq!(adf_to_html(&doc(json!([]))), None);
         assert_eq!(adf_to_html(&json!(null)), None);
+    }
+
+    #[test]
+    fn media_with_filename_gets_a_named_placeholder() {
+        let adf = doc(json!([
+            {"type": "mediaSingle", "content": [{"type": "media", "attrs": {"type": "file", "id": "x", "alt": "a&b.png"}}]},
+            {"type": "paragraph", "content": [{"type": "mediaInline", "attrs": {"id": "y", "alt": "clip.mp4"}}]},
+            {"type": "mediaGroup", "content": [{"type": "media", "attrs": {"type": "file", "id": "z", "alt": ""}}]}
+        ]));
+        assert_eq!(
+            adf_to_html(&adf).as_deref(),
+            Some(concat!(
+                "<p><em>[Attachment in Jira: a&amp;b.png]</em></p>",
+                "<p><em>[Attachment in Jira: clip.mp4]</em></p>",
+                "<p><em>[Attachment in Jira]</em></p>"
+            ))
+        );
+        assert_eq!(
+            attachment_placeholder("a&b.png"),
+            "<em>[Attachment in Jira: a&amp;b.png]</em>"
+        );
     }
 
     #[test]
