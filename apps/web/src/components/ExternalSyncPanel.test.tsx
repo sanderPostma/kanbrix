@@ -307,7 +307,7 @@ describe("ExternalSyncPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Download import report" }));
     const report = JSON.parse(await readBlob(blobs[blobs.length - 1]));
     expect(report.content_failures).toEqual([{ issue_key: "PLAT-3", error: "Jira refused" }]);
-    expect(report.excluded_fields).toEqual(["attachments"]);
+    expect(report.excluded_fields).toEqual([]);
   });
 
   it("refreshes cached data after copying comments even when nothing failed", async () => {
@@ -350,9 +350,231 @@ describe("ExternalSyncPanel", () => {
     expect(invalidate).toHaveBeenCalledTimes(2);
   });
 
+  describe("attachments option", () => {
+    const attachment = (n: number, size: number) => ({
+      id: `att-${n}`, filename: `file-${n}.png`, size, mime_type: "image/png",
+    });
+    const issue = (n: number, attachments?: ReturnType<typeof attachment>[]) => ({
+      external_id: `PLAT-${n}`, title: `Ticket ${n}`, description: null,
+      issue_type: "task", priority: "medium", status: "Open", labels: [],
+      ...(attachments ? { attachments } : {}),
+    });
+
+    async function previewAndSync(
+      issues: ReturnType<typeof issue>[],
+      respond: (path: string, body: Record<string, unknown>) => unknown = () => ({ imported: 1, updated: 0 }),
+      { untick = false, flag = { content_copy: true } as Record<string, unknown> } = {},
+    ) {
+      vi.mocked(request).mockReset();
+      vi.mocked(request).mockImplementation(async (path, options) => {
+        if (path.endsWith("/sync/preview")) return {
+          provider: "jira", project_name: "Platform", project_key: "PLAT", statuses: ["Open"], ...flag, issues,
+        };
+        if (path === "/projects/p-1/workflow") return { revision: 1, columns: [{ id: "column-1", name: "Todo" }] };
+        if (path.endsWith("/sync/import")) return {
+          project_id: "p-1", project_key: "PLAT", imported_count: issues.length, updated_count: 0, skipped_count: 0,
+          outcomes: issues.map((it, i) => ({ row: i + 1, external_id: it.external_id, issue_id: `id-${i + 1}`, result: "created" })),
+        };
+        const result = respond(path, JSON.parse(String(options?.body)));
+        if (result instanceof Error) throw result;
+        return result;
+      });
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <MemoryRouter>
+            <ExternalSyncPanel workspaceId="ws-1" jiraOnly />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+      fireEvent.change(screen.getByLabelText("Jira Base URL"), { target: { value: "https://example.atlassian.net" } });
+      fireEvent.change(screen.getByLabelText("Jira API Token"), { target: { value: "secret-token" } });
+      fireEvent.change(screen.getByLabelText("Jira Project Key"), { target: { value: "PLAT" } });
+      fireEvent.click(screen.getByRole("button", { name: /Fetch & Preview Tickets/ }));
+      await screen.findByText(/Jira tickets? in preview/);
+      if (untick) fireEvent.click(screen.getByRole("checkbox", { name: /Import attachments/ }));
+      fireEvent.change(screen.getByRole("combobox", { name: "Destination project" }), { target: { value: "p-1" } });
+      fireEvent.change(await screen.findByRole("combobox", { name: "Map status Open" }), { target: { value: "column-1" } });
+      fireEvent.click(screen.getByRole("button", { name: /^Sync \d+ Tickets? to Kanbrix$/ }));
+      await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("PLAT:"), { timeout: 4000 });
+    }
+
+    const attachmentCalls = () => vi.mocked(request).mock.calls
+      .filter(([path]) => path.endsWith("/sync/jira/attachments"))
+      .map(([path, options]) => ({ path, options, body: JSON.parse(String(options?.body)) }));
+
+    async function downloadReport() {
+      const blobs: Blob[] = [];
+      const original = { create: URL.createObjectURL, revoke: URL.revokeObjectURL };
+      URL.createObjectURL = (blob: Blob) => { blobs.push(blob); return "blob:report"; };
+      URL.revokeObjectURL = vi.fn();
+      const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+      onTestFinished(() => {
+        click.mockRestore();
+        URL.createObjectURL = original.create;
+        URL.revokeObjectURL = original.revoke;
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Download import report" }));
+      return JSON.parse(await readBlob(blobs[blobs.length - 1]));
+    }
+
+    it("shows a checked checkbox with the file count and size when the preview has attachments", async () => {
+      vi.mocked(request).mockReset();
+      vi.mocked(request).mockImplementation(async path => {
+        if (path.endsWith("/sync/preview")) return {
+          provider: "jira", project_name: "Platform", project_key: "PLAT", statuses: ["Open"], content_copy: true,
+          issues: [issue(1, [attachment(1, 500_000), attachment(2, 400_000)]), issue(2), issue(3, [attachment(3, 300_000)])],
+        };
+        return { revision: 1, columns: [] };
+      });
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <MemoryRouter><ExternalSyncPanel workspaceId="ws-1" jiraOnly /></MemoryRouter>
+        </QueryClientProvider>,
+      );
+      fireEvent.change(screen.getByLabelText("Jira Base URL"), { target: { value: "https://example.atlassian.net" } });
+      fireEvent.change(screen.getByLabelText("Jira API Token"), { target: { value: "secret-token" } });
+      fireEvent.change(screen.getByLabelText("Jira Project Key"), { target: { value: "PLAT" } });
+      fireEvent.click(screen.getByRole("button", { name: /Fetch & Preview Tickets/ }));
+      const box = await screen.findByRole("checkbox", { name: "Import attachments (3 files, 1.2 MB)" });
+      expect(box).toBeChecked();
+      expect(screen.getByText(/Imports title, description.*comments, attachments and source ID/)).toBeInTheDocument();
+    });
+
+    it.each([
+      ["absent (a preview saved before it existed)", {}],
+      ["false (Jira Server or Data Center)", { content_copy: false }],
+    ])("offers no checkbox and makes no copy requests when content_copy is %s", async (_name, flag) => {
+      await previewAndSync([issue(1, [attachment(1, 500_000)])], undefined, { flag });
+      expect(screen.queryByRole("checkbox", { name: /Import attachments/ })).not.toBeInTheDocument();
+      expect(screen.getByText(/Imports title, description/)).toHaveTextContent("Attachments and comments are excluded.");
+      expect(vi.mocked(request).mock.calls.filter(([path]) => path.includes("/sync/jira/"))).toEqual([]);
+    });
+
+    it("says comments and attachments while files are copied", async () => {
+      await previewAndSync([issue(1, [attachment(1, 1000)])]);
+      expect(screen.getByText("Copying comments and attachments: 1 / 1 issues")).toBeInTheDocument();
+    });
+
+    it("says only comments when the box is unticked or no issue has files", async () => {
+      await previewAndSync([issue(1, [attachment(1, 1000)])], undefined, { untick: true });
+      expect(screen.getByText("Copying comments: 1 / 1 issues")).toBeInTheDocument();
+      cleanup();
+      await previewAndSync([issue(1)]);
+      expect(screen.getByText("Copying comments: 1 / 1 issues")).toBeInTheDocument();
+    });
+
+    it("uses the singular for one file", async () => {
+      await previewAndSync([issue(1, [attachment(1, 2_000_000)])]);
+      expect(screen.getByRole("checkbox", { name: "Import attachments (1 file, 2.0 MB)" })).toBeInTheDocument();
+    });
+
+    it("omits the checkbox when no issue has attachments and makes no attachment calls", async () => {
+      await previewAndSync([issue(1), issue(2)]);
+      expect(screen.queryByRole("checkbox", { name: /Import attachments/ })).not.toBeInTheDocument();
+      expect(attachmentCalls()).toHaveLength(0);
+    });
+
+    it("copies attachments after the comments call, only for issues that have them", async () => {
+      const order: string[] = [];
+      await previewAndSync(
+        [issue(1, [attachment(1, 1000), attachment(2, 2000)]), issue(2), issue(3, [attachment(3, 3000)])],
+        (path, body) => {
+          order.push(`${path.split("/").pop()}:${body.issue_key ?? body.issue_id}`);
+          return path.endsWith("/attachments") ? { imported: 1, skipped: 0, failed: [] } : { imported: 1, updated: 0 };
+        },
+      );
+      const calls = attachmentCalls();
+      expect(calls.map(c => c.body.issue_id).sort()).toEqual(["id-1", "id-1", "id-3"]);
+      expect(calls.every(c => c.path === "/workspaces/ws-1/sync/jira/attachments" && c.options?.method === "POST")).toBe(true);
+      const first = calls.filter(c => c.body.issue_id === "id-1").map(c => c.body);
+      expect(first[0]).toMatchObject({ base_url: "https://example.atlassian.net", token: "secret-token", issue_id: "id-1" });
+      // One request per file, in listed order, naming only the file: the server
+      // reads name, size and type from Jira.
+      expect(first.map(body => body.attachments)).toEqual([[{ id: "att-1" }], [{ id: "att-2" }]]);
+      expect(first.every(body => !("all_attachments" in body))).toBe(true);
+      expect(order.indexOf("comments:PLAT-1")).toBeLessThan(order.indexOf("attachments:id-1"));
+      expect(order.indexOf("comments:PLAT-3")).toBeLessThan(order.indexOf("attachments:id-3"));
+      expect(order.filter(entry => entry.startsWith("comments:"))).toHaveLength(3);
+      const report = await downloadReport();
+      expect(report.excluded_fields).toEqual([]);
+      expect(report.content_failures).toEqual([]);
+    });
+
+    it("makes no attachment calls and reports attachments as excluded when unchecked", async () => {
+      await previewAndSync([issue(1, [attachment(1, 1000)])], undefined, { untick: true });
+      expect(attachmentCalls()).toHaveLength(0);
+      const report = await downloadReport();
+      expect(report.excluded_fields).toEqual(["attachments"]);
+    });
+
+    it("records per-file failures and thrown errors in the report and the failure count", async () => {
+      await previewAndSync(
+        [issue(1, [attachment(1, 1000), attachment(2, 1000)]), issue(2, [attachment(3, 1000)]), issue(3, [attachment(4, 1000)])],
+        (path, body) => {
+          if (path.endsWith("/comments")) return body.issue_key === "PLAT-3"
+            ? new ApiError(502, "BAD_REQUEST", "Comments refused") : { imported: 1, updated: 0 };
+          if (body.issue_id === "id-1") return (body.attachments as { id: string }[])[0].id === "att-2"
+            ? { imported: 0, skipped: 0, failed: [{ filename: "file-2.png", reason: "too large" }] }
+            : { imported: 1, skipped: 0, failed: [] };
+          if (body.issue_id === "id-2") return new ApiError(502, "BAD_REQUEST", "Jira refused");
+          return { imported: 1, skipped: 0, failed: [] };
+        },
+      );
+      // comments failed for PLAT-3, so none of its files were copied
+      expect(attachmentCalls().map(c => c.body.issue_id).sort()).toEqual(["id-1", "id-1", "id-2"]);
+      expect(screen.getByRole("status")).toHaveTextContent(/3 issues could not be fully copied/);
+      const report = await downloadReport();
+      expect(report.content_failures).toEqual([
+        { issue_key: "PLAT-1", error: "file-2.png: too large" },
+        { issue_key: "PLAT-2", error: "file-3.png: Jira refused" },
+        { issue_key: "PLAT-3", error: "Comments refused" },
+        { issue_key: "PLAT-3", error: "Files were not copied because the comments could not be read. Run the import again." },
+      ]);
+    });
+
+    it("counts distinct issues in the status line and orders the report by issue then filename", async () => {
+      await previewAndSync(
+        [issue(1, [attachment(1, 1000), attachment(2, 1000), attachment(3, 1000)]), issue(2, [attachment(4, 1000)])],
+        (path, body) => {
+          if (path.endsWith("/comments")) return { imported: 1, updated: 0 };
+          const id = (body.attachments as { id: string }[])[0].id;
+          const reasons: Record<string, [string, string]> = {
+            "att-1": ["file-1.png", "too large"], "att-3": ["file-3.png", "gone"], "att-4": ["file-4.png", "gone"],
+          };
+          const [filename, reason] = reasons[id] ?? [];
+          return { imported: filename ? 0 : 1, skipped: 0, failed: filename ? [{ filename, reason }] : [] };
+        },
+      );
+      expect(screen.getByRole("status")).toHaveTextContent(/2 issues could not be fully copied/);
+      const report = await downloadReport();
+      expect(report.content_failures).toEqual([
+        { issue_key: "PLAT-1", error: "file-1.png: too large" },
+        { issue_key: "PLAT-1", error: "file-3.png: gone" },
+        { issue_key: "PLAT-2", error: "file-4.png: gone" },
+      ]);
+    });
+
+    it("says 1 issue when a single issue has several failures", async () => {
+      await previewAndSync(
+        [issue(1, [attachment(1, 1000), attachment(2, 1000)])],
+        (path, body) => path.endsWith("/comments")
+          ? { imported: 1, updated: 0 }
+          : { imported: 0, skipped: 0, failed: [
+            { filename: `file-${(body.attachments as { id: string }[])[0].id.slice(4)}.png`, reason: "too large" },
+          ] },
+      );
+      const status = screen.getByRole("status");
+      expect(status).toHaveTextContent(/1 issue could not be fully copied/);
+      expect(status).not.toHaveTextContent(/2 issues/);
+      const report = await downloadReport();
+      expect(report.content_failures).toHaveLength(2);
+    });
+  });
+
   async function copyAndReadReport(
     preview: Record<string, unknown>,
     restricted: Record<string, number>,
+    leftOut: Record<string, string[]> = {},
     others: Record<string, { removed?: number; empty?: number }> = {},
   ) {
     const blobs: Blob[] = [];
@@ -369,6 +591,7 @@ describe("ExternalSyncPanel", () => {
       external_id: `PLAT-${n}`, title: `Ticket ${n}`, description: null,
       issue_type: "task", priority: "medium", status: "Open", labels: [],
     });
+    const count = (preview.issues as unknown[] | undefined)?.length ?? 3;
     vi.mocked(request).mockReset();
     vi.mocked(request).mockImplementation(async (path, options) => {
       if (path.endsWith("/sync/preview")) return {
@@ -377,11 +600,15 @@ describe("ExternalSyncPanel", () => {
       };
       if (path === "/projects/p-1/workflow") return { revision: 1, columns: [{ id: "column-1", name: "Todo" }] };
       if (path.endsWith("/sync/import")) return {
-        project_id: "p-1", project_key: "PLAT", imported_count: 3, updated_count: 0, skipped_count: 0,
-        outcomes: [1, 2, 3].map(n => ({ row: n, external_id: `PLAT-${n}`, issue_id: `id-${n}`, result: "created" })),
+        project_id: "p-1", project_key: "PLAT", imported_count: count, updated_count: 0, skipped_count: 0,
+        outcomes: Array.from({ length: count }, (_, i) => i + 1).map(n => ({ row: n, external_id: `PLAT-${n}`, issue_id: `id-${n}`, result: "created" })),
       };
-      const key = JSON.parse(String(options?.body)).issue_key as string;
-      return { imported: 1, updated: 0, restricted: restricted[key] ?? 0, ...others[key] };
+      const body = JSON.parse(String(options?.body));
+      if (path.endsWith("/attachments")) {
+        const id = body.attachments[0].id as string;
+        return { imported: leftOut[id] ? 0 : 1, skipped: 0, failed: [], left_out: leftOut[id] ?? [] };
+      }
+      return { imported: 1, updated: 0, restricted: restricted[body.issue_key as string] ?? 0, ...others[body.issue_key as string] };
     });
     render(
       <QueryClientProvider client={new QueryClient()}>
@@ -394,10 +621,10 @@ describe("ExternalSyncPanel", () => {
     fireEvent.change(screen.getByLabelText("Jira API Token"), { target: { value: "secret-token" } });
     fireEvent.change(screen.getByLabelText("Jira Project Key"), { target: { value: "PLAT" } });
     fireEvent.click(screen.getByRole("button", { name: /Fetch & Preview Tickets/ }));
-    await screen.findByText("3 Jira tickets in preview");
+    await screen.findByText(`${count} Jira ${count === 1 ? "ticket" : "tickets"} in preview`);
     fireEvent.change(screen.getByRole("combobox", { name: "Destination project" }), { target: { value: "p-1" } });
     fireEvent.change(await screen.findByRole("combobox", { name: "Map status Open" }), { target: { value: "column-1" } });
-    fireEvent.click(screen.getByRole("button", { name: "Sync 3 Tickets to Kanbrix" }));
+    fireEvent.click(screen.getByRole("button", { name: `Sync ${count} ${count === 1 ? "Ticket" : "Tickets"} to Kanbrix` }));
     await screen.findByRole("button", { name: "Download import report" });
     fireEvent.click(screen.getByRole("button", { name: "Download import report" }));
     return JSON.parse(await readBlob(blobs[blobs.length - 1]));
@@ -413,9 +640,41 @@ describe("ExternalSyncPanel", () => {
     expect(report.content_failures).toEqual([]);
   });
 
+  it("says how many files of restricted comments were left out and lists them in the report", async () => {
+    const report = await copyAndReadReport(
+      { content_copy: true, issues: [1, 2, 3].map(n => ({
+        external_id: `PLAT-${n}`, title: `Ticket ${n}`, description: null, issue_type: "task",
+        priority: "medium", status: "Open", labels: [],
+        attachments: [{ id: `att-${n}`, filename: n === 2 ? "other.png" : "plan.pdf", size: 5, mime_type: null }],
+      })) },
+      { "PLAT-1": 1 },
+      { "att-1": ["plan.pdf"], "att-3": ["plan.pdf"] },
+    );
+    expect(screen.getByRole("status")).toHaveTextContent("2 files of restricted comments were not copied.");
+    expect(report.restricted_files).toEqual([
+      { issue_key: "PLAT-1", files: ["plan.pdf"] },
+      { issue_key: "PLAT-3", files: ["plan.pdf"] },
+    ]);
+  });
+
+  it("uses the singular for one file of a restricted comment", async () => {
+    const report = await copyAndReadReport(
+      { content_copy: true, issues: [{
+        external_id: "PLAT-1", title: "Ticket 1", description: null, issue_type: "task",
+        priority: "medium", status: "Open", labels: [],
+        attachments: [{ id: "att-1", filename: "plan.pdf", size: 5, mime_type: null }],
+      }] },
+      {},
+      { "att-1": ["plan.pdf"] },
+    );
+    expect(screen.getByRole("status")).toHaveTextContent("1 file of a restricted comment was not copied.");
+    expect(report.restricted_files).toEqual([{ issue_key: "PLAT-1", files: ["plan.pdf"] }]);
+  });
+
   it("says how many comments Jira no longer returns were removed and lists removed and empty ones in the report", async () => {
     const report = await copyAndReadReport(
       { content_copy: true },
+      {},
       {},
       { "PLAT-1": { removed: 2 }, "PLAT-2": { empty: 1 }, "PLAT-3": { removed: 1, empty: 4 } },
     );
@@ -426,7 +685,7 @@ describe("ExternalSyncPanel", () => {
   });
 
   it("uses the singular for one removed comment and shows nothing when none was removed", async () => {
-    const report = await copyAndReadReport({ content_copy: true }, {}, { "PLAT-2": { removed: 1 } });
+    const report = await copyAndReadReport({ content_copy: true }, {}, {}, { "PLAT-2": { removed: 1 } });
     expect(screen.getByRole("status")).toHaveTextContent("1 comment that Jira no longer returns was removed.");
     expect(report.removed_comments).toEqual([{ issue_key: "PLAT-2", count: 1 }]);
     expect(report.empty_comments).toEqual([]);
@@ -448,7 +707,7 @@ describe("ExternalSyncPanel", () => {
     const report = await copyAndReadReport({ content_copy: true }, {});
     expect(screen.getByRole("status")).not.toHaveTextContent("restricted");
     expect(report.restricted_comments).toEqual([]);
-    expect(report.excluded_fields).toEqual(["attachments"]);
+    expect(report.excluded_fields).toEqual([]);
   });
 
   it.each([
@@ -469,6 +728,7 @@ describe("ExternalSyncPanel", () => {
     const issues = Array.from({ length: 6 }, (_, i) => ({
       external_id: `PLAT-${i + 1}`, title: `Ticket ${i + 1}`, description: null, issue_type: "task",
       priority: "medium", status: "Open", labels: [],
+      attachments: [{ id: `att-${i + 1}`, filename: `f-${i + 1}.png`, size: 1, mime_type: null }],
     }));
     let release: () => void = () => {};
     const gate = new Promise<void>(resolve => { release = resolve; });
@@ -517,6 +777,7 @@ describe("ExternalSyncPanel", () => {
     await new Promise(resolve => setTimeout(resolve, 50));
     expect(vi.mocked(request).mock.calls.length).toBe(before);
     expect(toast).not.toHaveBeenCalled();
+    expect(vi.mocked(request).mock.calls.filter(([path]) => path.endsWith("/attachments"))).toEqual([]);
   });
 });
 

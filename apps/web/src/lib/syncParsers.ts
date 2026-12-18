@@ -10,6 +10,13 @@ export interface PersonMatch extends SourcePerson {
   member_name: string | null;
 }
 
+export interface SourceAttachment {
+  id: string;
+  filename: string;
+  size: number;
+  mime_type?: string | null;
+}
+
 export interface SyncIssueItem {
   external_id: string;
   title: string;
@@ -21,6 +28,7 @@ export interface SyncIssueItem {
   reporter?: SourcePerson;
   /** Absent = unknown, null = unassigned in the source. */
   assignee?: SourcePerson | null;
+  attachments?: SourceAttachment[];
 }
 
 export interface SyncPreviewData {
