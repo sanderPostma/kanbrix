@@ -1410,7 +1410,10 @@ export interface operations {
                 /** @description Serve for in-browser preview when true/1; ignored for HTML/SVG/XML */
                 inline?: boolean;
             };
-            header?: never;
+            header?: {
+                /** @description A single byte range, such as bytes=0-1023 */
+                Range?: string | null;
+            };
             path: {
                 /** @description Issue ID */
                 issue: string;
@@ -1428,6 +1431,22 @@ export interface operations {
                 content: {
                     "application/octet-stream": unknown;
                 };
+            };
+            /** @description The requested byte range */
+            206: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": unknown;
+                };
+            };
+            /** @description The byte range lies outside the file */
+            416: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
