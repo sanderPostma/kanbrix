@@ -5,10 +5,12 @@
 //! them. Nothing here stores or logs them, and no type that holds the token
 //! derives `Debug`.
 
+pub mod scan;
 pub mod store;
 
 use crate::common::auth::AuthenticatedUser;
 use crate::common::error::AppError;
+use crate::common::outbound::pin_public_destination;
 use crate::common::state::AppState;
 use crate::domain::workspaces::jira_content::{
     require_integration_admin, JiraAuth, JiraFetchError,
@@ -27,6 +29,7 @@ use store::{ImportRun, NewRun};
 use uuid::Uuid;
 
 pub use crate::domain::workspaces::jira_source::JiraProject;
+pub use scan::{run_step, StepLimits, StepResult};
 
 /// Jira's answer to the project lookup, as an error that never carries Jira's text.
 fn lookup_error(error: JiraFetchError) -> AppError {
@@ -232,4 +235,70 @@ pub async fn cancel(
     require_integration_admin(&state, ws, user.id).await?;
     let run = store::cancel_run(&state.pool, ws, run_id).await?;
     one(&state.pool, &run).await
+}
+
+/// The step's request. It holds the token, so it has no `Debug`.
+#[derive(Deserialize)]
+pub struct StepRequest {
+    pub email: Option<String>,
+    pub token: String,
+}
+
+/// Does the next work of a Jira run. Permission, the run, its provider, the
+/// approval of the site and the address check happen on every call; the site
+/// is the run's, never the request's, and the login exists only in this request.
+/// The time limits of `StepLimits` bound the work of `run_step` only: the checks
+/// before it, and the address lookup, are not part of them.
+pub async fn step(
+    user: AuthenticatedUser,
+    State(state): State<AppState>,
+    Path((ws, run_id)): Path<(Uuid, Uuid)>,
+    Json(req): Json<StepRequest>,
+) -> Result<Json<StepResult>, AppError> {
+    require_integration_admin(&state, ws, user.id).await?;
+    let run = store::load_run(&state.pool, ws, run_id).await?;
+    if run.provider != "jira" {
+        return Err(AppError::BadRequest(
+            "Only Jira runs are worked in steps".into(),
+        ));
+    }
+    let token = req.token.trim();
+    if token.is_empty() {
+        return Err(AppError::BadRequest("An API token is required".into()));
+    }
+    let allowed_origins: Vec<String> = sqlx::query_scalar(
+        "SELECT jira_allowed_origins FROM integration_settings WHERE workspace_id = $1",
+    )
+    .bind(ws)
+    .fetch_optional(&state.pool)
+    .await?
+    .unwrap_or_default();
+    // Both checks end before any request leaves the server.
+    let url = approved_jira_url(run.base_url.as_deref(), &allowed_origins)?;
+    // No total timeout on the client: `JiraSource` limits each request itself.
+    let client = pin_public_destination(
+        &url,
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .user_agent("Kanbrix-Sync/1.0"),
+    )
+    .await?;
+    let source = JiraSource::new(
+        client,
+        &jira_base(&url),
+        if run.api_version == Some(2) {
+            JiraApi::Server
+        } else {
+            JiraApi::Cloud
+        },
+        req.email
+            .as_deref()
+            .map(str::trim)
+            .filter(|email| !email.is_empty())
+            .map(str::to_string),
+        token.to_string(),
+    );
+    Ok(Json(
+        run_step(&state, run_id, &source, &StepLimits::default()).await?,
+    ))
 }

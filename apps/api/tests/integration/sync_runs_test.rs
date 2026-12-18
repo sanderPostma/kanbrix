@@ -187,6 +187,11 @@ fn run_routes(fx: &Fixture, run: Uuid) -> Vec<(Method, String, Value)> {
             format!("{}/cancel", run_path(fx, run)),
             json!({}),
         ),
+        (
+            Method::POST,
+            format!("{}/step", run_path(fx, run)),
+            json!({"email": EMAIL, "token": TOKEN}),
+        ),
     ]
 }
 

@@ -489,3 +489,174 @@ pub async fn run_json(pool: &PgPool, runs: &[ImportRun]) -> Result<Vec<Value>, A
         })
         .collect())
 }
+
+// ---- the step: listing ----------------------------------------------------------
+
+/// The part of a run that a step decides on.
+#[derive(Debug, sqlx::FromRow)]
+pub(crate) struct StepState {
+    pub status: String,
+}
+
+pub(crate) async fn step_state(pool: &PgPool, run_id: Uuid) -> Result<StepState, AppError> {
+    sqlx::query_as("SELECT status FROM import_runs WHERE id = $1")
+        .bind(run_id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Import run not found".into()))
+}
+
+/// What became of a page that was ready to be written.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Written {
+    Saved,
+    /// The run changed meanwhile (cancelled, or another lane was faster): nothing was written.
+    Discarded,
+}
+
+/// What a lane that took the listing lease starts from.
+#[derive(Debug, sqlx::FromRow)]
+pub(crate) struct ListingStart {
+    pub cursor: Option<String>,
+    pub source_project_id: Option<String>,
+}
+
+/// Takes the run's listing lease for `ttl`: one conditional `UPDATE`, no
+/// transaction. It succeeds only for a listing run whose lease is free or has
+/// expired, and answers the cursor as it is under the lease. `None` means no
+/// lease: the run is not listing, or another lane holds it.
+pub(crate) async fn acquire_listing(
+    pool: &PgPool,
+    run_id: Uuid,
+    lease: Uuid,
+    ttl: std::time::Duration,
+) -> Result<Option<ListingStart>, AppError> {
+    Ok(sqlx::query_as(
+        "UPDATE import_runs
+         SET list_claim = $2, list_claimed_until = now() + make_interval(secs => $3::float8)
+         WHERE id = $1 AND status = 'listing'
+           AND (list_claim IS NULL OR list_claimed_until < now())
+         RETURNING list_cursor AS cursor, source_project_id",
+    )
+    .bind(run_id)
+    .bind(lease)
+    .bind(ttl.as_secs_f64())
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Gives the lease back, if it is still this lane's.
+pub(crate) async fn release_listing(
+    pool: &PgPool,
+    run_id: Uuid,
+    lease: Uuid,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "UPDATE import_runs SET list_claim = NULL, list_claimed_until = NULL
+         WHERE id = $1 AND list_claim = $2",
+    )
+    .bind(run_id)
+    .bind(lease)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Writes one page of issue ids and moves the cursor, but only if the run is
+/// still listing, its cursor is still the one the page was read with, and the
+/// lane still holds an unexpired lease. The commit gives the lease back.
+/// The last page (`next` is `None`) moves the run to `scanning`, or straight to
+/// `ready` when the project has no issues.
+///
+/// Ids the run already knows are left out before `seq` is assigned, so `seq`
+/// continues in listing order without gaps.
+pub(crate) async fn write_listing_page(
+    pool: &PgPool,
+    run_id: Uuid,
+    lease: Uuid,
+    read_cursor: Option<&str>,
+    ids: &[String],
+    next: Option<&str>,
+) -> Result<Written, AppError> {
+    let mut tx = pool.begin().await?;
+    // The lock serialises writers of one run and keeps `cancel` out until we commit.
+    let current: Option<bool> = sqlx::query_scalar(
+        "SELECT status = 'listing' AND list_cursor IS NOT DISTINCT FROM $2
+                AND list_claim = $3 AND list_claimed_until > now()
+         FROM import_runs WHERE id = $1 FOR UPDATE",
+    )
+    .bind(run_id)
+    .bind(read_cursor)
+    .bind(lease)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if current != Some(true) {
+        return Ok(Written::Discarded);
+    }
+    sqlx::query(
+        "INSERT INTO import_run_issues (run_id, seq, source_issue_id)
+         SELECT $1, (base.top + row_number() OVER (ORDER BY fresh.position))::int, fresh.id
+         FROM (
+             SELECT t.id, min(t.position) AS position
+             FROM unnest($2::text[]) WITH ORDINALITY AS t(id, position)
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM import_run_issues known
+                 WHERE known.run_id = $1 AND known.source_issue_id = t.id)
+             GROUP BY t.id
+         ) fresh
+         CROSS JOIN (SELECT COALESCE(max(seq), 0) AS top FROM import_run_issues WHERE run_id = $1) base
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(run_id)
+    .bind(ids)
+    .execute(&mut *tx)
+    .await?;
+    match next {
+        Some(cursor) => {
+            sqlx::query(
+                "UPDATE import_runs SET list_cursor = $2, list_claim = NULL, list_claimed_until = NULL
+                 WHERE id = $1",
+            )
+            .bind(run_id)
+            .bind(cursor)
+            .execute(&mut *tx)
+            .await?;
+        }
+        None => {
+            sqlx::query(
+                "UPDATE import_runs SET list_cursor = NULL, list_claim = NULL, list_claimed_until = NULL,
+                     status = CASE WHEN EXISTS (SELECT 1 FROM import_run_issues WHERE run_id = $1)
+                                   THEN 'scanning' ELSE 'ready' END
+                 WHERE id = $1",
+            )
+            .bind(run_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(Written::Saved)
+}
+
+/// Forgets a page cursor Jira no longer accepts, so the listing starts again,
+/// and gives the lease back. Only if the lane still holds an unexpired lease and
+/// the cursor is still the one that was refused.
+pub(crate) async fn clear_cursor(
+    pool: &PgPool,
+    run_id: Uuid,
+    lease: Uuid,
+    refused: &str,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "UPDATE import_runs
+         SET list_cursor = NULL, list_claim = NULL, list_claimed_until = NULL
+         WHERE id = $1 AND status = 'listing' AND list_cursor = $2
+           AND list_claim = $3 AND list_claimed_until > now()",
+    )
+    .bind(run_id)
+    .bind(refused)
+    .bind(lease)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
