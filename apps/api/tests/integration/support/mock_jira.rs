@@ -22,6 +22,12 @@
 //!   (ids `n * 100 + 1` and `+ 2`); `n % 6 == 1` has one called `spec.pdf`.
 //! - Status, type and priority cycle with `n % 3`, `n % 3`, `n % 4`; labels
 //!   `backend` and `urgent` when `n % 5 == 0`.
+//! - Sprints: the site has a sprint field (`SPRINT_FIELD`) only when
+//!   `Settings::sprint_field` is set. Then issue `n` is in no sprint when
+//!   `n % 7 == 0`, and otherwise in sprint `n % 300 + 1`, which is closed when its id
+//!   is divisible by 3, active when it leaves remainder 1 and planned otherwise
+//!   (`Settings::sprints` replaces the rule). `Settings::field_status` makes the
+//!   `/field` answer fail.
 //!
 //! Real limits are enforced: 5,000 ids per search page (100 when other fields
 //! are asked), 100 ids per bulk fetch (1,000 without `comment` or `attachment`),
@@ -53,6 +59,8 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 
 pub const PROJECT_ID: &str = "10000";
+/// The id of the sprint field of a site that has one.
+pub const SPRINT_FIELD: &str = "customfield_10104";
 pub const PROJECT_KEY: &str = "KEY";
 pub const TOKEN: &str = "tok-SECRET-123";
 pub const EMAIL: &str = "jane@example.test";
@@ -60,6 +68,10 @@ pub const EMAIL: &str = "jane@example.test";
 /// the client's errors.
 pub const LEAK: &str = "LEAK-from-jira";
 const ID_OFFSET: u64 = 100_000;
+
+/// The value of the sprint field of issue `n` (second argument: Cloud). `None` leaves the field
+/// out of the issue, as Jira does when it cannot show it.
+pub type SprintRule = Arc<dyn Fn(u64, bool) -> Option<Value> + Send + Sync>;
 
 /// Faults and switches. Change them while the server runs with `MockJira::set`.
 #[derive(Clone)]
@@ -129,6 +141,12 @@ pub struct Settings {
     pub bulk_duplicates: bool,
     /// The last Cloud search page also carries a `nextPageToken`.
     pub token_on_last_page: bool,
+    /// The id of the site's sprint field; `None`: the site has no such field.
+    pub sprint_field: Option<String>,
+    /// What the sprint field of an issue holds; `None`: the rule in the module documentation.
+    pub sprints: Option<SprintRule>,
+    /// The `/field` answer fails with this status.
+    pub field_status: Option<u16>,
 }
 
 impl Default for Settings {
@@ -165,6 +183,9 @@ impl Default for Settings {
             bulk_extra: HashSet::new(),
             bulk_duplicates: false,
             token_on_last_page: false,
+            sprint_field: None,
+            sprints: None,
+            field_status: None,
         }
     }
 }
@@ -248,6 +269,8 @@ impl MockJira {
         let app = Router::new()
             .route("/rest/api/3/project/{key}", get(project))
             .route("/rest/api/2/project/{key}", get(project))
+            .route("/rest/api/3/field", get(fields))
+            .route("/rest/api/2/field", get(fields))
             .route(
                 "/rest/api/3/search/approximate-count",
                 post(approximate_count),
@@ -409,6 +432,53 @@ fn adf(text: &str) -> Value {
     ]})
 }
 
+/// A sprint as Jira sends it: an object on Cloud, a text on Server. `state` is `active`,
+/// `closed` or `future`. A closed sprint has a completion date.
+pub fn sprint_json(cloud: bool, id: u64, state: &str, name: &str) -> Value {
+    let goal = format!("Goal of {name}");
+    if cloud {
+        let mut sprint = json!({
+            "id": id, "name": name, "state": state, "boardId": 1, "goal": goal,
+            "startDate": "2026-01-05T09:00:00.000Z", "endDate": "2026-01-19T09:00:00.000Z",
+        });
+        if state == "closed" {
+            sprint["completeDate"] = json!("2026-01-18T16:30:00.000Z");
+        }
+        sprint
+    } else {
+        let complete = if state == "closed" {
+            "2026-01-18T16:30:00.000+0000"
+        } else {
+            "<null>"
+        };
+        json!(format!(
+            "com.atlassian.greenhopper.service.sprint.Sprint@1f[id={id},rapidViewId=1,\
+             state={},name={name},goal={goal},startDate=2026-01-05T09:00:00.000+0000,\
+             endDate=2026-01-19T09:00:00.000+0000,completeDate={complete},sequence={id}]",
+            state.to_uppercase()
+        ))
+    }
+}
+
+/// The sprint of the module documentation: issue `n` is in sprint `n % 300 + 1`, or in none.
+fn default_sprints(n: u64, cloud: bool) -> Option<Value> {
+    if n.is_multiple_of(7) {
+        return Some(Value::Null);
+    }
+    let id = n % 300 + 1;
+    let state = match id % 3 {
+        0 => "closed",
+        1 => "active",
+        _ => "future",
+    };
+    Some(json!([sprint_json(
+        cloud,
+        id,
+        state,
+        &format!("Sprint {id}")
+    )]))
+}
+
 fn timestamp(seconds: u64) -> String {
     let base = chrono::DateTime::parse_from_rfc3339("2024-03-05T10:00:00Z").unwrap();
     (base + chrono::Duration::seconds(seconds as i64))
@@ -526,6 +596,15 @@ fn issue_json(s: &Settings, n: u64, wanted: &Wanted, bulk: bool) -> Value {
             json!([])
         },
     );
+    if let Some(field) = &s.sprint_field {
+        let value = match &s.sprints {
+            Some(rule) => rule(n, s.cloud),
+            None => default_sprints(n, s.cloud),
+        };
+        if let Some(value) = value {
+            put(field, value);
+        }
+    }
     let mut reporter = person(n % 5);
     if let Some(account) = s.reporters.get(&n) {
         reporter["accountId"] = json!(account);
@@ -736,6 +815,22 @@ async fn project(Path(key): Path<String>) -> Response {
     }
 }
 
+async fn fields(State(shared): Sh) -> Response {
+    let s = settings_of(&shared);
+    if let Some(status) = s.field_status {
+        return text_error(StatusCode::from_u16(status).unwrap());
+    }
+    let mut list = vec![json!({"id": "summary", "name": "Summary", "schema": {"type": "string"}})];
+    if let Some(id) = &s.sprint_field {
+        list.push(
+            json!({"id": id, "name": "Sprint", "custom": true, "schema": {
+            "type": "array", "items": "json",
+            "custom": "com.pyxis.greenhopper.jira:gh-sprint", "customId": 10104}}),
+        );
+    }
+    Json(Value::Array(list)).into_response()
+}
+
 async fn approximate_count(State(shared): Sh, body: Bytes) -> Response {
     let Ok(body) = serde_json::from_slice::<Value>(&body) else {
         return bad_request("body");
@@ -753,7 +848,8 @@ fn parse_project_jql(jql: &str) -> Option<(String, bool)> {
         Some((id, order)) => (id, Some(order.trim())),
         None => (rest, None),
     };
-    if id != PROJECT_ID {
+    // The preview writes the key in quotes; a run always uses the id.
+    if id != PROJECT_ID && id != format!("\"{PROJECT_KEY}\"") {
         return None;
     }
     match order {

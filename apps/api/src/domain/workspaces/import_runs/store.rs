@@ -1,10 +1,11 @@
 //! Database access for import runs.
 
 use crate::common::error::AppError;
+use crate::domain::workspaces::jira_sprints::{SprintStatus, SyncSprint};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use sqlx::PgPool;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use uuid::Uuid;
 
 /// Runs of a workspace that finished or were cancelled longer ago than this are
@@ -22,7 +23,8 @@ macro_rules! run_columns {
         "id, workspace_id, created_by, started_by, provider, source_id, base_url, api_version,
          source_project_id, source_project_key, source_project_name, status, list_cursor,
          estimated_total, batch_size, project_id, status_ids, keep_source_ids,
-         import_attachments, prepare_error, created_at, finished_at"
+         import_attachments, prepare_error, sprint_field, sprint_field_known, created_at,
+         finished_at"
     };
 }
 
@@ -49,6 +51,10 @@ pub struct ImportRun {
     pub keep_source_ids: Option<bool>,
     pub import_attachments: Option<bool>,
     pub prepare_error: Option<String>,
+    /// The id of the site's sprint field. `None` with `sprint_field_known`: the site has none.
+    pub sprint_field: Option<String>,
+    /// Whether the lookup of the sprint field worked. Without it the scan asks for no sprints.
+    pub sprint_field_known: bool,
     pub created_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
 }
@@ -64,6 +70,9 @@ pub struct NewRun {
     pub source_project_key: String,
     pub source_project_name: String,
     pub estimated_total: Option<i32>,
+    /// The sprint field of the site, `None` when it has none or the lookup failed.
+    pub sprint_field: Option<String>,
+    pub sprint_field_known: bool,
 }
 
 /// The run, if it belongs to the workspace; a run of another workspace is 404.
@@ -106,8 +115,8 @@ pub async fn insert_run(
     let run = sqlx::query_as(concat!(
         "INSERT INTO import_runs (workspace_id, created_by, provider, source_id, base_url,
              api_version, source_project_id, source_project_key, source_project_name,
-             status, estimated_total)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'listing', $10)
+             status, estimated_total, sprint_field, sprint_field_known)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'listing', $10, $11, $12)
          RETURNING ",
         run_columns!()
     ))
@@ -121,6 +130,8 @@ pub async fn insert_run(
     .bind(&new.source_project_key)
     .bind(&new.source_project_name)
     .bind(new.estimated_total)
+    .bind(&new.sprint_field)
+    .bind(new.sprint_field_known)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -234,6 +245,10 @@ struct IssueCounts {
     removed: i64,
     attachment_count: i64,
     attachment_bytes: i64,
+    /// Scanned issues (not skipped, not failed) whose sprints the scan could not read.
+    unknown_sprints: i64,
+    /// Scanned issues (the same ones) that Jira says are in no sprint at all.
+    empty_sprints: i64,
     statuses: Vec<(String, i64)>,
 }
 
@@ -248,6 +263,8 @@ type IssueGroup = (
     Option<String>,
     Option<String>,
     i32,
+    i64,
+    i64,
     i64,
     i64,
     i64,
@@ -284,7 +301,9 @@ async fn issue_counts(pool: &PgPool, ids: &[Uuid]) -> Result<HashMap<Uuid, Issue
                 COALESCE(sum(restricted_comments), 0)::bigint,
                 COALESCE(sum(removed_comments), 0)::bigint,
                 COALESCE(sum(attachment_count), 0)::bigint,
-                LEAST(COALESCE(sum(attachment_bytes), 0), 9223372036854775807)::bigint
+                LEAST(COALESCE(sum(attachment_bytes), 0), 9223372036854775807)::bigint,
+                count(*) FILTER (WHERE sprint_ids IS NULL),
+                count(*) FILTER (WHERE cardinality(sprint_ids) = 0)
          FROM import_run_issues WHERE run_id = ANY($1)
          GROUP BY GROUPING SETS ((run_id, state), (run_id, source_status))",
     )
@@ -307,6 +326,8 @@ async fn issue_counts(pool: &PgPool, ids: &[Uuid]) -> Result<HashMap<Uuid, Issue
         removed,
         att_n,
         att_b,
+        no_sprint_ids,
+        empty_sprint_ids,
     ) in groups
     {
         let counts = by_run.entry(run).or_default();
@@ -335,6 +356,11 @@ async fn issue_counts(pool: &PgPool, ids: &[Uuid]) -> Result<HashMap<Uuid, Issue
         // The sizes are what Jira says they are: the sum stops at the largest number, here as in
         // the statement.
         counts.attachment_bytes = counts.attachment_bytes.saturating_add(att_b);
+        // Only an issue that was scanned and not given up on can have unknown sprints.
+        if matches!(state.as_deref(), Some("pending" | "created" | "updated")) {
+            counts.unknown_sprints += no_sprint_ids;
+            counts.empty_sprints += empty_sprint_ids;
+        }
     }
     for counts in by_run.values_mut() {
         counts
@@ -377,6 +403,18 @@ pub async fn run_json(pool: &PgPool, runs: &[ImportRun]) -> Result<Vec<Value>, A
     .fetch_all(pool)
     .await?;
     let moves: HashMap<Uuid, i64> = moves.into_iter().collect();
+
+    let sprint_rows: Vec<(Uuid, String, i64)> = sqlx::query_as(
+        "SELECT run_id, status, count(*) FROM import_run_sprints
+         WHERE run_id = ANY($1) GROUP BY run_id, status",
+    )
+    .bind(&ids)
+    .fetch_all(pool)
+    .await?;
+    let sprint_counts: HashMap<(Uuid, String), i64> = sprint_rows
+        .into_iter()
+        .map(|(run, status, n)| ((run, status), n))
+        .collect();
 
     let sample_rows: Vec<SampleRow> = sqlx::query_as(
         "SELECT r.id, s.external_id, s.title, s.issue_type, s.source_status
@@ -424,6 +462,12 @@ pub async fn run_json(pool: &PgPool, runs: &[ImportRun]) -> Result<Vec<Value>, A
             let counts = issues.remove(&run.id).unwrap_or_default();
             let listing = run.status == "listing";
             let file = |state: &str| file_counts.get(&(run.id, state.to_string())).copied().unwrap_or(0);
+            let sprints = |status: &str| {
+                sprint_counts
+                    .get(&(run.id, status.to_string()))
+                    .copied()
+                    .unwrap_or(0)
+            };
             let total = if listing {
                 run.estimated_total.map(i64::from)
             } else {
@@ -485,6 +529,19 @@ pub async fn run_json(pool: &PgPool, runs: &[ImportRun]) -> Result<Vec<Value>, A
                     "import_attachments": run.import_attachments.unwrap_or(false),
                 })),
                 "renumbered_count": moves.get(&run.id).copied().unwrap_or(0),
+                "sprints": {
+                    "known": run.sprint_field_known,
+                    "active": sprints("active"),
+                    "planned": sprints("planned"),
+                    "completed": sprints("completed"),
+                    // Issues whose sprints are not known, so that they keep their sprint:
+                    // the field was missing or unreadable, or a sprint could not be stored.
+                    // A site without the field has nothing to be unknown about.
+                    "unknown_issues": if run.sprint_field.is_some() { counts.unknown_sprints } else { 0 },
+                    // Issues that Jira says are in no sprint at all, out of the same ones: the
+                    // import takes them out of a sprint they were imported into before.
+                    "empty_issues": if run.sprint_field.is_some() { counts.empty_sprints } else { 0 },
+                },
             })
         })
         .collect())
@@ -524,16 +581,22 @@ const MAX_BATCH_SIZE: i16 = 100;
 #[derive(Debug, sqlx::FromRow)]
 pub(crate) struct StepState {
     pub status: String,
+    pub source_id: Option<String>,
     pub source_project_id: Option<String>,
     pub batch_size: i16,
+    /// The sprint field to ask for; `None` when the site has none or it is not known.
+    pub sprint_field: Option<String>,
 }
 
 pub(crate) async fn step_state(pool: &PgPool, run_id: Uuid) -> Result<StepState, AppError> {
-    sqlx::query_as("SELECT status, source_project_id, batch_size FROM import_runs WHERE id = $1")
-        .bind(run_id)
-        .fetch_optional(pool)
-        .await?
-        .ok_or_else(|| AppError::NotFound("Import run not found".into()))
+    sqlx::query_as(
+        "SELECT status, source_id, source_project_id, batch_size, sprint_field
+         FROM import_runs WHERE id = $1",
+    )
+    .bind(run_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Import run not found".into()))
 }
 
 /// The Jira id of an issue of this run that was scanned successfully, to find out whether issues
@@ -972,6 +1035,11 @@ pub(crate) struct ScannedIssue {
     pub status: String,
     pub attachment_count: i32,
     pub attachment_bytes: i64,
+    /// Every sprint of the issue; `None` when the sprint field was missing or unreadable, or
+    /// named a sprint the run cannot store, so that the issue keeps its sprint.
+    pub sprint_ids: Option<Vec<String>>,
+    /// The definitions the issue gave of its sprints, those that can be stored.
+    pub sprints: Vec<SyncSprint>,
 }
 
 /// A person seen in a batch. Several sightings of one account are merged by the caller.
@@ -998,7 +1066,7 @@ pub(crate) struct ScanResult {
     pub people: Vec<ScannedPerson>,
 }
 
-/// Writes a scan result in one transaction: people, then issues. Only rows that
+/// Writes a scan result in one transaction: people, sprints, then issues. Only rows that
 /// still carry `claim` are touched, and only while the run is `scanning`
 /// (`FOR SHARE` keeps `cancel` out until the commit). Issues Jira did not return
 /// become `skipped`, and one whose people cannot be stored becomes `failed`. A
@@ -1019,8 +1087,8 @@ pub(crate) async fn write_scan(
     // The rows this lane claimed, locked in `seq` order. If one is no longer
     // ours (the claim expired and another lane took it, or `cancel` cleared it),
     // this lane is stale: it writes nothing at all, people included.
-    let ours: Vec<String> = sqlx::query_scalar(
-        "SELECT source_issue_id FROM import_run_issues
+    let ours: Vec<(i32, String)> = sqlx::query_as(
+        "SELECT seq, source_issue_id FROM import_run_issues
          WHERE run_id = $1 AND claim = $2 AND state = 'listed' AND source_issue_id = ANY($3)
          ORDER BY seq FOR UPDATE",
     )
@@ -1066,6 +1134,66 @@ pub(crate) async fn write_scan(
         .execute(&mut *tx)
         .await?;
     }
+    // A sprint is stored once, as the issue of the lowest seq that names it gave it: whatever
+    // lane commits last, a lower seq replaces a later one and a later one never replaces it.
+    let seq_of: HashMap<&str, i32> = ours
+        .iter()
+        .map(|(seq, source_id)| (source_id.as_str(), *seq))
+        .collect();
+    let mut sprints: BTreeMap<&str, (i32, &SyncSprint)> = BTreeMap::new();
+    for issue in &result.issues {
+        let Some(&seq) = seq_of.get(issue.source_id.as_str()) else {
+            continue;
+        };
+        for sprint in &issue.sprints {
+            let best = sprints
+                .entry(sprint.external_id.as_str())
+                .or_insert((seq, sprint));
+            if seq < best.0 {
+                *best = (seq, sprint);
+            }
+        }
+    }
+    if !sprints.is_empty() {
+        // The map is in `external_id` order, bytewise as `COLLATE "C"`: the lock order.
+        let status = |sprint: &SyncSprint| match sprint.status {
+            SprintStatus::Planned => "planned",
+            SprintStatus::Active => "active",
+            SprintStatus::Completed => "completed",
+        };
+        let ids: Vec<&str> = sprints.keys().copied().collect();
+        let names: Vec<&str> = sprints.values().map(|(_, s)| s.name.as_str()).collect();
+        let goals: Vec<Option<&str>> = sprints.values().map(|(_, s)| s.goal.as_deref()).collect();
+        let statuses: Vec<&str> = sprints.values().map(|(_, s)| status(s)).collect();
+        let starts: Vec<Option<DateTime<Utc>>> =
+            sprints.values().map(|(_, s)| s.start_date).collect();
+        let ends: Vec<Option<DateTime<Utc>>> = sprints.values().map(|(_, s)| s.end_date).collect();
+        let seqs: Vec<i32> = sprints.values().map(|(seq, _)| *seq).collect();
+        sqlx::query(
+            "INSERT INTO import_run_sprints
+                 (run_id, external_id, name, goal, status, start_date, end_date, seq)
+             SELECT $1, t.external_id, t.name, t.goal, t.status, t.start_date, t.end_date, t.seq
+             FROM unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::timestamptz[],
+                         $7::timestamptz[], $8::int[])
+                  AS t(external_id, name, goal, status, start_date, end_date, seq)
+             ORDER BY t.external_id COLLATE \"C\"
+             ON CONFLICT (run_id, external_id) DO UPDATE
+             SET name = EXCLUDED.name, goal = EXCLUDED.goal, status = EXCLUDED.status,
+                 start_date = EXCLUDED.start_date, end_date = EXCLUDED.end_date,
+                 seq = EXCLUDED.seq
+             WHERE EXCLUDED.seq <= import_run_sprints.seq",
+        )
+        .bind(run_id)
+        .bind(&ids)
+        .bind(&names)
+        .bind(&goals)
+        .bind(&statuses)
+        .bind(&starts)
+        .bind(&ends)
+        .bind(&seqs)
+        .execute(&mut *tx)
+        .await?;
+    }
     if !result.issues.is_empty() {
         let source: Vec<&str> = result.issues.iter().map(|i| i.source_id.as_str()).collect();
         let keys: Vec<&str> = result.issues.iter().map(|i| i.key.as_str()).collect();
@@ -1078,15 +1206,26 @@ pub(crate) async fn write_scan(
         let statuses: Vec<&str> = result.issues.iter().map(|i| i.status.as_str()).collect();
         let counts: Vec<i32> = result.issues.iter().map(|i| i.attachment_count).collect();
         let bytes: Vec<i64> = result.issues.iter().map(|i| i.attachment_bytes).collect();
+        // One JSON list of sprint ids per issue: arrays of different lengths do not make one
+        // array. NULL stays NULL.
+        let sprint_ids: Vec<Option<String>> = result
+            .issues
+            .iter()
+            .map(|i| i.sprint_ids.as_ref().map(|ids| json!(ids).to_string()))
+            .collect();
         sqlx::query(
             "UPDATE import_run_issues r
              SET external_id = u.key, title = u.title, issue_type = u.issue_type,
                  source_status = u.status, attachment_count = u.attachments,
                  attachment_bytes = u.bytes, state = 'pending', attempts = 0, attempted_at = NULL,
                  alone = false,
+                 sprint_ids = CASE WHEN u.sprint_ids IS NULL THEN NULL
+                                   ELSE ARRAY(SELECT jsonb_array_elements_text(u.sprint_ids::jsonb))
+                              END,
                  claim = NULL, claimed_until = NULL
-             FROM unnest($3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::int[], $9::bigint[])
-                  AS u(source_id, key, title, issue_type, status, attachments, bytes)
+             FROM unnest($3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::int[],
+                         $9::bigint[], $10::text[])
+                  AS u(source_id, key, title, issue_type, status, attachments, bytes, sprint_ids)
              WHERE r.run_id = $1 AND r.claim = $2 AND r.state = 'listed'
                AND r.source_issue_id = u.source_id",
         )
@@ -1099,6 +1238,7 @@ pub(crate) async fn write_scan(
         .bind(&statuses)
         .bind(&counts)
         .bind(&bytes)
+        .bind(&sprint_ids)
         .execute(&mut *tx)
         .await?;
     }

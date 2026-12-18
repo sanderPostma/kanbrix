@@ -106,6 +106,22 @@ pub async fn create_jira_run(
     target: &str,
 ) -> Result<ImportRun, AppError> {
     let project = lookup_jira_project(client, base, auth, target).await?;
+    // The sprint field, as the preview looks for it, with the API that knows the project.
+    // Sprints are worth having but not worth failing the run for: when the lookup fails the
+    // run goes on without them and says it does not know.
+    let sprint_field = JiraSource::new(
+        client.clone(),
+        base,
+        if project.api_version == 3 {
+            JiraApi::Cloud
+        } else {
+            JiraApi::Server
+        },
+        auth.email.map(str::to_string),
+        auth.token.to_string(),
+    )
+    .sprint_field()
+    .await;
     store::insert_run(
         pool,
         ws,
@@ -119,6 +135,8 @@ pub async fn create_jira_run(
             source_project_key: project.project_key,
             source_project_name: project.project_name,
             estimated_total: project.estimated_total,
+            sprint_field_known: sprint_field.is_ok(),
+            sprint_field: sprint_field.ok().flatten(),
         },
     )
     .await

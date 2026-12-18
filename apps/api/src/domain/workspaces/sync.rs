@@ -391,7 +391,8 @@ pub(crate) fn jira_source_id(base: &str, project: &Value, target: &str) -> Strin
     )
 }
 
-async fn preview_jira_with_client(
+#[doc(hidden)]
+pub async fn preview_jira_with_client(
     client: &reqwest::Client,
     base: &str,
     email: Option<&str>,

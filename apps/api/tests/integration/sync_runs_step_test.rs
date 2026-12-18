@@ -6,7 +6,7 @@
 
 use super::support::{
     approve_sites, cleanup, fixture, json_request,
-    mock_jira::{issue_id, MockJira, EMAIL, TOKEN},
+    mock_jira::{issue_id, MockJira, EMAIL, SPRINT_FIELD, TOKEN},
     test_config, test_pool, test_router, Fixture,
 };
 use axum::{
@@ -1905,7 +1905,17 @@ async fn list_and_scan_80000_issues() {
     let app = test_router(pool.clone());
     let fx = fixture(&pool, "Owner").await;
     let mock = Arc::new(MockJira::new(80_000).await);
+    // 300 sprints with 100 issues each, in the three states; every seventh issue is in none.
+    mock.set(|s| s.sprint_field = Some(SPRINT_FIELD.into()));
     let run = add_run(&pool, fx.workspace_id, "listing").await;
+    sqlx::query(
+        "UPDATE import_runs SET sprint_field = $2, sprint_field_known = true WHERE id = $1",
+    )
+    .bind(run)
+    .bind(SPRINT_FIELD)
+    .execute(&pool)
+    .await
+    .unwrap();
 
     let started = Instant::now();
     let mut lanes = Vec::new();
@@ -1941,6 +1951,21 @@ async fn list_and_scan_80000_issues() {
     assert_eq!(fetched.iter().collect::<HashSet<_>>().len(), 80_000);
     assert_eq!(mock.route_count("POST /rest/api/3/search/jql"), 16);
     assert_eq!(people_count(&pool, run).await, 5);
+    assert_eq!(
+        json["sprints"],
+        json!({"known": true, "active": 100, "planned": 100, "completed": 100, "unknown_issues": 0, "empty_issues": 11_428})
+    );
+    let (sprints, with_ids, without): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM import_run_sprints WHERE run_id = $1),
+                count(*) FILTER (WHERE cardinality(sprint_ids) = 1),
+                count(*) FILTER (WHERE cardinality(sprint_ids) = 0)
+         FROM import_run_issues WHERE run_id = $1",
+    )
+    .bind(run)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((sprints, with_ids, without), (300, 80_000 - 11_428, 11_428));
     // The id of a row is its place in the listing.
     let first: String = sqlx::query_scalar(
         "SELECT external_id FROM import_run_issues WHERE run_id = $1 AND seq = 1",

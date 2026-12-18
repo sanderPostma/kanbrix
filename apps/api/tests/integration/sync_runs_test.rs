@@ -670,7 +670,7 @@ async fn people_are_deleted_on_cancel() {
 
 // ---- the Run JSON ----------------------------------------------------------
 
-const RUN_FIELDS: [&str; 21] = [
+const RUN_FIELDS: [&str; 22] = [
     "attachments",
     "comments",
     "content_copy",
@@ -687,6 +687,7 @@ const RUN_FIELDS: [&str; 21] = [
     "sample",
     "scanned",
     "source",
+    "sprints",
     "statuses",
     "status",
     "total",
@@ -854,6 +855,10 @@ async fn run_json_has_every_field_of_a_run() {
         json!({"keep_source_ids": true, "import_attachments": false})
     );
     assert_eq!(json["renumbered_count"], 2);
+    assert_eq!(
+        json["sprints"],
+        json!({"known": false, "active": 0, "planned": 0, "completed": 0, "unknown_issues": 0, "empty_issues": 0})
+    );
     let text = json.to_string();
     for secret in [TOKEN, EMAIL, "token", "password"] {
         assert!(!text.contains(secret), "{secret} in the run JSON");
@@ -906,6 +911,10 @@ async fn a_new_run_has_empty_values_for_the_later_phases() {
     assert_eq!(json["destination"], Value::Null);
     assert_eq!(json["options"], Value::Null);
     assert_eq!(json["renumbered_count"], 0);
+    assert_eq!(
+        json["sprints"],
+        json!({"known": false, "active": 0, "planned": 0, "completed": 0, "unknown_issues": 0, "empty_issues": 0})
+    );
     assert_eq!(json["created_by_name"], Value::Null);
 
     // No estimate known: the total is null.

@@ -1,6 +1,8 @@
 //! `JiraSource` against the mock Jira on 127.0.0.1 (no database, no real Jira).
 
-use super::support::mock_jira::{comment_id, issue_id, MockJira, EMAIL, LEAK, PROJECT_ID, TOKEN};
+use super::support::mock_jira::{
+    comment_id, issue_id, MockJira, EMAIL, LEAK, PROJECT_ID, SPRINT_FIELD, TOKEN,
+};
 use kanbrix_api::domain::workspaces::jira_content::JiraFetchError;
 use kanbrix_api::domain::workspaces::jira_source::{Detail, EmbeddedComments, JiraApi};
 use serde_json::{json, Value};
@@ -273,7 +275,7 @@ async fn cloud_fetch_returns_items_shaped_like_the_preview() {
     let mock = MockJira::new(100).await;
     let batch = mock
         .source(JiraApi::Cloud)
-        .fetch(&ids([5, 6]), Detail::Full)
+        .fetch(&ids([5, 6]), Detail::Full, None)
         .await
         .unwrap();
     assert!(batch.retriable.is_empty());
@@ -326,13 +328,13 @@ async fn cloud_fetch_returns_items_shaped_like_the_preview() {
     // A hidden email stays hidden; an unassigned issue stays unassigned.
     let four = mock
         .source(JiraApi::Cloud)
-        .fetch(&ids([4]), Detail::Full)
+        .fetch(&ids([4]), Detail::Full, None)
         .await
         .unwrap();
     assert!(four.issues[0].item.assignee.as_ref().unwrap().is_none());
     let hidden = mock
         .source(JiraApi::Cloud)
-        .fetch(&ids([1]), Detail::Full)
+        .fetch(&ids([1]), Detail::Full, None)
         .await
         .unwrap();
     assert_eq!(hidden.issues[0].item.reporter.as_ref().unwrap().email, None);
@@ -342,7 +344,7 @@ async fn cloud_fetch_returns_items_shaped_like_the_preview() {
 async fn scan_asks_for_less_than_full() {
     let mock = MockJira::new(100).await;
     let source = mock.source(JiraApi::Cloud);
-    let scan = source.fetch(&ids([5]), Detail::Scan).await.unwrap();
+    let scan = source.fetch(&ids([5]), Detail::Scan, None).await.unwrap();
     let fields = field_names(&last_body(&mock, BULK));
     let expected: HashSet<String> = [
         "summary",
@@ -364,7 +366,7 @@ async fn scan_asks_for_less_than_full() {
         EmbeddedComments::NotRequested
     ));
 
-    source.fetch(&ids([5]), Detail::Full).await.unwrap();
+    source.fetch(&ids([5]), Detail::Full, None).await.unwrap();
     let full = field_names(&last_body(&mock, BULK));
     assert!(full.is_superset(&expected));
     assert_eq!(
@@ -385,7 +387,7 @@ async fn scan_reports_the_people_in_embedded_comments() {
     // by acc-0 is restricted, so acc-0 is not listed.
     let batch = mock
         .source(JiraApi::Cloud)
-        .fetch(&ids([13]), Detail::Scan)
+        .fetch(&ids([13]), Detail::Scan, None)
         .await
         .unwrap();
     let authors: Vec<&str> = batch.issues[0]
@@ -405,7 +407,10 @@ async fn scan_leaves_out_authors_of_restricted_comments_and_internal_notes() {
     });
     let source = mock.source(JiraApi::Cloud);
     // Issue 13: comment 2 is restricted and written by acc-0 alone.
-    let batch = source.fetch(&ids([13, 7]), Detail::Scan).await.unwrap();
+    let batch = source
+        .fetch(&ids([13, 7]), Detail::Scan, None)
+        .await
+        .unwrap();
     let authors = |n: u64| -> Vec<&str> {
         batch
             .issues
@@ -429,7 +434,7 @@ async fn an_internal_note_in_the_embedded_list_comes_back_as_a_restricted_commen
     });
     let batch = mock
         .source(JiraApi::Cloud)
-        .fetch(&ids([7, 8]), Detail::Full)
+        .fetch(&ids([7, 8]), Detail::Full, None)
         .await
         .unwrap();
     let EmbeddedComments::Complete(thread) = &batch.issues[0].comments else {
@@ -454,7 +459,7 @@ async fn fetched_issues_carry_their_project_id() {
         mock.set(|s| s.cloud = api == JiraApi::Cloud);
         let batch = mock
             .source(api)
-            .fetch(&ids([5, 6]), Detail::Scan)
+            .fetch(&ids([5, 6]), Detail::Scan, None)
             .await
             .unwrap();
         let projects: Vec<Option<&str>> = batch
@@ -470,7 +475,7 @@ async fn fetched_issues_carry_their_project_id() {
     });
     let batch = mock
         .source(JiraApi::Cloud)
-        .fetch(&ids([5]), Detail::Scan)
+        .fetch(&ids([5]), Detail::Scan, None)
         .await
         .unwrap();
     assert_eq!(batch.issues[0].project_id, None);
@@ -482,7 +487,7 @@ async fn embedded_comments_are_complete_only_below_20() {
     let source = mock.source(JiraApi::Cloud);
     // 19 comments, 20, 21, 1,200 and none.
     let batch = source
-        .fetch(&ids([19, 20, 21, 500, 5]), Detail::Full)
+        .fetch(&ids([19, 20, 21, 500, 5]), Detail::Full, None)
         .await
         .unwrap();
     let kind = |n: u64| {
@@ -505,7 +510,7 @@ async fn embedded_comments_are_complete_only_below_20() {
 
     // A reported total above the list, or no total at all, is not complete either.
     mock.set(|s| s.comment_total_override = Some(50));
-    let lying = source.fetch(&ids([8]), Detail::Full).await.unwrap();
+    let lying = source.fetch(&ids([8]), Detail::Full, None).await.unwrap();
     assert!(matches!(
         lying.issues[0].comments,
         EmbeddedComments::NeedsFetch
@@ -514,7 +519,10 @@ async fn embedded_comments_are_complete_only_below_20() {
         s.comment_total_override = None;
         s.omit_comment_total = true;
     });
-    let silent = source.fetch(&ids([8, 20]), Detail::Full).await.unwrap();
+    let silent = source
+        .fetch(&ids([8, 20]), Detail::Full, None)
+        .await
+        .unwrap();
     let by = |n: u64| {
         silent
             .issues
@@ -532,7 +540,7 @@ async fn restricted_flag_survives_bulk_fetch() {
     // Issue 13: its second comment is restricted.
     let batch = mock
         .source(JiraApi::Cloud)
-        .fetch(&ids([13]), Detail::Full)
+        .fetch(&ids([13]), Detail::Full, None)
         .await
         .unwrap();
     let EmbeddedComments::Complete(comments) = &batch.issues[0].comments else {
@@ -564,7 +572,7 @@ async fn retriable_issue_errors_are_reported() {
     });
     let batch = mock
         .source(JiraApi::Cloud)
-        .fetch(&ids([4, 5, 6]), Detail::Full)
+        .fetch(&ids([4, 5, 6]), Detail::Full, None)
         .await
         .unwrap();
     let got: Vec<&str> = batch.issues.iter().map(|i| i.source_id.as_str()).collect();
@@ -581,7 +589,7 @@ async fn ids_jira_does_not_return_are_absent() {
     });
     let batch = mock
         .source(JiraApi::Cloud)
-        .fetch(&ids([4, 5, 6, 999]), Detail::Full)
+        .fetch(&ids([4, 5, 6, 999]), Detail::Full, None)
         .await
         .unwrap();
     assert!(batch.retriable.is_empty());
@@ -609,7 +617,7 @@ async fn cloud_fetch_drops_issues_nobody_asked_for_and_duplicates() {
     });
     let batch = mock
         .source(JiraApi::Cloud)
-        .fetch(&ids([4, 5]), Detail::Scan)
+        .fetch(&ids([4, 5]), Detail::Scan, None)
         .await
         .unwrap();
     let got: Vec<&str> = batch.issues.iter().map(|i| i.source_id.as_str()).collect();
@@ -620,10 +628,13 @@ async fn cloud_fetch_drops_issues_nobody_asked_for_and_duplicates() {
 async fn fetch_takes_at_most_100_ids() {
     let mock = MockJira::new(500).await;
     let source = mock.source(JiraApi::Cloud);
-    let ok = source.fetch(&ids(1..=100), Detail::Scan).await.unwrap();
+    let ok = source
+        .fetch(&ids(1..=100), Detail::Scan, None)
+        .await
+        .unwrap();
     assert_eq!(ok.issues.len(), 100);
     let before = mock.total_requests();
-    let too_many = source.fetch(&ids(1..=101), Detail::Scan).await;
+    let too_many = source.fetch(&ids(1..=101), Detail::Scan, None).await;
     assert!(
         matches!(too_many, Err(JiraFetchError::Http(400, _))),
         "{too_many:?}"
@@ -638,7 +649,7 @@ async fn non_numeric_ids_are_refused_before_any_request() {
         let source = mock.source(api);
         for bad in ["1 OR 1=1", "KEY-1", "", "12a", "-5", "1,2", "١٢٣", " 10001"] {
             let fetched = source
-                .fetch(&[issue_id(1), bad.to_string()], Detail::Full)
+                .fetch(&[issue_id(1), bad.to_string()], Detail::Full, None)
                 .await;
             assert!(
                 matches!(fetched, Err(JiraFetchError::Http(400, _))),
@@ -675,7 +686,10 @@ async fn server_fetch_never_asks_for_comments_or_files() {
     let mock = MockJira::new(100).await;
     mock.set(|s| s.cloud = false);
     let source = mock.source(JiraApi::Server);
-    let batch = source.fetch(&ids([5, 6]), Detail::Scan).await.unwrap();
+    let batch = source
+        .fetch(&ids([5, 6]), Detail::Scan, None)
+        .await
+        .unwrap();
     assert_eq!(batch.issues.len(), 2);
     let body = last_body(&mock, SERVER_SEARCH);
     let fields = field_names(&body);
@@ -694,7 +708,7 @@ async fn server_fetch_never_asks_for_comments_or_files() {
         assert!(issue.item.attachments.is_empty());
         assert!(issue.comment_authors.is_empty());
     }
-    source.fetch(&ids([5]), Detail::Full).await.unwrap();
+    source.fetch(&ids([5]), Detail::Full, None).await.unwrap();
     let fields = field_names(&last_body(&mock, SERVER_SEARCH));
     assert!(
         fields.contains("description") && fields.contains("priority") && fields.contains("labels")
@@ -711,7 +725,7 @@ async fn fetch_splits_a_server_batch_on_400() {
     });
     let batch = mock
         .source(JiraApi::Server)
-        .fetch(&ids(1..=100), Detail::Scan)
+        .fetch(&ids(1..=100), Detail::Scan, None)
         .await
         .unwrap();
     assert_eq!(batch.issues.len(), 99);
@@ -746,7 +760,7 @@ async fn a_server_400_for_one_id_is_checked_with_a_lookup() {
     });
     let batch = mock
         .source(JiraApi::Server)
-        .fetch(&ids(1..=100), Detail::Scan)
+        .fetch(&ids(1..=100), Detail::Scan, None)
         .await
         .unwrap();
     assert_eq!(batch.issues.len(), 99, "the other 99 are read");
@@ -770,7 +784,7 @@ async fn a_server_that_refuses_every_search_is_an_error_and_skips_nothing() {
     });
     let result = mock
         .source(JiraApi::Server)
-        .fetch(&ids(1..=100), Detail::Scan)
+        .fetch(&ids(1..=100), Detail::Scan, None)
         .await;
     assert!(
         matches!(result, Err(JiraFetchError::Http(400, _))),
@@ -795,7 +809,7 @@ async fn another_answer_to_the_lookup_is_returned_as_that_error() {
     });
     let result = mock
         .source(JiraApi::Server)
-        .fetch(&ids(1..=100), Detail::Scan)
+        .fetch(&ids(1..=100), Detail::Scan, None)
         .await;
     assert!(
         matches!(result, Err(JiraFetchError::Http(401, _))),
@@ -813,7 +827,7 @@ async fn server_deleted_issue_is_skipped() {
     });
     let batch = mock
         .source(JiraApi::Server)
-        .fetch(&ids([7]), Detail::Full)
+        .fetch(&ids([7]), Detail::Full, None)
         .await
         .unwrap();
     assert!(batch.issues.is_empty() && batch.retriable.is_empty());
@@ -824,7 +838,7 @@ async fn server_deleted_issue_is_skipped() {
     });
     let failed = mock
         .source(JiraApi::Server)
-        .fetch(&ids([8]), Detail::Full)
+        .fetch(&ids([8]), Detail::Full, None)
         .await;
     assert!(
         matches!(failed, Err(JiraFetchError::Http(503, _))),
@@ -841,7 +855,7 @@ async fn server_page_size_below_100_loses_no_issue() {
     });
     let source = mock.source(JiraApi::Server);
     let wanted = ids(101..=200);
-    let batch = source.fetch(&wanted, Detail::Full).await.unwrap();
+    let batch = source.fetch(&wanted, Detail::Full, None).await.unwrap();
     let got: HashSet<&str> = batch.issues.iter().map(|i| i.source_id.as_str()).collect();
     assert_eq!(batch.issues.len(), 100);
     assert_eq!(got, wanted.iter().map(String::as_str).collect());
@@ -855,7 +869,7 @@ async fn server_page_size_below_100_loses_no_issue() {
         s.deleted.insert(150);
     });
     mock.reset_log();
-    let batch = source.fetch(&wanted, Detail::Full).await.unwrap();
+    let batch = source.fetch(&wanted, Detail::Full, None).await.unwrap();
     assert_eq!(batch.issues.len(), 99);
     assert!(mock.route_count(SERVER_SEARCH) <= 4);
 }
@@ -869,7 +883,7 @@ async fn oversized_response_is_refused() {
     // No Content-Length: the limit applies while the body streams, so the
     // client stops reading near 64 MiB although 512 MiB are on offer.
     mock.set(|s| s.oversize_bytes = Some(512 * 1024 * 1024));
-    let streamed = source.fetch(&ids([1]), Detail::Scan).await;
+    let streamed = source.fetch(&ids([1]), Detail::Scan, None).await;
     assert!(
         matches!(streamed, Err(JiraFetchError::TooLarge)),
         "{streamed:?}"
@@ -895,7 +909,7 @@ async fn rate_limit_unauthorized_and_server_errors_stay_distinguishable() {
     let source = mock.source(JiraApi::Cloud);
 
     mock.set(|s| s.rate_limit_every = Some((1, 7)));
-    let limited = source.fetch(&ids([1]), Detail::Scan).await;
+    let limited = source.fetch(&ids([1]), Detail::Scan, None).await;
     assert!(
         matches!(
             limited,
@@ -911,7 +925,10 @@ async fn rate_limit_unauthorized_and_server_errors_stay_distinguishable() {
         s.unauthorized_after = Some(0);
     });
     for result in [
-        source.fetch(&ids([1]), Detail::Scan).await.map(|_| ()),
+        source
+            .fetch(&ids([1]), Detail::Scan, None)
+            .await
+            .map(|_| ()),
         source.list_ids(PROJECT_ID, None).await.map(|_| ()),
         source.count(PROJECT_ID).await.map(|_| ()),
     ] {
@@ -925,7 +942,7 @@ async fn rate_limit_unauthorized_and_server_errors_stay_distinguishable() {
         s.unauthorized_after = None;
         s.fail_ids.insert(3);
     });
-    let failed = source.fetch(&ids([3]), Detail::Scan).await;
+    let failed = source.fetch(&ids([3]), Detail::Scan, None).await;
     assert!(
         matches!(failed, Err(JiraFetchError::Http(503, _))),
         "{failed:?}"
@@ -939,7 +956,10 @@ async fn jira_text_never_reaches_an_error() {
     mock.set(|s| {
         s.fail_ids.insert(3);
     });
-    let mut errors = vec![source.fetch(&ids([3]), Detail::Scan).await.unwrap_err()];
+    let mut errors = vec![source
+        .fetch(&ids([3]), Detail::Scan, None)
+        .await
+        .unwrap_err()];
     mock.set(|s| s.search_400 = true);
     errors.push(source.list_ids(PROJECT_ID, None).await.unwrap_err());
     mock.set(|s| s.unauthorized_after = Some(0));
@@ -1013,9 +1033,121 @@ async fn the_mock_counts_routes_and_records_the_largest_response() {
     let source = mock.source(JiraApi::Cloud);
     source.list_ids(PROJECT_ID, None).await.unwrap();
     let small = mock.largest_response();
-    source.fetch(&ids(1..=100), Detail::Full).await.unwrap();
+    source
+        .fetch(&ids(1..=100), Detail::Full, None)
+        .await
+        .unwrap();
     assert!(mock.largest_response() > small);
     assert_eq!(mock.route_count(BULK), 1);
     assert_eq!(mock.route_count(CLOUD_SEARCH), 1);
     assert_eq!(mock.total_requests(), 2);
+}
+
+// ---- sprints -------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_sprint_field_is_found_through_the_field_list_of_each_api() {
+    let mock = MockJira::new(5).await;
+    // A site without the field answers, and says there is none.
+    let source = mock.source(JiraApi::Cloud);
+    assert_eq!(source.sprint_field().await.unwrap(), None);
+    mock.set(|s| s.sprint_field = Some(SPRINT_FIELD.into()));
+    assert_eq!(
+        source.sprint_field().await.unwrap().as_deref(),
+        Some(SPRINT_FIELD)
+    );
+    assert_eq!(mock.route_count("GET /rest/api/3/field"), 2);
+
+    mock.set(|s| s.cloud = false);
+    let server = mock.source(JiraApi::Server);
+    assert_eq!(
+        server.sprint_field().await.unwrap().as_deref(),
+        Some(SPRINT_FIELD)
+    );
+    assert_eq!(mock.route_count("GET /rest/api/2/field"), 1);
+
+    // A refusal is an error, not "no field": the caller must be able to tell.
+    mock.set(|s| s.field_status = Some(403));
+    assert!(matches!(
+        server.sprint_field().await,
+        Err(JiraFetchError::Http(403, _))
+    ));
+    mock.set(|s| s.field_status = Some(503));
+    assert!(server.sprint_field().await.is_err());
+}
+
+#[tokio::test]
+async fn fetch_asks_for_the_sprint_field_only_when_given_one_and_parses_the_sprints() {
+    for cloud in [true, false] {
+        let mock = MockJira::new(100).await;
+        mock.set(|s| {
+            s.cloud = cloud;
+            s.sprint_field = Some(SPRINT_FIELD.into());
+        });
+        let api = if cloud {
+            JiraApi::Cloud
+        } else {
+            JiraApi::Server
+        };
+        let source = mock.source(api);
+        let route = if cloud { BULK } else { SERVER_SEARCH };
+
+        // Without a field nothing about sprints is asked for or read.
+        let plain = source.fetch(&ids([5]), Detail::Scan, None).await.unwrap();
+        assert!(!field_names(&last_body(&mock, route)).contains(SPRINT_FIELD));
+        assert_eq!(plain.issues[0].item.sprint_ids, None);
+        assert!(plain.issues[0].sprints.is_empty());
+
+        // Issue 5 is in sprint 6, issue 7 in none, issue 8 in sprint 9 (closed).
+        let batch = source
+            .fetch(&ids([5, 7, 8]), Detail::Scan, Some(SPRINT_FIELD))
+            .await
+            .unwrap();
+        assert!(field_names(&last_body(&mock, route)).contains(SPRINT_FIELD));
+        let by_number = |n: u64| {
+            batch
+                .issues
+                .iter()
+                .find(|issue| issue.source_id == issue_id(n))
+                .unwrap()
+        };
+        assert_eq!(by_number(5).item.sprint_ids, Some(vec!["6".to_string()]));
+        assert_eq!(by_number(7).item.sprint_ids, Some(vec![]));
+        assert!(by_number(7).sprints.is_empty());
+        assert_eq!(by_number(8).item.sprint_ids, Some(vec!["9".to_string()]));
+        let closed = &by_number(8).sprints[0];
+        assert_eq!(closed.external_id, "9");
+        assert_eq!(closed.name, "Sprint 9");
+        assert_eq!(closed.goal.as_deref(), Some("Goal of Sprint 9"));
+        assert_eq!(
+            serde_json::to_value(closed.status).unwrap(),
+            json!("completed"),
+            "cloud: {cloud}"
+        );
+        assert!(closed.start_date.is_some() && closed.end_date.is_some());
+    }
+}
+
+#[tokio::test]
+async fn a_sprint_field_that_cannot_be_read_says_nothing_about_the_issue() {
+    let mock = MockJira::new(10).await;
+    mock.set(|s| {
+        s.sprint_field = Some(SPRINT_FIELD.into());
+        s.sprints = Some(std::sync::Arc::new(|n, _| match n {
+            1 => None,
+            2 => Some(json!(["not a sprint"])),
+            _ => Some(json!(null)),
+        }));
+    });
+    let batch = mock
+        .source(JiraApi::Cloud)
+        .fetch(&ids([1, 2, 3]), Detail::Scan, Some(SPRINT_FIELD))
+        .await
+        .unwrap();
+    let sprint_ids: Vec<_> = batch
+        .issues
+        .iter()
+        .map(|issue| issue.item.sprint_ids.clone())
+        .collect();
+    assert_eq!(sprint_ids, [None, None, Some(vec![])]);
 }

@@ -16,6 +16,8 @@ use crate::common::state::AppState;
 use crate::domain::workspaces::import_people::SourcePerson;
 use crate::domain::workspaces::jira_content::JiraFetchError;
 use crate::domain::workspaces::jira_source::{Detail, FetchedBatch, FetchedIssue, JiraSource};
+use crate::domain::workspaces::jira_sprints::{self, SyncSprint};
+use chrono::Datelike;
 use serde::Serialize;
 use sqlx::PgPool;
 use std::collections::BTreeMap;
@@ -355,18 +357,17 @@ impl Step<'_> {
         }
         self.phase = Some("scanning");
         let used = rows.ids.len() as i16;
+        let sprint_field = run.sprint_field.as_deref();
         let batch = match self
-            .jira_call(self.jira.fetch(&rows.ids, Detail::Scan))
+            .jira_call(self.jira.fetch(&rows.ids, Detail::Scan, sprint_field))
             .await
         {
             Ok(batch) => batch,
             Err(error) => {
-                return self
-                    .fetch_failed(project_id, run.batch_size, used, claim, error)
-                    .await;
+                return self.fetch_failed(run, project_id, used, claim, error).await;
             }
         };
-        let result = scan_result(batch, project_id);
+        let result = scan_result(batch, project_id, run.source_id.as_deref());
         match store::write_scan(self.pool, self.run_id, claim, &rows.ids, &result).await? {
             Written::Saved => {
                 // Issues read alone for being marked `alone` say nothing about batches.
@@ -398,16 +399,17 @@ impl Step<'_> {
     /// or the claim taken over meanwhile, and then no probe is sent.
     async fn fetch_failed(
         &mut self,
+        run: &store::StepState,
         project_id: &str,
-        claimed_with: i16,
         used: i16,
         claim: Uuid,
         error: JiraFetchError,
     ) -> Result<Unit, AppError> {
+        let claimed_with = run.batch_size;
         let single = used == 1;
         let mut fault = classify(&error);
         if single && matches!(fault, Fault::Failure) {
-            match self.prove_jira_works(project_id, claim).await? {
+            match self.prove_jira_works(run, project_id, claim).await? {
                 Proof::Reads => {
                     store::release_claim(self.pool, self.run_id, claim, Charge::Now).await?;
                     return Ok(Unit::Again);
@@ -457,7 +459,12 @@ impl Step<'_> {
     /// answer away; without one, or when it proves nothing (the issue is gone or
     /// retriable), asks for the project. Within the step's deadline. Right before each
     /// request the run must still be scanning and the claim still be this lane's.
-    async fn prove_jira_works(&self, project_id: &str, claim: Uuid) -> Result<Proof, AppError> {
+    async fn prove_jira_works(
+        &self,
+        run: &store::StepState,
+        project_id: &str,
+        claim: Uuid,
+    ) -> Result<Proof, AppError> {
         // The reference is looked up first: ownership can change while it is, so it is checked
         // right before each request, not before the lookup.
         let reference = store::scanned_reference(self.pool, self.run_id).await?;
@@ -466,10 +473,11 @@ impl Step<'_> {
                 return Ok(Proof::NotOurs);
             }
             match self
-                .jira_call(
-                    self.jira
-                        .fetch(std::slice::from_ref(&reference), Detail::Scan),
-                )
+                .jira_call(self.jira.fetch(
+                    std::slice::from_ref(&reference),
+                    Detail::Scan,
+                    run.sprint_field.as_deref(),
+                ))
                 .await
             {
                 Ok(read) if read.issues.iter().any(|issue| issue.source_id == reference) => {
@@ -494,6 +502,17 @@ fn clean(text: &str) -> String {
     text.replace('\0', "")
 }
 
+/// The first year of the database's calendar, 4713 BC, as astronomers count. Its last one is beyond
+/// what a date here can hold.
+const FIRST_YEAR: i32 = -4712;
+
+fn has_storable_dates(sprint: &SyncSprint) -> bool {
+    [sprint.start_date, sprint.end_date]
+        .iter()
+        .flatten()
+        .all(|date| date.year() >= FIRST_YEAR)
+}
+
 /// Everybody an issue names: its reporter, its assignee and the authors of its public comments.
 fn people_of(fetched: &FetchedIssue) -> impl Iterator<Item = &SourcePerson> {
     let item = &fetched.item;
@@ -507,7 +526,7 @@ fn people_of(fetched: &FetchedIssue) -> impl Iterator<Item = &SourcePerson> {
 /// Jira places in another project than `project_id`, or in none that Jira names,
 /// is only reported as moved or as unplaced: no title, key or person of it is kept. Neither
 /// is anything of an issue that names a person whose account id is too long to store.
-fn scan_result(batch: FetchedBatch, project_id: &str) -> ScanResult {
+fn scan_result(batch: FetchedBatch, project_id: &str, source_id: Option<&str>) -> ScanResult {
     let mut people: BTreeMap<String, ScannedPerson> = BTreeMap::new();
     let mut see = |person: &SourcePerson| {
         let email = person
@@ -551,6 +570,14 @@ fn scan_result(batch: FetchedBatch, project_id: &str) -> ScanResult {
             continue;
         }
         let item = &fetched.item;
+        // The single import refuses a whole request for one sprint the database cannot
+        // store. A run cannot refuse: it does not keep that sprint, and an issue that names
+        // it says nothing about its sprints, as one whose field cannot be read.
+        let (stored, refused): (Vec<&SyncSprint>, Vec<&SyncSprint>) =
+            fetched.sprints.iter().partition(|sprint| {
+                jira_sprints::validate(source_id, std::slice::from_ref(*sprint)).is_ok()
+                    && has_storable_dates(sprint)
+            });
         people_of(fetched).for_each(&mut see);
         issues.push(ScannedIssue {
             source_id: fetched.source_id.clone(),
@@ -563,6 +590,8 @@ fn scan_result(batch: FetchedBatch, project_id: &str) -> ScanResult {
                 .attachments
                 .iter()
                 .fold(0i64, |sum, file| sum.saturating_add(file.size.max(0))),
+            sprint_ids: item.sprint_ids.clone().filter(|_| refused.is_empty()),
+            sprints: stored.into_iter().cloned().collect(),
         });
     }
     ScanResult {
