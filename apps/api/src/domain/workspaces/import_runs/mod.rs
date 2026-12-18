@@ -6,6 +6,7 @@
 //! derives `Debug`.
 
 pub mod scan;
+pub mod start;
 pub mod store;
 
 use crate::common::auth::AuthenticatedUser;
@@ -26,6 +27,9 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::PgPool;
+use start::{StartOutcome, StartRequest};
+use std::collections::HashMap;
+use std::time::Duration;
 use store::{ImportRun, NewRun};
 use uuid::Uuid;
 
@@ -320,6 +324,43 @@ pub async fn step(
     Ok(Json(
         run_step(&state, run_id, &source, &StepLimits::default()).await?,
     ))
+}
+
+/// How long a start waits for its own planning before it answers "preparing".
+const START_WAIT: Duration = Duration::from_secs(20);
+
+/// Plans the numbers and opens the import of a ready Jira run. Safe to repeat: `200` with the
+/// Run once the import is open, `202` while the planning goes on.
+pub async fn start(
+    user: AuthenticatedUser,
+    State(state): State<AppState>,
+    Path((ws, run_id)): Path<(Uuid, Uuid)>,
+    Json(req): Json<StartRequest>,
+) -> Result<(StatusCode, Json<Value>), AppError> {
+    require_integration_admin(&state, ws, user.id).await?;
+    store::load_run(&state.pool, ws, run_id).await?;
+    match start::start_run(&state, run_id, user.id, req, START_WAIT).await? {
+        StartOutcome::Started(run) => Ok((StatusCode::OK, one(&state.pool, &run).await?)),
+        StartOutcome::Preparing => Ok((StatusCode::ACCEPTED, Json(json!({"status": "preparing"})))),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct MappingRequest {
+    pub status_ids: HashMap<String, Uuid>,
+}
+
+/// Repairs the mapping of an importing run, for example after a column was deleted.
+pub async fn change_mapping(
+    user: AuthenticatedUser,
+    State(state): State<AppState>,
+    Path((ws, run_id)): Path<(Uuid, Uuid)>,
+    Json(req): Json<MappingRequest>,
+) -> Result<Json<Value>, AppError> {
+    require_integration_admin(&state, ws, user.id).await?;
+    store::load_run(&state.pool, ws, run_id).await?;
+    let run = start::change_mapping(&state.pool, ws, run_id, &req.status_ids).await?;
+    one(&state.pool, &run).await
 }
 
 /// Most people one page of `/people` holds, and its default.

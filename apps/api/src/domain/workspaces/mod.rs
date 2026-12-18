@@ -130,6 +130,14 @@ pub fn routes() -> Router<AppState> {
             "/{workspace_id}/sync/runs/{run_id}/people",
             get(import_runs::people),
         )
+        .route(
+            "/{workspace_id}/sync/runs/{run_id}/start",
+            post(import_runs::start),
+        )
+        .route(
+            "/{workspace_id}/sync/runs/{run_id}/mapping",
+            axum::routing::patch(import_runs::change_mapping),
+        )
         .route("/{workspace_id}/sync/seed-demo", post(sync::seed_demo))
         .route(
             "/{workspace_id}/teams",
