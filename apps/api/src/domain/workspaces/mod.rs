@@ -97,7 +97,11 @@ pub fn routes() -> Router<AppState> {
             get(sync::git_settings).put(sync::save_git_settings),
         )
         .route("/{workspace_id}/sync/preview", post(sync::preview))
-        .route("/{workspace_id}/sync/import", post(sync::import_project))
+        .route(
+            "/{workspace_id}/sync/import",
+            post(sync::import_project)
+                .layer(axum::extract::DefaultBodyLimit::max(sync::MAX_IMPORT_BYTES)),
+        )
         .route("/{workspace_id}/sync/seed-demo", post(sync::seed_demo))
         .route(
             "/{workspace_id}/teams",

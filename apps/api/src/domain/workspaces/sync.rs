@@ -48,6 +48,11 @@ pub struct SyncPreviewResponse {
     pub issues: Vec<SyncIssueItem>,
 }
 
+/// Largest accepted import request. The client sends every previewed issue, with
+/// rich-text descriptions, in one request; axum's 2 MiB default is too small for a
+/// few hundred issues.
+pub const MAX_IMPORT_BYTES: usize = 32 * 1024 * 1024;
+
 #[derive(Deserialize)]
 pub struct SyncImportRequest {
     pub target_project_id: Option<Uuid>,

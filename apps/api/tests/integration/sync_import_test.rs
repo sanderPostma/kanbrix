@@ -141,3 +141,38 @@ async fn imported_issues_keep_their_source_key_numbers() {
     assert_eq!(counter, 8);
     cleanup(&pool, &[owner]).await;
 }
+
+#[tokio::test]
+async fn large_imports_are_accepted_beyond_the_default_body_limit() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let route = format!("/api/v1/workspaces/{}/sync/import", owner.workspace_id);
+    // About 3 MiB of rich-text descriptions: over axum's 2 MiB default, like a real
+    // 500-issue Jira project.
+    let description = format!("<p>{}</p>", "Lorem ipsum dolor sit amet. ".repeat(375));
+    let issues: Vec<_> = (1..=300)
+        .map(|n| {
+            json!({"external_id": format!("BIG-{n}"), "title": format!("Issue {n}"),
+                   "description": description, "status": "Todo",
+                   "issue_type": "task", "priority": "medium"})
+        })
+        .collect();
+    let body = json!({
+        "source_id": "jira:big", "project_name": "Large import", "project_key": "BIG",
+        "issues": issues,
+    });
+    assert!(body.to_string().len() > 2 * 1024 * 1024);
+
+    let response = json_request(
+        &app,
+        &owner.token,
+        Method::POST,
+        &route,
+        body,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(response["imported_count"], 300);
+    cleanup(&pool, &[owner]).await;
+}
