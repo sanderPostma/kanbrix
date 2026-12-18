@@ -229,10 +229,11 @@ pub async fn preview(
 
     if result.provider == "jira" && !result.people.is_empty() {
         let members = import_people::workspace_members(&state.pool, ws).await?;
+        let index = import_people::MemberIndex::new(&members);
         result.people = result
             .people
             .iter()
-            .map(|matched| import_people::resolve(&matched.person, &members))
+            .map(|matched| index.resolve(&matched.person))
             .collect();
     }
 
@@ -1306,6 +1307,7 @@ pub async fn import_project(
     } else {
         Vec::new()
     };
+    let member_index = import_people::MemberIndex::new(&members);
 
     let mut tx = state.pool.begin().await.map_err(AppError::DatabaseError)?;
 
@@ -1553,13 +1555,13 @@ pub async fn import_project(
         let reporter = item
             .reporter
             .as_ref()
-            .map(|person| import_people::resolve(person, &members));
+            .map(|person| member_index.resolve(person));
         let assignee_known = item.assignee.is_some();
         let assignee = item
             .assignee
             .as_ref()
             .and_then(Option::as_ref)
-            .map(|person| import_people::resolve(person, &members));
+            .map(|person| member_index.resolve(person));
         let reporter_id = reporter.as_ref().and_then(|m| m.user_id);
         let assignee_id = assignee.as_ref().and_then(|m| m.user_id);
         let description = match reporter

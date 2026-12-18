@@ -4,7 +4,7 @@ use crate::common::auth::{verify_workspace_membership, AuthenticatedUser};
 use crate::common::error::AppError;
 use crate::common::state::AppState;
 use crate::domain::workspaces::import_people::{
-    self, jira_person, originally_line, Member, SourcePerson,
+    self, jira_person, originally_line, MemberIndex, SourcePerson,
 };
 use crate::domain::workspaces::jira_adf;
 use crate::domain::workspaces::sync::{approved_jira_url, jira_base, pinned_jira_client};
@@ -438,9 +438,10 @@ pub async fn copy_comments(
 ) -> Result<CommentCounts, AppError> {
     let comments = fetch_comments_with_limits(client, base, auth, issue_key, limits).await?;
     let members = import_people::workspace_members(pool, ws).await?;
+    let index = MemberIndex::new(&members);
     let mut tx = pool.begin().await?;
     lock_active_issue(&mut tx, ws, issue_id).await?;
-    let counts = upsert_comments(&mut tx, issue_id, importer, &members, &comments).await?;
+    let counts = upsert_comments(&mut tx, issue_id, importer, &index, &comments).await?;
     tx.commit().await?;
     Ok(counts)
 }
@@ -617,7 +618,7 @@ pub async fn upsert_comments(
     tx: &mut Transaction<'_, Postgres>,
     issue_id: Uuid,
     importer: Uuid,
-    members: &[Member],
+    members: &MemberIndex<'_>,
     comments: &[JiraComment],
 ) -> Result<CommentCounts, AppError> {
     let comments = distinct_comments(comments);
@@ -642,7 +643,7 @@ pub async fn upsert_comments(
         let matched = comment
             .author
             .as_ref()
-            .and_then(|person| import_people::resolve(person, members).user_id);
+            .and_then(|person| members.resolve(person).user_id);
         let mut body = String::new();
         if matched.is_none() {
             let name = comment
