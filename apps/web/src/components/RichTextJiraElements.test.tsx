@@ -19,12 +19,25 @@ async function editAndSave(initialContent: string) {
   return { saved };
 }
 
+const parse = (html: string) => new DOMParser().parseFromString(html, "text/html");
+
 describe("Jira rich text elements in the editor", () => {
   it("keeps subscript, superscript, highlight and status code when the text is edited", async () => {
     const { saved } = await editAndSave("<p>H<sub>2</sub>O x<sup>2</sup> <mark>lit</mark> <code>IN PROGRESS</code></p>");
     expect(saved).toContain("H<sub>2</sub>O x<sup>2</sup>");
     expect(saved).toContain("<mark>lit</mark>");
     expect(saved).toContain("<code>IN PROGRESS</code>");
+  }, 15_000);
+
+  it("keeps image captions and external image links when the text is edited", async () => {
+    const { saved } = await editAndSave(
+      '<p><a href="https://example.com/pic.png">A picture</a></p><p><em>Figure 1 <strong>caption</strong></em></p>',
+    );
+    const doc = parse(saved);
+    expect(doc.querySelector("a")?.getAttribute("href")).toBe("https://example.com/pic.png");
+    expect(doc.querySelector("a")?.textContent).toBe("A picture");
+    expect([...doc.querySelectorAll("p")].map(p => p.textContent)).toContain("Figure 1 caption");
+    expect(doc.querySelector("em strong, strong em")?.textContent).toBe("caption");
   }, 15_000);
 });
 
