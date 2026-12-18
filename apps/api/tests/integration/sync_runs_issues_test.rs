@@ -18,7 +18,9 @@ use chrono::{DateTime, Utc};
 use kanbrix_api::common::error::AppError;
 use kanbrix_api::common::state::AppState;
 use kanbrix_api::domain::workspaces::import_runs::start::{start_run, StartOutcome};
-use kanbrix_api::domain::workspaces::import_runs::{create_jira_run, run_step, store, StepResult};
+use kanbrix_api::domain::workspaces::import_runs::{
+    create_jira_run, run_step, store, StepLimits, StepResult,
+};
 use kanbrix_api::domain::workspaces::jira_content::{copy_comments, JiraAuth, ReadLimits};
 use kanbrix_api::domain::workspaces::jira_source::{JiraApi, JiraSource};
 use kanbrix_api::domain::workspaces::sync::preview_jira_with_client;
@@ -32,8 +34,8 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-const BULK: &str = "POST /rest/api/3/issue/bulkfetch";
-const WAIT: Duration = Duration::from_secs(30);
+pub(super) const BULK: &str = "POST /rest/api/3/issue/bulkfetch";
+pub(super) const WAIT: Duration = Duration::from_secs(30);
 
 const NO_LONGER: &str = "No longer in Jira, or not visible to this account";
 const MOVED: &str = "Moved in Jira";
@@ -48,7 +50,7 @@ const TRANSITION: &str =
 
 /// More connections than the other tests use: four lanes, a held lock and the polling of the
 /// test itself must not starve each other.
-async fn pool_of(connections: u32) -> PgPool {
+pub(super) async fn pool_of(connections: u32) -> PgPool {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
     assert!(url.trim_end_matches('/').ends_with("_test"));
     PgPoolOptions::new()
@@ -59,30 +61,30 @@ async fn pool_of(connections: u32) -> PgPool {
 }
 
 /// A workspace with a destination project and a run that was read from the mock and is ready.
-struct World {
-    pool: PgPool,
-    state: AppState,
-    fx: Fixture,
-    mock: MockJira,
-    dest: Dest,
-    api: JiraApi,
-    run: Uuid,
+pub(super) struct World {
+    pub(super) pool: PgPool,
+    pub(super) state: AppState,
+    pub(super) fx: Fixture,
+    pub(super) mock: MockJira,
+    pub(super) dest: Dest,
+    pub(super) api: JiraApi,
+    pub(super) run: Uuid,
 }
 
 impl World {
-    async fn ready(count: u64) -> World {
+    pub(super) async fn ready(count: u64) -> World {
         World::ready_with(count, |_| {}).await
     }
 
     /// `setup` changes the mock before the run reads it.
-    async fn ready_with(count: u64, setup: impl FnOnce(&MockJira)) -> World {
+    pub(super) async fn ready_with(count: u64, setup: impl FnOnce(&MockJira)) -> World {
         let mut world = World::bare(count, setup).await;
         world.read(JiraApi::Cloud).await;
         world
     }
 
     /// A workspace, a destination and a mock, and no run yet.
-    async fn bare(count: u64, setup: impl FnOnce(&MockJira)) -> World {
+    pub(super) async fn bare(count: u64, setup: impl FnOnce(&MockJira)) -> World {
         let pool = pool_of(12).await;
         let state = state_of(&pool);
         let fx = fixture(&pool, "Owner").await;
@@ -101,7 +103,7 @@ impl World {
     }
 
     /// Creates the run the way the route does and reads the project until the run is ready.
-    async fn read(&mut self, api: JiraApi) {
+    pub(super) async fn read(&mut self, api: JiraApi) {
         self.api = api;
         self.run = create_jira_run(
             &self.pool,
@@ -122,7 +124,7 @@ impl World {
     }
 
     /// Starts the import; files are only recorded when `attachments`.
-    async fn start(&self, attachments: bool) {
+    pub(super) async fn start(&self, attachments: bool) {
         let mut request = self.dest.request();
         request.import_attachments = attachments;
         match start_run(&self.state, self.run, self.fx.user_id, request, WAIT)
@@ -134,17 +136,17 @@ impl World {
         }
     }
 
-    async fn started(count: u64, attachments: bool) -> World {
+    pub(super) async fn started(count: u64, attachments: bool) -> World {
         let world = World::ready(count).await;
         world.start(attachments).await;
         world
     }
 
-    fn source(&self) -> JiraSource {
+    pub(super) fn source(&self) -> JiraSource {
         self.mock.source(self.api)
     }
 
-    async fn step(&self) -> Result<StepResult, AppError> {
+    pub(super) async fn step(&self) -> Result<StepResult, AppError> {
         run_step(
             &self.state,
             self.run,
@@ -156,7 +158,7 @@ impl World {
     }
 
     /// Steps until one has nothing left to do.
-    async fn settle(&self) -> StepResult {
+    pub(super) async fn settle(&self) -> StepResult {
         let source = self.source();
         for _ in 0..4000 {
             let result = run_step(&self.state, self.run, self.fx.user_id, &source, &limits())
@@ -172,11 +174,11 @@ impl World {
         panic!("the run never settled");
     }
 
-    async fn states(&self) -> BTreeMap<String, i64> {
+    pub(super) async fn states(&self) -> BTreeMap<String, i64> {
         count_state(&self.pool, self.run).await
     }
 
-    async fn run_status(&self) -> String {
+    pub(super) async fn run_status(&self) -> String {
         sqlx::query_scalar("SELECT status FROM import_runs WHERE id = $1")
             .bind(self.run)
             .fetch_one(&self.pool)
@@ -184,11 +186,11 @@ impl World {
             .unwrap()
     }
 
-    async fn column(&self, name: &str) -> Uuid {
+    pub(super) async fn column(&self, name: &str) -> Uuid {
         column_of(&self.pool, self.dest.id, name).await
     }
 
-    async fn set_batch_size(&self, size: i16) {
+    pub(super) async fn set_batch_size(&self, size: i16) {
         sqlx::query("UPDATE import_runs SET batch_size = $2 WHERE id = $1")
             .bind(self.run)
             .bind(size)
@@ -197,7 +199,7 @@ impl World {
             .unwrap();
     }
 
-    async fn batch_size(&self) -> i16 {
+    pub(super) async fn batch_size(&self) -> i16 {
         sqlx::query_scalar("SELECT batch_size FROM import_runs WHERE id = $1")
             .bind(self.run)
             .fetch_one(&self.pool)
@@ -206,11 +208,11 @@ impl World {
     }
 
     /// The rows of the run, by issue number: state, reason and the issue they became.
-    async fn rows(&self) -> BTreeMap<u64, Row> {
+    pub(super) async fn rows(&self) -> BTreeMap<u64, Row> {
         rows_of(&self.pool, self.run).await
     }
 
-    async fn issue_count(&self) -> i64 {
+    pub(super) async fn issue_count(&self) -> i64 {
         sqlx::query_scalar(
             "SELECT count(*) FROM issues WHERE project_id = $1 AND external_id IS NOT NULL",
         )
@@ -220,7 +222,7 @@ impl World {
         .unwrap()
     }
 
-    async fn attempts(&self) -> i64 {
+    pub(super) async fn attempts(&self) -> i64 {
         sqlx::query_scalar(
             "SELECT COALESCE(sum(attempts), 0)::bigint FROM import_run_issues WHERE run_id = $1",
         )
@@ -230,7 +232,7 @@ impl World {
         .unwrap()
     }
 
-    async fn counter(&self) -> i32 {
+    pub(super) async fn counter(&self) -> i32 {
         sqlx::query_scalar("SELECT issue_counter FROM projects WHERE id = $1")
             .bind(self.dest.id)
             .fetch_one(&self.pool)
@@ -238,7 +240,7 @@ impl World {
             .unwrap()
     }
 
-    async fn source_id(&self) -> String {
+    pub(super) async fn source_id(&self) -> String {
         sqlx::query_scalar("SELECT source_id FROM import_runs WHERE id = $1")
             .bind(self.run)
             .fetch_one(&self.pool)
@@ -248,7 +250,7 @@ impl World {
 
     /// An issue that is already in the destination, as one of an earlier import of this run's
     /// project (`key` and the run's source), or a plain one.
-    async fn existing(&self, number: i32, key: Option<&str>, column: &str) -> Uuid {
+    pub(super) async fn existing(&self, number: i32, key: Option<&str>, column: &str) -> Uuid {
         let source = self.source_id().await;
         add_existing(
             &self.pool,
@@ -262,12 +264,12 @@ impl World {
         .await
     }
 
-    async fn finish(self) {
+    pub(super) async fn finish(self) {
         cleanup(&self.pool, &[self.fx]).await;
     }
 }
 
-async fn column_of(pool: &PgPool, project: Uuid, name: &str) -> Uuid {
+pub(super) async fn column_of(pool: &PgPool, project: Uuid, name: &str) -> Uuid {
     sqlx::query_scalar("SELECT id FROM issue_statuses WHERE project_id = $1 AND name = $2")
         .bind(project)
         .bind(name)
@@ -276,7 +278,7 @@ async fn column_of(pool: &PgPool, project: Uuid, name: &str) -> Uuid {
         .unwrap()
 }
 
-async fn add_existing(
+pub(super) async fn add_existing(
     pool: &PgPool,
     fx: &Fixture,
     project: Uuid,
@@ -312,14 +314,14 @@ async fn add_existing(
 
 /// What a row of the run says about an issue.
 #[derive(Debug, Clone, PartialEq)]
-struct Row {
-    state: String,
-    reason: Option<String>,
-    issue_id: Option<Uuid>,
-    unknown_source: bool,
-    comments_state: String,
-    restricted: i32,
-    comment_files: Option<Value>,
+pub(super) struct Row {
+    pub(super) state: String,
+    pub(super) reason: Option<String>,
+    pub(super) issue_id: Option<Uuid>,
+    pub(super) unknown_source: bool,
+    pub(super) comments_state: String,
+    pub(super) restricted: i32,
+    pub(super) comment_files: Option<Value>,
 }
 
 async fn rows_of(pool: &PgPool, run: Uuid) -> BTreeMap<u64, Row> {
@@ -542,13 +544,13 @@ fn hold_nth_full_fetch(mock: &MockJira, nth: usize) -> super::support::mock_jira
 }
 
 /// A transaction that holds a lock until it is dropped or released.
-struct Holder {
-    tx: sqlx::Transaction<'static, sqlx::Postgres>,
-    pid: i32,
+pub(super) struct Holder {
+    pub(super) tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    pub(super) pid: i32,
 }
 
 impl Holder {
-    async fn new(pool: &PgPool) -> Holder {
+    pub(super) async fn new(pool: &PgPool) -> Holder {
         let mut tx = pool.begin().await.unwrap();
         let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *tx)
@@ -557,7 +559,7 @@ impl Holder {
         Holder { tx, pid }
     }
 
-    async fn project(pool: &PgPool, project: Uuid) -> Holder {
+    pub(super) async fn project(pool: &PgPool, project: Uuid) -> Holder {
         let mut holder = Holder::new(pool).await;
         sqlx::query("SELECT id FROM projects WHERE id = $1 FOR UPDATE")
             .bind(project)
@@ -568,7 +570,7 @@ impl Holder {
     }
 
     /// Holds the run as `cancel` does while it works: a lane that wants to write waits for it.
-    async fn run(pool: &PgPool, run: Uuid) -> Holder {
+    pub(super) async fn run(pool: &PgPool, run: Uuid) -> Holder {
         let mut holder = Holder::new(pool).await;
         sqlx::query("SELECT id FROM import_runs WHERE id = $1 FOR UPDATE")
             .bind(run)
@@ -578,7 +580,7 @@ impl Holder {
         holder
     }
 
-    async fn release(self) {
+    pub(super) async fn release(self) {
         self.tx.rollback().await.unwrap();
     }
 }
@@ -622,7 +624,7 @@ fn cancel_in_background(world: &World) -> tokio::task::JoinHandle<Result<(), App
 }
 
 /// Makes the claims of a lane that was stopped run out, without waiting for the clock.
-async fn expire_claims(pool: &PgPool, run: Uuid) {
+pub(super) async fn expire_claims(pool: &PgPool, run: Uuid) {
     sqlx::query(
         "UPDATE import_run_issues SET claimed_until = now() - interval '1 second'
          WHERE run_id = $1 AND claim IS NOT NULL",
@@ -633,7 +635,7 @@ async fn expire_claims(pool: &PgPool, run: Uuid) {
     .unwrap();
 }
 
-fn app_of(world: &World) -> Router {
+pub(super) fn app_of(world: &World) -> Router {
     test_router(world.pool.clone())
 }
 
@@ -817,13 +819,24 @@ async fn open_threads_files_or_sprints_keep_the_run_importing_and_the_step_answe
         .execute(&world.pool)
         .await
         .unwrap();
-    assert_eq!(world.step().await.unwrap().status, "importing");
-    sqlx::query("UPDATE import_runs SET sprints_state = 'done' WHERE id = $1")
-        .bind(world.run)
-        .execute(&world.pool)
-        .await
-        .unwrap();
-    assert_eq!(world.step().await.unwrap().status, "finished");
+    // A step does the sprints now. While that is held up the run stays open; after it, it ends.
+    let holder = Holder::project(&world.pool, world.dest.id).await;
+    let short = StepLimits {
+        total: Duration::from_secs(2),
+        ..limits()
+    };
+    let held_up = run_step(
+        &world.state,
+        world.run,
+        world.fx.user_id,
+        &world.source(),
+        &short,
+    )
+    .await
+    .unwrap();
+    assert_eq!(held_up.status, "importing");
+    holder.release().await;
+    assert_eq!(world.settle().await.status, "finished");
     world.finish().await;
 }
 
