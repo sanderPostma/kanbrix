@@ -36,6 +36,8 @@ spec:
               value: {{ .Values.siteUrl | quote }}
             - name: COOKIE_SECURE
               value: "true"
+            - name: AUTH_ALLOW_REGISTRATION
+              value: {{ .Values.auth.allowRegistration | quote }}
             - name: STORAGE_BACKEND
               value: {{ .Values.storage.backend | quote }}
             - name: STORAGE_LOCAL_PATH

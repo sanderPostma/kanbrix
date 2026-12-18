@@ -90,6 +90,7 @@ fn build_test_router() -> axum::Router {
         auth_rate_limit_per_minute: 10_000,
         trust_proxy: false,
         allow_local_login: true,
+        allow_registration: true,
         backup_admin_user_id: None,
         password_reset_workspace_id: None,
         system_email_provider: None,

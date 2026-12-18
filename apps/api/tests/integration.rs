@@ -1,5 +1,7 @@
 #[path = "integration/attachments_test.rs"]
 mod attachments_test;
+#[path = "integration/auth_registration_test.rs"]
+mod auth_registration_test;
 #[path = "integration/mention_notifications_test.rs"]
 mod mention_notifications_test;
 #[path = "integration/personal_access_tokens_test.rs"]
