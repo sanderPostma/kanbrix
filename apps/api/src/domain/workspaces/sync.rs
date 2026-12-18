@@ -7,8 +7,8 @@ use crate::domain::workspaces::import_numbers::{
 };
 use crate::domain::workspaces::import_people::{self, PersonMatch, SourcePerson};
 use crate::domain::workspaces::import_write::{
-    create_import_project, find_existing, import_item, resolve_status, ExistingMatch, LabelCache,
-    WriteContext, WriteItem, Written, EMPTY_TITLE,
+    create_import_project, find_existing, import_item, lock_matching_issues, resolve_status,
+    ExistingMatch, LabelCache, WriteContext, WriteItem, Written, EMPTY_TITLE,
 };
 use crate::domain::workspaces::jira_attachments::{self, SourceAttachment};
 use crate::domain::workspaces::jira_content::{jira_get, JiraAuth};
@@ -1381,6 +1381,18 @@ pub async fn import_project(
     } else {
         LabelCache::none()
     };
+
+    // The issues the rows may update are locked before anything is read, so one that another
+    // transaction is moving to another project is waited for, then no longer matched.
+    let match_ids: HashSet<&str> = req
+        .issues
+        .iter()
+        .filter(|item| !item.title.trim().is_empty())
+        .map(|item| item.external_id.trim())
+        .filter(|external_id| !external_id.is_empty())
+        .collect();
+    let match_ids: Vec<&str> = match_ids.into_iter().collect();
+    lock_matching_issues(&mut tx, project_id, source_id, &match_ids).await?;
 
     // Every issue of the project, read after the project row lock, decides the numbers.
     let existing_issues: Vec<ExistingIssue> =

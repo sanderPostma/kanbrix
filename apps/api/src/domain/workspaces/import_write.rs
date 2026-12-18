@@ -71,6 +71,46 @@ pub(crate) async fn find_existing(
     .map_err(AppError::DatabaseError)
 }
 
+/// Locks the issues of the project that a row with one of these external IDs may update, in one
+/// statement and in ID order, so a caller can match rows to issues and write them later without
+/// another transaction moving a matched issue to another project in between. A move that was
+/// open when this started is waited for, and the issue it moved is no longer matched.
+///
+/// An issue can be updated when it carries the import's own source (`source_id`), or, for an
+/// import without a source, no source at all, as `find_existing` matches. Nothing else is
+/// locked or waited for: an issue of unknown source that a source's import skips and an issue of
+/// another source are never written. IDs the database cannot store are left out.
+///
+/// The locks last until the transaction ends. The caller must hold the project's row lock, which
+/// every project-wide import already does, and must not keep them across a call to the source.
+pub(crate) async fn lock_matching_issues(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    source_id: Option<&str>,
+    external_ids: &[&str],
+) -> Result<(), AppError> {
+    let external_ids: Vec<&str> = external_ids
+        .iter()
+        .copied()
+        .filter(|id| !id.contains('\0'))
+        .collect();
+    if external_ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "SELECT id FROM issues
+         WHERE project_id = $1 AND external_id = ANY($2) AND COALESCE(external_source, '') = COALESCE($3, '')
+         ORDER BY id FOR NO KEY UPDATE",
+    )
+    .bind(project_id)
+    .bind(&external_ids)
+    .bind(source_id)
+    .fetch_all(conn)
+    .await
+    .map_err(AppError::DatabaseError)?;
+    Ok(())
+}
+
 /// Creates or updates one issue with its assignee rows and labels, or says why it was skipped.
 /// The labels are found or created through `labels` once the issue and its assignees are written,
 /// so a row that fails earlier, or is skipped, creates none.
