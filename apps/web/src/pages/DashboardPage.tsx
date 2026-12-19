@@ -20,7 +20,7 @@ import { Link, useSearchParams } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
 import { useWorkspace } from "../context/WorkspaceContext";
 import { api } from "../lib/api";
-import { sortProjectBoards } from "../lib/boardFilters";
+import { boardPath, sortProjectBoards } from "../lib/boardFilters";
 import { cn, formatRelativeTime, getTypeBadge } from "../lib/utils";
 import { issueAssigneeIds, issueAssignees } from "../components/issues/AssigneePicker";
 import { IssueTypeIcon } from "../components/issues/IssueTypeIcon";
@@ -329,7 +329,7 @@ export function DashboardPage({ onOpenCreateIssue, onSelectIssue }: DashboardPag
               </SelectBox>
             )}
             <Link
-              to={boardLink()}
+              to={activeBoard ? boardPath(activeBoard) : boardLink()}
               className="inline-flex h-9 items-center gap-2 rounded-[var(--button-radius)] border border-border bg-card px-3 text-sm font-medium transition-colors hover:bg-accent"
             >
               <Kanban className="h-4 w-4 text-muted-foreground" aria-hidden="true" />

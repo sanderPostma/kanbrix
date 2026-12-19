@@ -22,11 +22,13 @@ export function BacklogPage({ onIssueClick, onOpenNewIssue }: BacklogPageProps) 
   const [isLoading, setIsLoading] = useState(true);
 
   const [loadFailed, setLoadFailed] = useState(false);
-  const latestRequest = useRef(0);
+  const latestRequest = useRef<AbortController | null>(null);
   const projectId = currentProject?.id;
 
   const loadData = useCallback(async () => {
-    const request = ++latestRequest.current;
+    latestRequest.current?.abort();
+    const request = new AbortController();
+    latestRequest.current = request;
     setLoadFailed(false);
     if (!projectId) {
       setIsLoading(false);
@@ -35,23 +37,23 @@ export function BacklogPage({ onIssueClick, onOpenNewIssue }: BacklogPageProps) 
     try {
       const [sprintList, issueList] = await Promise.all([
         api.sprints.list(projectId),
-        api.issues.list(projectId),
+        api.issues.listOpenSprints(projectId, request.signal),
       ]);
 
-      if (request !== latestRequest.current) return;
+      if (request.signal.aborted) return;
       setSprints(sprintList);
       setIssues(issueList);
     } catch {
-      if (request === latestRequest.current) setLoadFailed(true);
+      if (!request.signal.aborted) setLoadFailed(true);
     } finally {
-      if (request === latestRequest.current) setIsLoading(false);
+      if (!request.signal.aborted) setIsLoading(false);
     }
   }, [projectId]);
 
   useEffect(() => {
     setIsLoading(true);
     void loadData();
-    return () => { latestRequest.current++; };
+    return () => { latestRequest.current?.abort(); };
   }, [loadData]);
 
   if (!currentProject) return <ProjectEmptyState/>;

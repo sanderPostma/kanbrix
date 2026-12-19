@@ -15,6 +15,7 @@ import {
 import { api } from "../../lib/api";
 import { useIssueForm } from "../../context/useIssueForm";
 import {
+  ACTIVE_SPRINT,
   describeBoardFilters,
   extractBoardFilterParams,
   normalizeFilterParams,
@@ -710,6 +711,7 @@ export function ManageBoardsModal({
                     onChange={(event) => setFilterKey("sprint", event.target.value || undefined)}
                   >
                     <option value="">All sprints</option>
+                    <option value={ACTIVE_SPRINT}>Active sprint</option>
                     {sprints.map((sprint) => (
                       <option key={sprint.id} value={sprint.id}>
                         {sprint.name}
