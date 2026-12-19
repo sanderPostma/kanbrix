@@ -1,7 +1,11 @@
+#[path = "integration/attachments_commit_test.rs"]
+mod attachments_commit_test;
 #[path = "integration/attachments_test.rs"]
 mod attachments_test;
 #[path = "integration/auth_registration_test.rs"]
 mod auth_registration_test;
+#[path = "integration/issue_lock_order_test.rs"]
+mod issue_lock_order_test;
 #[path = "integration/mention_notifications_test.rs"]
 mod mention_notifications_test;
 #[path = "integration/personal_access_tokens_test.rs"]
@@ -16,12 +20,42 @@ mod security_endpoints_test;
 mod support;
 #[path = "integration/sync_import_test.rs"]
 mod sync_import_test;
+#[path = "integration/sync_import_write_test.rs"]
+mod sync_import_write_test;
 #[path = "integration/sync_jira_attachments_test.rs"]
 mod sync_jira_attachments_test;
 #[path = "integration/sync_jira_content_test.rs"]
 mod sync_jira_content_test;
+#[path = "integration/sync_jira_source_test.rs"]
+mod sync_jira_source_test;
 #[path = "integration/sync_jira_sprints_test.rs"]
 mod sync_jira_sprints_test;
+#[path = "integration/sync_runs_budget_test.rs"]
+mod sync_runs_budget_test;
+#[path = "integration/sync_runs_comments_test.rs"]
+mod sync_runs_comments_test;
+#[path = "integration/sync_runs_files_test.rs"]
+mod sync_runs_files_test;
+#[path = "integration/sync_runs_issues_test.rs"]
+mod sync_runs_issues_test;
+#[path = "integration/sync_runs_lanes_test.rs"]
+mod sync_runs_lanes_test;
+#[path = "integration/sync_runs_quiet_test.rs"]
+mod sync_runs_quiet_test;
+#[path = "integration/sync_runs_report_test.rs"]
+mod sync_runs_report_test;
+#[path = "integration/sync_runs_retry_test.rs"]
+mod sync_runs_retry_test;
+#[path = "integration/sync_runs_sprint_import_test.rs"]
+mod sync_runs_sprint_import_test;
+#[path = "integration/sync_runs_sprints_test.rs"]
+mod sync_runs_sprints_test;
+#[path = "integration/sync_runs_start_test.rs"]
+mod sync_runs_start_test;
+#[path = "integration/sync_runs_step_test.rs"]
+mod sync_runs_step_test;
+#[path = "integration/sync_runs_test.rs"]
+mod sync_runs_test;
 #[path = "integration/ticket_tools_test.rs"]
 mod ticket_tools_test;
 #[path = "integration/workspace_roles_test.rs"]

@@ -4,6 +4,7 @@
 use crate::common::error::AppError;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+use std::collections::HashMap;
 use uuid::Uuid;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
@@ -59,46 +60,88 @@ pub(crate) fn jira_person(value: &serde_json::Value) -> Option<SourcePerson> {
     })
 }
 
-/// Matches a source person to a member. The email decides when Jira exposes
-/// one; the display name is only used (and only when unique among members)
-/// when the email is absent.
+/// Who a display name belongs to among the members.
+enum NameSlot {
+    /// Exactly one member has this name: the index of that member.
+    Only(usize),
+    /// Two or more members have it, so it matches nobody.
+    Ambiguous,
+}
+
+/// Members looked up by email and by name without a scan: built once per
+/// request or batch, then `resolve` is a map lookup for each person.
+pub struct MemberIndex<'a> {
+    members: &'a [Member],
+    /// Trimmed, ASCII-lowercased email to the first member that has it.
+    by_email: HashMap<String, usize>,
+    /// Trimmed, lowercased name to its member, when it belongs to just one.
+    by_name: HashMap<String, NameSlot>,
+}
+
+impl<'a> MemberIndex<'a> {
+    pub fn new(members: &'a [Member]) -> Self {
+        let mut by_email: HashMap<String, usize> = HashMap::with_capacity(members.len());
+        let mut by_name: HashMap<String, NameSlot> = HashMap::with_capacity(members.len());
+        for (index, member) in members.iter().enumerate() {
+            by_email
+                .entry(member.email.trim().to_ascii_lowercase())
+                .or_insert(index);
+            by_name
+                .entry(member.name.trim().to_lowercase())
+                .and_modify(|slot| *slot = NameSlot::Ambiguous)
+                .or_insert(NameSlot::Only(index));
+        }
+        Self {
+            members,
+            by_email,
+            by_name,
+        }
+    }
+
+    /// Matches a source person to a member. The email decides when Jira exposes
+    /// one; the display name is only used (and only when unique among members)
+    /// when the email is absent.
+    pub fn resolve(&self, person: &SourcePerson) -> PersonMatch {
+        let found = |member: &Member, matched: MatchKind| PersonMatch {
+            person: person.clone(),
+            matched,
+            user_id: Some(member.user_id),
+            member_name: Some(member.name.clone()),
+        };
+        let none = || PersonMatch {
+            person: person.clone(),
+            matched: MatchKind::None,
+            user_id: None,
+            member_name: None,
+        };
+
+        if let Some(email) = person
+            .email
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+        {
+            return self
+                .by_email
+                .get(&email.to_ascii_lowercase())
+                .map_or_else(none, |&index| found(&self.members[index], MatchKind::Email));
+        }
+
+        let name = person.display_name.trim();
+        if name.is_empty() {
+            return none();
+        }
+        match self.by_name.get(&name.to_lowercase()) {
+            Some(NameSlot::Only(index)) => found(&self.members[*index], MatchKind::Name),
+            _ => none(),
+        }
+    }
+}
+
+/// Matches one source person to a member. Where many people are matched, build
+/// a `MemberIndex` once instead.
 pub(crate) fn resolve(person: &SourcePerson, members: &[Member]) -> PersonMatch {
-    let found = |member: &Member, matched: MatchKind| PersonMatch {
-        person: person.clone(),
-        matched,
-        user_id: Some(member.user_id),
-        member_name: Some(member.name.clone()),
-    };
-    let none = || PersonMatch {
-        person: person.clone(),
-        matched: MatchKind::None,
-        user_id: None,
-        member_name: None,
-    };
-
-    if let Some(email) = person
-        .email
-        .as_deref()
-        .map(str::trim)
-        .filter(|e| !e.is_empty())
-    {
-        return members
-            .iter()
-            .find(|m| m.email.trim().eq_ignore_ascii_case(email))
-            .map_or_else(none, |m| found(m, MatchKind::Email));
-    }
-
-    let name = person.display_name.trim();
-    if name.is_empty() {
-        return none();
-    }
-    let mut named = members
-        .iter()
-        .filter(|m| m.name.trim().to_lowercase() == name.to_lowercase());
-    match (named.next(), named.next()) {
-        (Some(only), None) => found(only, MatchKind::Name),
-        _ => none(),
-    }
+    MemberIndex::new(members).resolve(person)
 }
 
 /// The italic note that records who a Jira person was when no workspace
@@ -298,6 +341,161 @@ mod tests {
         let m = resolve(&person("Jane Doe", Some("other@example.test")), &members);
         assert_eq!(m.matched, MatchKind::None);
         assert_eq!(m.user_id, None);
+    }
+
+    /// The matching as it was before `MemberIndex`: a scan of every member.
+    fn resolve_linear(person: &SourcePerson, members: &[Member]) -> PersonMatch {
+        let found = |member: &Member, matched: MatchKind| PersonMatch {
+            person: person.clone(),
+            matched,
+            user_id: Some(member.user_id),
+            member_name: Some(member.name.clone()),
+        };
+        let none = || PersonMatch {
+            person: person.clone(),
+            matched: MatchKind::None,
+            user_id: None,
+            member_name: None,
+        };
+
+        if let Some(email) = person
+            .email
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+        {
+            return members
+                .iter()
+                .find(|m| m.email.trim().eq_ignore_ascii_case(email))
+                .map_or_else(none, |m| found(m, MatchKind::Email));
+        }
+
+        let name = person.display_name.trim();
+        if name.is_empty() {
+            return none();
+        }
+        let mut named = members
+            .iter()
+            .filter(|m| m.name.trim().to_lowercase() == name.to_lowercase());
+        match (named.next(), named.next()) {
+            (Some(only), None) => found(only, MatchKind::Name),
+            _ => none(),
+        }
+    }
+
+    /// A small deterministic generator, so a failing case can be rerun.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self, below: usize) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((self.0 >> 33) as usize) % below
+        }
+    }
+
+    const NAMES: [&str; 12] = [
+        "Jane Doe",
+        "jane doe",
+        "JANE DOE",
+        "  Jane Doe ",
+        "John Roe",
+        "\u{c9}lodie M\u{fc}ller",
+        "\u{e9}lodie m\u{fc}ller",
+        "\u{c9}LODIE M\u{dc}LLER",
+        "\u{130}pek",
+        "\u{3a3}igma",
+        "",
+        "   ",
+    ];
+
+    const EMAILS: [&str; 10] = [
+        "jane@example.test",
+        "Jane@Example.TEST",
+        " jane@example.test ",
+        "john@example.test",
+        "JOHN@EXAMPLE.TEST",
+        "elodie@example.test",
+        "\u{c9}lodie@example.test",
+        "\u{e9}lodie@example.test",
+        "",
+        "  ",
+    ];
+
+    #[test]
+    fn member_index_answers_exactly_as_the_linear_scan() {
+        let mut rng = Lcg(0x5eed);
+        for case in 0..20_000 {
+            let members: Vec<Member> = (0..rng.next(9))
+                .map(|_| member(NAMES[rng.next(NAMES.len())], EMAILS[rng.next(EMAILS.len())]))
+                .collect();
+            let index = MemberIndex::new(&members);
+            for _ in 0..4 {
+                let email = match rng.next(3) {
+                    0 => None,
+                    _ => Some(EMAILS[rng.next(EMAILS.len())]),
+                };
+                let who = person(NAMES[rng.next(NAMES.len())], email);
+                let old = resolve_linear(&who, &members);
+                let new = index.resolve(&who);
+                assert_eq!(
+                    (&new.person, new.matched, new.user_id, &new.member_name),
+                    (&old.person, old.matched, old.user_id, &old.member_name),
+                    "case {case}: {who:?} against {:?}",
+                    members
+                        .iter()
+                        .map(|m| (&m.name, &m.email))
+                        .collect::<Vec<_>>()
+                );
+                let wrapped = resolve(&who, &members);
+                assert_eq!(
+                    (wrapped.matched, wrapped.user_id),
+                    (old.matched, old.user_id)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn member_index_with_no_members_matches_nobody() {
+        let index = MemberIndex::new(&[]);
+        for who in [
+            person("Jane Doe", None),
+            person("Jane Doe", Some("jane@example.test")),
+        ] {
+            let found = index.resolve(&who);
+            assert_eq!(found.matched, MatchKind::None);
+            assert_eq!((found.user_id, found.member_name), (None, None));
+        }
+    }
+
+    #[test]
+    fn the_first_member_wins_for_a_duplicate_email_and_a_shared_name_never_matches() {
+        let members = [
+            member("Jane Doe", "Jane@Example.test"),
+            member("Jane Doe", "jane@example.test"),
+            member("\u{c9}lodie", "a@example.test"),
+            member("\u{e9}LODIE", "b@example.test"),
+            member("Zoe", "zoe@example.test"),
+        ];
+        let index = MemberIndex::new(&members);
+        let by_email = index.resolve(&person("Other", Some(" JANE@example.TEST ")));
+        assert_eq!(by_email.user_id, Some(members[0].user_id));
+        assert_eq!(
+            index.resolve(&person("jane doe", None)).matched,
+            MatchKind::None
+        );
+        assert_eq!(
+            index.resolve(&person("\u{c9}LODIE", None)).matched,
+            MatchKind::None
+        );
+        let zoe = index.resolve(&person("ZOE", None));
+        assert_eq!(
+            (zoe.matched, zoe.user_id),
+            (MatchKind::Name, Some(members[4].user_id))
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 import { lazy, Suspense } from "react";
 import { BrowserRouter, Navigate, Routes, Route, useLocation } from "react-router-dom";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider } from "@tanstack/react-query";
 import { domAnimation, LazyMotion } from "motion/react";
 import { ThemeProvider } from "./context/ThemeContext";
 import { I18nProvider } from "./i18n/I18nContext";
@@ -10,7 +10,7 @@ import { ToastProvider } from "./components/ui/Toast";
 import { ProjectSpinner } from "./components/ui/ProjectSpinner";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 
-import { ApiError } from "./lib/api";
+import { createQueryClient } from "./lib/queryClient";
 
 // Pages
 import { LandingPage } from "./pages/LandingPage";
@@ -25,26 +25,7 @@ const PublicRoadmapPage = lazy(() => import("./pages/PublicRoadmapPage").then(m 
 const OAuthAuthorizePage = lazy(() => import("./pages/OAuthAuthorizePage").then(m => ({ default: m.OAuthAuthorizePage })));
 const ProtectedLayout = lazy(() => import("./ProtectedLayout"));
 
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      staleTime: 1000 * 30, // 30 seconds
-      gcTime: 1000 * 60 * 5, // 5 minutes
-      refetchOnWindowFocus: false,
-      retry: (failures, error) => {
-        if (failures >= 1) return false;
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403 || error.status === 404)) {
-          return false;
-        }
-        const status =
-          typeof error === "object" && error !== null && "status" in error
-            ? (error as { status?: unknown }).status
-            : undefined;
-        return status !== 401 && status !== 403 && status !== 404;
-      },
-    },
-  },
-});
+const queryClient = createQueryClient();
 
 function HomeRoute() {
   const { user } = useAuth();
