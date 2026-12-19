@@ -1078,7 +1078,7 @@ impl FileGuard {
         &self,
         pool: &PgPool,
     ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, AppError> {
-        let mut tx = pool.begin().await?;
+        let mut tx = crate::common::quiet::begin(pool).await?;
         if !share_run(&mut tx, Phase::ISSUES, self.run_id).await? {
             return Err(AppError::ImportStopped);
         }
