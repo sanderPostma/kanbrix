@@ -23,6 +23,10 @@ pub struct ErrorDetails {
 /// destination.
 pub const IMPORT_COLUMN_MISSING: &str = "IMPORT_COLUMN_MISSING";
 
+/// The code of the conflict when an import run is started again with other choices for the numbers
+/// or the sprints than its first start made.
+pub const IMPORT_OPTIONS_FIXED: &str = "IMPORT_OPTIONS_FIXED";
+
 /// The code of the conflict when the destination of an import run was archived.
 pub const IMPORT_PROJECT_ARCHIVED: &str = "IMPORT_PROJECT_ARCHIVED";
 
@@ -214,7 +218,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_conflict_with_a_code_of_its_own_keeps_its_message_and_is_a_409() {
-        for code in [IMPORT_COLUMN_MISSING, IMPORT_PROJECT_ARCHIVED] {
+        for code in [
+            IMPORT_COLUMN_MISSING,
+            IMPORT_OPTIONS_FIXED,
+            IMPORT_PROJECT_ARCHIVED,
+        ] {
             let (status, body) = answer(AppError::CodedConflict(code, "Say it.".into())).await;
             assert_eq!(status, StatusCode::CONFLICT);
             assert_eq!(body["error"]["code"], code);

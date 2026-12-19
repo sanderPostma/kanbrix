@@ -10,6 +10,7 @@ mod files;
 pub mod issues;
 mod jobs;
 mod report;
+mod retry;
 pub mod scan;
 pub mod sprints;
 pub mod start;
@@ -470,4 +471,17 @@ pub async fn report(
     let (rows, next) =
         report::page(&state.pool, run_id, section, query.after.as_deref(), limit).await?;
     Ok(Json(json!({"rows": rows, "next": next})))
+}
+
+/// Gives back what failed in a finished run (issues, threads, files, sprints) and moves the run
+/// to `scanning` when an issue has to be read again from the start, else to `ready`. The page
+/// then starts the run again. 409 unless the run is finished and something failed.
+pub async fn retry(
+    user: AuthenticatedUser,
+    State(state): State<AppState>,
+    Path((ws, run_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<Value>, AppError> {
+    require_integration_admin(&state, ws, user.id).await?;
+    let run = retry::retry_run(&state.pool, ws, run_id).await?;
+    one(&state.pool, &run).await
 }

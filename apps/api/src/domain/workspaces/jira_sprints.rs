@@ -313,6 +313,119 @@ pub async fn apply(
     })
 }
 
+/// Puts issues in the sprints they belong to, and leaves every sprint that exists alone. This is
+/// for an import that has done its sprints before and only has a few more issues: a sprint of the
+/// project that carries the same source and Jira ID keeps its name, goal, dates and status, also
+/// when people changed them or completed it since, and gets the issues; a sprint that is missing is
+/// made from its definition, as `apply` makes it. `sprints` holds the definitions Jira gave, and
+/// `issues` the Kanbrix IDs of the issues with the Jira IDs of every sprint they were in. The
+/// result counts the sprints that were made.
+///
+/// Call it inside the import's transaction, with the project and then the issues locked and after
+/// the issues got their status, as `apply`.
+pub async fn place(
+    conn: &mut sqlx::PgConnection,
+    project_id: Uuid,
+    source_id: &str,
+    sprints: &[SyncSprint],
+    issues: &[(Uuid, &[String])],
+) -> Result<SprintImport, AppError> {
+    if issues.is_empty() {
+        return Ok(SprintImport::default());
+    }
+    let enabled: bool = sqlx::query_scalar("SELECT sprint_enabled FROM projects WHERE id = $1")
+        .bind(project_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    if !enabled {
+        return Ok(SprintImport {
+            imported: 0,
+            skipped: (!sprints.is_empty()).then_some(SprintsSkipped::Disabled),
+        });
+    }
+    // Only the sprints the issues name are looked at.
+    let named: HashSet<&str> = issues
+        .iter()
+        .flat_map(|(_, ids)| ids.iter().map(String::as_str))
+        .collect();
+    let wanted: HashMap<&str, &SyncSprint> = sprints
+        .iter()
+        .filter(|sprint| named.contains(sprint.external_id.as_str()))
+        .map(|sprint| (sprint.external_id.as_str(), sprint))
+        .collect();
+    let wanted_ids: Vec<&str> = wanted.keys().copied().collect();
+    let known: Vec<(String, Uuid, String)> = sqlx::query_as(
+        "SELECT external_id, id, status FROM sprints
+         WHERE project_id = $1 AND external_source = $2 AND external_id = ANY($3)",
+    )
+    .bind(project_id)
+    .bind(source_id)
+    .bind(&wanted_ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    // What decides where an issue goes is the sprint as it is in Kanbrix, when it is there.
+    let mut effective: HashMap<&str, SyncSprint> = HashMap::new();
+    let mut ids: HashMap<&str, Uuid> = HashMap::new();
+    for (external_id, id, status) in &known {
+        let Some(&definition) = wanted.get(external_id.as_str()) else {
+            continue;
+        };
+        let status = match status.as_str() {
+            "active" => SprintStatus::Active,
+            "completed" => SprintStatus::Completed,
+            _ => SprintStatus::Planned,
+        };
+        effective.insert(
+            definition.external_id.as_str(),
+            SyncSprint {
+                status,
+                ..definition.clone()
+            },
+        );
+        ids.insert(definition.external_id.as_str(), *id);
+    }
+    let missing: HashMap<&str, &SyncSprint> = wanted
+        .iter()
+        .filter(|(id, _)| !ids.contains_key(*id))
+        .map(|(id, sprint)| (*id, *sprint))
+        .collect();
+    let made = upsert_open(conn, project_id, source_id, &missing).await?;
+    for (external_id, id) in &made {
+        ids.insert(external_id, *id);
+        effective.insert(external_id, missing[external_id].clone());
+    }
+    let by_id: HashMap<&str, &SyncSprint> = effective.iter().map(|(id, s)| (*id, s)).collect();
+    assign_issues(conn, project_id, &by_id, &ids, issues).await?;
+    // A sprint that was just made is opened or closed as Jira has it, as `apply` does.
+    for (external_id, id) in &made {
+        let status = match missing[external_id].status {
+            SprintStatus::Planned => continue,
+            SprintStatus::Active => "active",
+            SprintStatus::Completed => "completed",
+        };
+        if status == "completed" {
+            sqlx::query(
+                "UPDATE issues i SET sprint_id = NULL, updated_at = NOW()
+                 FROM issue_statuses s WHERE i.status_id = s.id AND i.sprint_id = $1
+                 AND workflow_category_bucket(i.project_id, s.category) <> 'Done'
+                 AND i.archived_at IS NULL",
+            )
+            .bind(id)
+            .execute(&mut *conn)
+            .await?;
+        }
+        sqlx::query("UPDATE sprints SET status = $2 WHERE id = $1")
+            .bind(id)
+            .bind(status)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(SprintImport {
+        imported: made.len(),
+        skipped: None,
+    })
+}
+
 /// Writes every sprint as a planned one, because issues cannot be put in a completed sprint.
 async fn upsert_open<'a>(
     conn: &mut sqlx::PgConnection,
@@ -383,6 +496,30 @@ async fn assign_issues(
                 .map(|sprint| sprint_ids[sprint.external_id.as_str()])
         })
         .collect();
+    // The database refuses to put an issue in a completed sprint (trigger
+    // `check_new_sprint_assignment`). A finished issue that belongs in one (an import that places
+    // issues in sprints that exist) opens that sprint for the assignment and closes it again after
+    // it: `sprints` has no other trigger, constraint or column that a change of its status touches,
+    // so the row ends as it was. A sprint that receives nothing is not touched; `apply` writes
+    // every sprint as planned first and so never finds one here.
+    let receiving: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT target.sprint_id
+         FROM unnest($2::uuid[], $3::uuid[]) AS target(issue_id, sprint_id)
+         JOIN issues i ON i.id = target.issue_id AND i.project_id = $1
+         JOIN sprints s ON s.id = target.sprint_id AND s.project_id = $1
+         WHERE s.status = 'completed' AND i.sprint_id IS DISTINCT FROM target.sprint_id",
+    )
+    .bind(project_id)
+    .bind(&issue_ids)
+    .bind(&targets)
+    .fetch_all(&mut *conn)
+    .await?;
+    if !receiving.is_empty() {
+        sqlx::query("UPDATE sprints SET status = 'planned' WHERE id = ANY($1)")
+            .bind(&receiving)
+            .execute(&mut *conn)
+            .await?;
+    }
     // An issue without a Jira sprint leaves an imported sprint, but not one made in Kanbrix.
     sqlx::query(
         "UPDATE issues i SET sprint_id = target.sprint_id
@@ -398,6 +535,12 @@ async fn assign_issues(
     .bind(&targets)
     .execute(&mut *conn)
     .await?;
+    if !receiving.is_empty() {
+        sqlx::query("UPDATE sprints SET status = 'completed' WHERE id = ANY($1)")
+            .bind(&receiving)
+            .execute(&mut *conn)
+            .await?;
+    }
     Ok(())
 }
 

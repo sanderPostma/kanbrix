@@ -31,6 +31,11 @@
 //!
 //! A failed thread never changes the outcome of the issue and never keeps the run open. The files
 //! of the issues follow when no thread is left (`files.rs`).
+//!
+//! A thread that a retry reads again only because a file of its issue failed (`thread_for_files`)
+//! writes no comment, deletes none and changes no count: its comments were written by an earlier
+//! pass, and may carry working links to files by now. Only what the file phase needs from the
+//! comments is derived from it afresh.
 
 use super::jobs::{self, JobEnd, Waited};
 use super::scan::{Step, StepLimits, Unit};
@@ -39,7 +44,7 @@ use super::store::{self, Charge, Phase, StepState, NO_LONGER_IN_JIRA};
 use crate::common::error::AppError;
 use crate::domain::workspaces::import_people::{self, MemberIndex};
 use crate::domain::workspaces::jira_content::{
-    lock_active_issue, upsert_comments, JiraComment, JiraFetchError,
+    lock_active_issue, thread_file_facts, upsert_comments, JiraComment, JiraFetchError,
 };
 use crate::domain::workspaces::jira_source::JiraSource;
 use sqlx::PgPool;
@@ -522,8 +527,8 @@ async fn try_write(job: &ThreadJob, comments: &[JiraComment]) -> Result<Wrote, W
     if !store::share_run(&mut tx, Phase::COMMENTS, job.run_id).await? {
         return Ok(Wrote::Discarded);
     }
-    let row: Option<(Option<Uuid>,)> = sqlx::query_as(
-        "SELECT issue_id FROM import_run_issues
+    let row: Option<(Option<Uuid>, bool)> = sqlx::query_as(
+        "SELECT issue_id, thread_for_files FROM import_run_issues
          WHERE run_id = $1 AND seq = $2 AND claim = $3 AND comments_state = 'pending'
          FOR UPDATE",
     )
@@ -532,7 +537,7 @@ async fn try_write(job: &ThreadJob, comments: &[JiraComment]) -> Result<Wrote, W
     .bind(job.claim)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((issue_id,)) = row else {
+    let Some((issue_id, only_for_files)) = row else {
         return Ok(Wrote::Discarded);
     };
     let (project, started_by): (Option<Uuid>, Option<Uuid>) =
@@ -580,6 +585,27 @@ async fn try_write(job: &ThreadJob, comments: &[JiraComment]) -> Result<Wrote, W
         }
         Err(error) => return Err(error.into()),
     };
+    if only_for_files {
+        // The thread is read again only because a file of the issue failed. Its comments were
+        // written by an earlier pass and may carry working links to files by now: none is
+        // written, none deleted and no count changes. What the file phase needs is derived.
+        let facts = thread_file_facts(&mut tx, issue_id, comments).await?;
+        sqlx::query(
+            "UPDATE import_run_issues
+             SET comments_state = 'done', comments_error = NULL, thread_for_files = false,
+                 comment_files = $4::jsonb, attempts = 0, attempted_at = NULL, alone = false,
+                 claim = NULL, claimed_until = NULL
+             WHERE run_id = $1 AND seq = $2 AND claim = $3",
+        )
+        .bind(job.run_id)
+        .bind(job.thread.seq)
+        .bind(job.claim)
+        .bind(super::issues::comment_files(&facts).to_string())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        return Ok(Wrote::Saved);
+    }
     let counts = upsert_comments(
         &mut tx,
         issue_id,
@@ -592,7 +618,7 @@ async fn try_write(job: &ThreadJob, comments: &[JiraComment]) -> Result<Wrote, W
         "UPDATE import_run_issues
          SET comments_state = 'done', comments_error = NULL, restricted_comments = $4,
              comment_files = $5::jsonb, removed_comments = $6, empty_comments = $7,
-             attempts = 0, attempted_at = NULL, alone = false,
+             thread_for_files = false, attempts = 0, attempted_at = NULL, alone = false,
              claim = NULL, claimed_until = NULL
          WHERE run_id = $1 AND seq = $2 AND claim = $3",
     )

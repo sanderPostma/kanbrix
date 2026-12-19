@@ -753,6 +753,33 @@ pub async fn upsert_comments(
     Ok(counts)
 }
 
+/// What `upsert_comments` would say about files for a whole thread, without writing a comment,
+/// deleting one or counting anything: the names that restricted comments embed and the names used
+/// publicly. For a thread that is read again only because a file of its issue failed: its
+/// comments were written by an earlier pass and may have working links to files since.
+/// Only the file fields of the counts are filled.
+pub async fn thread_file_facts(
+    tx: &mut Transaction<'_, Postgres>,
+    issue_id: Uuid,
+    comments: &[JiraComment],
+) -> Result<CommentCounts, AppError> {
+    let comments = distinct_comments(comments);
+    let description: Option<String> =
+        sqlx::query_scalar("SELECT description FROM issues WHERE id = $1")
+            .bind(issue_id)
+            .fetch_optional(&mut **tx)
+            .await?
+            .flatten();
+    let names = file_names(tx, &comments, description.as_deref(), issue_id).await?;
+    Ok(CommentCounts {
+        restricted_files: names.only_restricted,
+        restricted_files_also_public: names.also_public,
+        restricted_unnamed: names.unnamed,
+        public_files: names.public,
+        ..CommentCounts::default()
+    })
+}
+
 /// Fetches every comment of an issue, oldest first, or fails: a thread is never
 /// returned in part.
 ///

@@ -36,14 +36,15 @@ const GAVE_UP: &str = "Importing the sprints failed three times, so none were im
 
 /// The sprints of one issue in the mock.
 #[derive(Clone)]
-enum Spr {
+pub(super) enum Spr {
     /// The field cannot be read: the issue keeps its sprint.
+    #[allow(dead_code)]
     Unreadable,
     /// The issue is in these sprints (id and Jira state), possibly in none.
     In(Vec<(u64, &'static str)>),
 }
 
-fn rule(sprints: impl Fn(u64) -> Spr + Send + Sync + 'static) -> SprintRule {
+pub(super) fn rule(sprints: impl Fn(u64) -> Spr + Send + Sync + 'static) -> SprintRule {
     Arc::new(move |n, cloud| match sprints(n) {
         Spr::Unreadable => None,
         Spr::In(list) if list.is_empty() => Some(Value::Null),
@@ -65,7 +66,7 @@ fn state_of_sprint(id: u64) -> &'static str {
     }
 }
 
-fn quarters() -> SprintRule {
+pub(super) fn quarters() -> SprintRule {
     rule(|n| {
         if n.is_multiple_of(10) {
             return Spr::In(vec![]);
@@ -122,7 +123,7 @@ fn after_the_sprint_ended() -> SprintRule {
     })
 }
 
-fn configure(mock: &MockJira, cloud: bool, sprints: SprintRule) {
+pub(super) fn configure(mock: &MockJira, cloud: bool, sprints: SprintRule) {
     mock.set(|s| {
         s.cloud = cloud;
         s.sprint_field = Some(SPRINT_FIELD.into());
@@ -185,7 +186,10 @@ async fn sprint_rows(pool: &PgPool, project: Uuid) -> Vec<SprintRow> {
 }
 
 /// The sprint (Jira id) of every imported issue, by its key, with the status of that sprint.
-async fn placement(pool: &PgPool, project: Uuid) -> Vec<(String, Option<String>, Option<String>)> {
+pub(super) async fn placement(
+    pool: &PgPool,
+    project: Uuid,
+) -> Vec<(String, Option<String>, Option<String>)> {
     sqlx::query_as(
         "SELECT i.external_id, s.external_id, s.status FROM issues i
          LEFT JOIN sprints s ON s.id = i.sprint_id
@@ -217,7 +221,7 @@ async fn sprint_count(pool: &PgPool, project: Uuid) -> i64 {
 }
 
 /// `sprints_state`, its reason, the number imported and the attempts that were counted.
-async fn sprints_of(pool: &PgPool, run: Uuid) -> (String, Option<String>, i32, i16) {
+pub(super) async fn sprints_of(pool: &PgPool, run: Uuid) -> (String, Option<String>, i32, i16) {
     sqlx::query_as(
         "SELECT sprints_state, sprints_reason, sprints_imported, sprints_attempts
          FROM import_runs WHERE id = $1",
