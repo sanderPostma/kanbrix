@@ -1,8 +1,8 @@
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ImportPeopleWarning } from "./ImportPeopleWarning";
-import type { PersonMatch } from "../lib/syncParsers";
+import type { PersonMatch } from "../lib/importRuns";
 
 const jane: PersonMatch = {
   account_id: "a-1",
@@ -37,10 +37,15 @@ const byName: PersonMatch = {
   member_name: "Samantha Poe",
 };
 
-function renderWarning(people: PersonMatch[]) {
+function renderWarning(people: PersonMatch[], extra: Partial<React.ComponentProps<typeof ImportPeopleWarning>> = {}) {
   return render(
     <MemoryRouter>
-      <ImportPeopleWarning people={people} />
+      <ImportPeopleWarning
+        people={people}
+        unmatchedCount={people.filter(person => person.matched === "none").length}
+        byNameCount={people.filter(person => person.matched === "name").length}
+        {...extra}
+      />
     </MemoryRouter>,
   );
 }
@@ -105,9 +110,35 @@ describe("ImportPeopleWarning", () => {
     expect(link).toHaveAttribute("target", "_blank");
     expect(link).toHaveAttribute("rel", expect.stringContaining("noopener"));
     expect(link).toHaveAccessibleDescription("Opens in a new tab");
-    expect(screen.getByRole("status")).toHaveTextContent("run Fetch & Preview again");
+    expect(screen.getByRole("status")).toHaveTextContent("People who have joined before you start the import are matched.");
     expect(screen.getByRole("status")).toHaveTextContent(
       "Reporters and comment authors fall back to you, with a note naming the original person. Assignees are left unassigned.",
     );
+  });
+
+  it("says how many people there are in all, from the counts, when only a page is loaded", () => {
+    renderWarning([noAccount], { unmatchedCount: 1234, byNameCount: 0 });
+    expect(screen.getByRole("status")).toHaveTextContent("1,234 people from Jira could not be matched to a workspace member");
+  });
+
+  it("offers more people while there are more, and loads them on request", () => {
+    const loadMore = vi.fn();
+    renderWarning([noAccount], { unmatchedCount: 300, hasMore: true, onLoadMore: loadMore });
+    fireEvent.click(screen.getByRole("button", { name: "Show more people" }));
+    expect(loadMore).toHaveBeenCalledTimes(1);
+  });
+
+  it("offers nothing more when the last page is loaded, and disables the button while loading", () => {
+    renderWarning([noAccount]);
+    expect(screen.queryByRole("button", { name: "Show more people" })).not.toBeInTheDocument();
+    renderWarning([noAccount], { hasMore: true, loadingMore: true, onLoadMore: vi.fn() });
+    expect(screen.getByRole("button", { name: "Show more people" })).toBeDisabled();
+  });
+
+  it("lets the user check again after inviting people", () => {
+    const again = vi.fn();
+    renderWarning([noAccount], { onCheckAgain: again });
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+    expect(again).toHaveBeenCalledTimes(1);
   });
 });
