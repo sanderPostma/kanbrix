@@ -59,6 +59,7 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
     revision: number;
     statuses: Map<string, string>;
   } | null>(null);
+  const [keepSourceIds, setKeepSourceIds] = useState(true);
   const [importError, setImportError] = useState("");
   const [busy, setBusy] = useState(false);
   const [copyProgress, setCopyProgress] = useState<{ done: number; total: number } | null>(null);
@@ -87,11 +88,16 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
     updated: number;
     skipped: number;
     unknownSource: number;
+    renumbered: number;
     contentFailures: number;
     restrictedComments: number;
+    sprints: number;
+    sprintsSkipped: "disabled" | "forbidden" | null;
     restrictedFiles: number;
     removedComments: number;
   } | null>(null);
+
+  const [importSprints, setImportSprints] = useState(true);
 
   const isJira = preview?.provider === "jira";
   // Only a Jira Cloud preview says so; an older saved preview has no flag.
@@ -100,6 +106,10 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
   const attachmentBytes = attachmentFiles.reduce((sum, file) => sum + file.size, 0);
   const attachmentsLabel = `Import attachments (${attachmentFiles.length} ${attachmentFiles.length === 1 ? "file" : "files"}, ${(attachmentBytes / 1_000_000).toFixed(1)} MB)`;
   const attachmentsExcluded = copiesContent && !importAttachments;
+  const foundSprints = (isJira && preview.sprints) || [];
+  const sprintsExcluded = foundSprints.length > 0 && !importSprints;
+  const sprintsLabel = `Import sprints (${(["active", "planned", "completed"] as const)
+    .map(status => `${foundSprints.filter(sprint => sprint.status === status).length} ${status}`).join(", ")})`;
   const destination = projects.find(project => project.id === targetProjectId);
   const workflow = useQuery({
     queryKey: ["import-destination-workflow", workspaceId, destination?.id],
@@ -133,6 +143,7 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
     setImportAttachments(true);
     setLastResult(null);
     setCopyProgress(null);
+    setImportSprints(true);
   }
 
   async function handleFetchPreview(e: React.FormEvent) {
@@ -241,6 +252,9 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
         updated_count: number;
         skipped_count: number;
         unknown_source_count?: number;
+        renumbered?: { issue_id: string; from: number; to: number; reason: "jira_id" | "moved_for_jira_id" }[];
+        sprint_count?: number;
+        sprints_skipped?: "disabled" | "forbidden" | null;
       }>(`/workspaces/${workspaceId}/sync/import`, {
         method: "POST",
         body: JSON.stringify({
@@ -254,9 +268,12 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
             workflow_revision: workflow.data!.revision,
             status_ids: jiraStatusMap,
           } : undefined,
+          keep_source_ids: isJira ? keepSourceIds : undefined,
           issues: preview.issues,
+          sprints: importSprints ? preview.sprints : undefined,
         }),
       });
+      const renumbered = res.renumbered ?? [];
       await refreshProjects();
       await client.invalidateQueries();
       if (left.current) return;
@@ -273,14 +290,18 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
         importedCount: res.imported_count,
         report: JSON.stringify({project:res.project_key, source:preview.provider,
           created:res.imported_count-res.updated_count, updated:res.updated_count, skipped:res.skipped_count,
-          excluded_fields:copiesContent?(attachmentsExcluded?["attachments"]:[]):isJira?["attachments","comments"]:["attachments","comments","assignees"],
-          outcomes:res.outcomes,
+          sprints:res.sprint_count ?? 0,
+          excluded_fields:[...(copiesContent?(attachmentsExcluded?["attachments"]:[]):isJira?["attachments","comments"]:["attachments","comments","assignees"]), ...(sprintsExcluded?["sprints"]:[])],
+          renumbered, outcomes:res.outcomes,
           ...(isJira ? {content_failures:contentFailures, restricted_comments:restricted, restricted_files:restrictedFiles, removed_comments:removed, empty_comments:empty} : {})}, null, 2),
         updated: res.updated_count,
         skipped: res.skipped_count,
         unknownSource: res.unknown_source_count ?? 0,
         contentFailures: new Set(contentFailures.map(failure => failure.issue_key)).size,
         restrictedComments: restricted.reduce((sum, issue) => sum + issue.count, 0),
+        renumbered: renumbered.length,
+        sprints: res.sprint_count ?? 0,
+        sprintsSkipped: res.sprints_skipped ?? null,
         restrictedFiles: restrictedFiles.reduce((sum, issue) => sum + issue.files.length, 0),
         removedComments: removed.reduce((sum, issue) => sum + issue.count, 0),
       });
@@ -610,7 +631,25 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
             ? copiesContent
               ? `Imports title, description, type, priority, status, labels, reporter, assignee, comments${attachmentsExcluded ? "" : ", attachments"} and source ID.${attachmentsExcluded ? " Attachments are excluded." : ""}`
               : "Imports title, description, type, priority, status, labels, reporter, assignee and source ID. Attachments and comments are excluded."
-            : "Imports title, description, type, priority, status, labels and source ID. Attachments, comments and assignees are excluded."}</p>
+            : "Imports title, description, type, priority, status, labels and source ID. Attachments, comments and assignees are excluded."}{foundSprints.length > 0 && (importSprints ? " Sprints are imported too." : " Sprints are excluded.")}</p>
+          {isJira && <div className="max-w-prose space-y-1">
+            <label className="flex items-center gap-2 text-sm font-medium text-foreground">
+              <input
+                type="checkbox"
+                checked={keepSourceIds}
+                disabled={busy}
+                aria-describedby="keep-jira-ids-hint"
+                onChange={(e) => setKeepSourceIds(e.target.checked)}
+              />
+              Keep Jira IDs
+            </label>
+            <p id="keep-jira-ids-hint" className="text-sm text-muted-foreground">
+              Issues keep their Jira number; issues from earlier imports are renumbered to match. Other issues using those numbers move to the end.
+            </p>
+          </div>}
+          {isJira && preview.sprints === null && <p role="note" className="max-w-prose text-sm text-foreground">
+            Jira did not share its sprint field, so this import leaves sprints out. Check that the account may read Jira fields, then fetch the preview again.
+          </p>}
           {isJira && !destination && <p className="text-sm text-muted-foreground">
             {targetProjectId ? "This destination is no longer available. Choose another project." : "Choose a destination project to load its workflow columns."}
           </p>}
@@ -680,6 +719,22 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
             </label>
           )}
 
+          {foundSprints.length > 0 && <div className="max-w-prose space-y-1">
+            <label className="flex items-center gap-2 text-sm font-medium text-foreground">
+              <input
+                type="checkbox"
+                checked={importSprints}
+                disabled={busy}
+                aria-describedby="import-sprints-hint"
+                onChange={e => setImportSprints(e.target.checked)}
+              />
+              <span>{sprintsLabel}</span>
+            </label>
+            <p id="import-sprints-hint" className="text-sm text-muted-foreground">
+              Unfinished tickets that were only in completed sprints go to the backlog, as in Jira.
+            </p>
+          </div>}
+
           {isJira && !!preview.people?.length && <ImportPeopleWarning people={preview.people} />}
 
           <div className="max-h-48 overflow-y-auto rounded-lg border border-border/60 bg-card divide-y divide-border/50 text-xs">
@@ -732,6 +787,12 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
             {lastResult && (
               <span role="status" className="text-xs font-medium text-emerald-600 dark:text-emerald-400">
                 {lastResult.projectKey}: {lastResult.importedCount - lastResult.updated} created, {lastResult.updated} updated, {lastResult.skipped} skipped.
+                {lastResult.renumbered > 0 && (
+                  <> {lastResult.renumbered === 1 ? "1 issue renumbered" : `${lastResult.renumbered} issues renumbered`}.</>
+                )}
+                {lastResult.sprints > 0 && <> {lastResult.sprints} {lastResult.sprints === 1 ? "sprint" : "sprints"} imported.</>}
+                {lastResult.sprintsSkipped === "forbidden" && <> You may not manage sprints in this workspace, so none were imported.</>}
+                {lastResult.sprintsSkipped === "disabled" && <> Sprints are turned off for this project, so none were imported.</>}
                 {lastResult.unknownSource > 0 && (
                   <> {lastResult.unknownSource} matched existing issues with an unknown source. See the import report for details.</>
                 )}

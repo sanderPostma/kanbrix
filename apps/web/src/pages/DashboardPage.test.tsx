@@ -71,7 +71,7 @@ vi.mock("../lib/api", () => ({
             project_id: "proj-1",
             name: "RVLBO",
             position: 2000,
-            filter_params: {},
+            filter_params: { sprint: "active" },
             is_default: false,
             created_at: "2026-01-02T00:00:00Z",
             updated_at: "2026-01-02T00:00:00Z",
@@ -196,7 +196,7 @@ it("scopes metrics, deadlines, and board links to the selected board when ?board
 
   expect(await screen.findByRole("link", { name: "Open RVLBO" })).toHaveAttribute(
     "href",
-    "/kanban?board=board-rvlbo",
+    "/kanban?board=board-rvlbo&sprint=active",
   );
   expect(api.issues.list).toHaveBeenCalledWith("proj-1", {
     board_id: "board-rvlbo",

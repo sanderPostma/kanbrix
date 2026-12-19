@@ -10,9 +10,19 @@ Try the migration with one project first. Kanbrix previews the issues and lets y
 4. For a direct Jira connection, choose a destination project. Kanbrix shows its actual workflow columns next to each Jira status. Resolve any unmapped statuses before importing, and match completed statuses to a Done column. Create a destination project first if you want to set up a new workflow.
 5. Run the import, review the created, updated, and skipped counts, then open the board and check a few representative issues. Download the import report if you need to review the outcome with your team.
 
+## Keep Jira IDs
+
+For a direct Jira connection, the import panel has a **Keep Jira IDs** checkbox. It is on by default.
+
+- **On:** an issue keeps its Jira number, so Jira `KEY-340` becomes Kanbrix `KEY-340` when the destination project uses the same key. The Jira ID wins: if a Kanbrix issue already uses that number, the Kanbrix issue is moved to a number after the highest one in use and the imported issue takes `340`.
+- **Earlier imports:** issues you imported before are renumbered to match their Jira numbers, so you can re-import an existing project to fix its numbering. Renumbering existing issues only happens for Jira imports; imports from other sources never move existing issues. Only issues imported from the same Jira source take their Jira number; issues from other sources, or with an unknown source, keep their numbers and move aside when a Jira issue needs theirs.
+- **Off:** new issues get the number after the highest one in use in the destination project, and existing issues keep the numbers they have now.
+
+When issues are renumbered, the result message shows how many (for example, "2 issues renumbered"; the count includes Kanbrix issues that were moved out of the way). The import report lists each one under `renumbered`, with its old number, new number and the reason: `jira_id` for an issue that took its Jira number, or `moved_for_jira_id` for an issue that was moved out of the way.
+
 ## Check what transferred
 
-Jira Cloud descriptions keep their formatting: headings, lists, task lists, bold, italic, inline code, links, code blocks, tables, quotes, panels and expand sections. Mentions, emoji and status lozenges become text. Images and files embedded in a description are copied when **Import attachments** is on (see [Attachments](#attachments)). Jira Server and Data Center descriptions (wiki markup) are imported as their source text. Jira preview fetches up to 10,000 issues, subject to the request size limit. Imported issues keep their number when the destination project uses the same key as the source: Jira `KEY-340` becomes Kanbrix `KEY-340`, whatever order Jira returns the issues in. Issues whose key belongs to another project, or whose number is already taken in the destination, get the next number after the highest imported one. For an import you plan to repeat, use the same destination project and keep the original issue keys. Kanbrix uses source IDs to update previous imports in that project.
+Jira Cloud descriptions keep their formatting: headings, lists, task lists, bold, italic, inline code, links, code blocks, tables, quotes, panels and expand sections. Mentions, emoji and status lozenges become text. Images and files embedded in a description are copied when **Import attachments** is on (see [Attachments](#attachments)). Jira Server and Data Center descriptions (wiki markup) are imported as their source text. Jira preview fetches up to 10,000 issues, subject to the request size limit. With **Keep Jira IDs** on (the default), imported issues keep their number when the destination project uses the same key as the source: Jira `KEY-340` becomes Kanbrix `KEY-340`, whatever order Jira returns the issues in. If a different Kanbrix issue already has that number, the Jira ID wins and the existing issue moves. Issues whose key belongs to another project, or whose number is above 1,000,000,000, get the next number after the highest in use. For an import you plan to repeat, use the same destination project and keep the original issue keys. Kanbrix uses source IDs to update previous imports in that project.
 
 ## People
 
@@ -55,6 +65,22 @@ For Jira Cloud, when the preview contains attachments, the import panel shows an
 Copying stops when you leave the page: nothing new is requested, no message is shown and the token is dropped. Run the import again to finish; files and comments that were copied are not duplicated.
 
 Your Jira API token is only kept in the page while you work with the preview. Fetch & Preview Tickets again if you reload the page.
+
+### Sprints
+
+A Jira import brings over every sprint its issues were in, including completed ones, with their name, goal, dates and state. Issues are placed as Jira places them:
+
+- An issue in an active or future sprint goes to that sprint.
+- A finished issue without one stays in the last completed sprint it was in. An issue counts as finished when you map its status to a Done column.
+- An unfinished issue that was only in completed sprints goes to the backlog.
+
+The first import that brings sprints sets the **Active sprint** filter on the default board, if one of them is running and the board has no filters yet. The filter follows whichever sprint is running; choose **All sprints** or a single sprint on the board to see more.
+
+Untick **Import sprints** before importing to leave sprints out. Sprints already in the project then stay as they are.
+
+Import again into the same project to update sprints, or to add them to a project imported before Kanbrix read sprints. Jira's sprint names, goals, dates and states then replace those of the imported sprints. When a sprint turns out to be completed in Jira, its unfinished issues go to the backlog, including any you added in Kanbrix. Sprints you created in Kanbrix stay as they are, and an issue only leaves one when Jira has a sprint for it.
+
+Kanbrix keeps one sprint per issue, so earlier sprints of an issue are not recorded, and reports on completed sprints only count the issues that stayed in them. Sprints without any issue are not imported, nor are any for projects that have sprints turned off or by users who may not manage sprints.
 
 ![Example Kanbrix destination board with Backlog, To Do, In Progress, In Review, and Done columns](screenshots/kanban-board.png)
 

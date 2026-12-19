@@ -68,6 +68,13 @@ pub async fn velocity(
     }
     let rows = sqlx::query_as::<_, SprintVelocity>(
         r#"
+        WITH latest AS (
+            SELECT id, project_id, name, status, created_at,
+                   COALESCE(start_date, created_at) AS starts
+            FROM sprints WHERE project_id = $1
+            ORDER BY starts DESC, created_at DESC
+            LIMIT 20
+        )
         SELECT sp.id AS sprint_id,
                sp.name AS sprint_name,
                sp.status,
@@ -79,13 +86,11 @@ pub async fn velocity(
                COUNT(i.id) FILTER (
                    WHERE workflow_category_bucket(sp.project_id, st.category) = 'Done'
                )::bigint AS completed_issues
-        FROM sprints sp
+        FROM latest sp
         LEFT JOIN issues i ON i.sprint_id = sp.id AND i.archived_at IS NULL
         LEFT JOIN issue_statuses st ON st.id = i.status_id
-        WHERE sp.project_id = $1
-        GROUP BY sp.id
-        ORDER BY COALESCE(sp.start_date, sp.created_at) ASC, sp.created_at ASC
-        LIMIT 20
+        GROUP BY sp.id, sp.project_id, sp.name, sp.status, sp.starts, sp.created_at
+        ORDER BY sp.starts ASC, sp.created_at ASC
         "#,
     )
     .bind(project)

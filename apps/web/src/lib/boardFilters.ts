@@ -17,6 +17,9 @@ export const BOARD_FILTER_KEYS = [
   "release",
 ] as const;
 
+/** Value of the `sprint` filter that follows the running sprints instead of naming one. */
+export const ACTIVE_SPRINT = "active";
+
 export function extractBoardFilterParams(
   board: Pick<ProjectBoard, "filter_params"> | null | undefined,
 ): Record<string, string> {
@@ -68,6 +71,11 @@ export function applyBoardToSearchParams(
   return next;
 }
 
+/** Address of a board with its saved filters; the board page does not add them to a link. */
+export function boardPath(board: ProjectBoard): string {
+  return `/kanban?${applyBoardToSearchParams(board, new URLSearchParams())}`;
+}
+
 export function areFilterParamsEqual(
   a: Record<string, string>,
   b: Record<string, string>,
@@ -105,7 +113,9 @@ export function describeBoardFilters(
     if (count > 0) chips.push(`${count} assignee${count === 1 ? "" : "s"}`);
   }
 
-  if (norm.sprint) {
+  if (norm.sprint === ACTIVE_SPRINT) {
+    chips.push("Sprint: Active sprint");
+  } else if (norm.sprint) {
     const sprintName = options?.sprints?.find((s) => s.id === norm.sprint)?.name;
     chips.push(`Sprint: ${sprintName ?? "Selected sprint"}`);
   }

@@ -724,6 +724,194 @@ describe("ExternalSyncPanel", () => {
     expect(report.restricted_comments).toEqual([]);
   });
 
+  describe("Keep Jira IDs", () => {
+    async function previewAndMap(renumbered: unknown[] = []) {
+      vi.mocked(request).mockReset();
+      vi.mocked(request).mockImplementation(async path => {
+        if (path.endsWith("/sync/preview")) return {
+          provider: "jira",
+          project_name: "Platform",
+          project_key: "KEY",
+          statuses: ["To Do"],
+          issues: [{
+            external_id: "KEY-340", title: "Migrate auth tokens", description: null,
+            issue_type: "feature", priority: "high", status: "To Do", labels: [],
+          }],
+        };
+        if (path === "/projects/p-1/workflow") return { revision: 1, columns: [{ id: "column-1", name: "To Do" }] };
+        return {
+          project_id: "p-1", project_key: "KEY",
+          imported_count: 1, updated_count: 0, skipped_count: 0,
+          outcomes: [], renumbered,
+        };
+      });
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <MemoryRouter>
+            <ExternalSyncPanel workspaceId="ws-1" jiraOnly />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+      fireEvent.change(screen.getByLabelText("Jira Base URL"), { target: { value: "https://example.atlassian.net" } });
+      fireEvent.change(screen.getByLabelText("Jira API Token"), { target: { value: "secret-token" } });
+      fireEvent.change(screen.getByLabelText("Jira Project Key"), { target: { value: "KEY" } });
+      fireEvent.click(screen.getByRole("button", { name: /Fetch & Preview Tickets/ }));
+      await screen.findByText("1 Jira ticket in preview");
+      fireEvent.change(screen.getByRole("combobox", { name: "Destination project" }), { target: { value: "p-1" } });
+      await screen.findByRole("combobox", { name: "Map status To Do" });
+      await waitFor(() => expect(screen.getByRole("button", { name: "Sync 1 Ticket to Kanbrix" })).toBeEnabled());
+    }
+
+    function importBodies() {
+      return vi.mocked(request).mock.calls
+        .filter(([path]) => path.endsWith("/sync/import"))
+        .map(([, options]) => JSON.parse(String(options?.body)));
+    }
+
+    it("sends keep_source_ids true by default for Jira", async () => {
+      await previewAndMap();
+      const checkbox = screen.getByRole("checkbox", { name: "Keep Jira IDs" });
+      expect(checkbox).toBeChecked();
+      expect(screen.getByText("Issues keep their Jira number; issues from earlier imports are renumbered to match. Other issues using those numbers move to the end.")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Sync 1 Ticket to Kanbrix" }));
+      await screen.findByRole("status");
+      expect(importBodies()).toHaveLength(1);
+      expect(importBodies()[0].keep_source_ids).toBe(true);
+    });
+
+    it("sends keep_source_ids false when unticked", async () => {
+      await previewAndMap();
+      fireEvent.click(screen.getByRole("checkbox", { name: "Keep Jira IDs" }));
+      expect(screen.getByRole("checkbox", { name: "Keep Jira IDs" })).not.toBeChecked();
+      fireEvent.click(screen.getByRole("button", { name: "Sync 1 Ticket to Kanbrix" }));
+      await screen.findByRole("status");
+      expect(importBodies()[0].keep_source_ids).toBe(false);
+    });
+
+    it("shows how many issues were renumbered", async () => {
+      await previewAndMap([
+        { issue_id: "i-1", from: 5, to: 340, reason: "jira_id" },
+        { issue_id: "i-2", from: 340, to: 341, reason: "moved_for_jira_id" },
+      ]);
+      fireEvent.click(screen.getByRole("button", { name: "Sync 1 Ticket to Kanbrix" }));
+      const status = await screen.findByRole("status");
+      expect(status).toHaveTextContent("2 issues renumbered");
+      expect(status).not.toHaveTextContent("Jira IDs");
+      let report = "";
+      const create = URL.createObjectURL;
+      const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+      URL.createObjectURL = (blob: Blob) => {
+        const reader = new FileReader();
+        reader.onload = () => { report = String(reader.result); };
+        reader.readAsText(blob);
+        return "blob:report";
+      };
+      try {
+        fireEvent.click(screen.getByRole("button", { name: "Download import report" }));
+        await waitFor(() => expect(report).toContain('"renumbered"'));
+      } finally {
+        URL.createObjectURL = create;
+        click.mockRestore();
+      }
+      expect(JSON.parse(report).renumbered).toHaveLength(2);
+    });
+
+    it("uses the singular for one renumbered issue", async () => {
+      await previewAndMap([{ issue_id: "i-1", from: 2, to: 3, reason: "moved_for_jira_id" }]);
+      fireEvent.click(screen.getByRole("button", { name: "Sync 1 Ticket to Kanbrix" }));
+      const status = await screen.findByRole("status");
+      expect(status).toHaveTextContent("1 issue renumbered.");
+      expect(status).not.toHaveTextContent("Jira IDs");
+    });
+
+    it("says nothing about renumbering when the list is empty", async () => {
+      await previewAndMap([]);
+      fireEvent.click(screen.getByRole("button", { name: "Sync 1 Ticket to Kanbrix" }));
+      const status = await screen.findByRole("status");
+      expect(status).not.toHaveTextContent("renumbered");
+    });
+  });
+
+  async function previewJira(extra: object, result: object = {}) {
+    vi.mocked(request).mockReset();
+    vi.mocked(request).mockImplementation(async path => {
+      if (path.endsWith("/sync/preview")) return {
+        provider: "jira", project_name: "Platform", project_key: "KEY", statuses: ["Todo"],
+        issues: [{ external_id: "KEY-1", title: "First", issue_type: "task", priority: "high",
+          status: "Todo", labels: [], sprint_ids: ["12"] }],
+        ...extra,
+      };
+      if (path === "/projects/p-1/workflow") return { revision: 1, columns: [{ id: "c-1", name: "Todo" }] };
+      return { project_id: "p-1", project_key: "KEY", imported_count: 1, updated_count: 0, skipped_count: 0, ...result };
+    });
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter><ExternalSyncPanel workspaceId="ws-1" jiraOnly /></MemoryRouter>
+      </QueryClientProvider>,
+    );
+    fireEvent.change(screen.getByLabelText("Jira Base URL"), { target: { value: "https://example.atlassian.net" } });
+    fireEvent.change(screen.getByLabelText("Jira API Token"), { target: { value: "secret-token" } });
+    fireEvent.change(screen.getByLabelText("Jira Project Key"), { target: { value: "KEY" } });
+    fireEvent.click(screen.getByRole("button", { name: /Fetch & Preview Tickets/ }));
+    await screen.findByText("1 Jira ticket in preview");
+  }
+
+  async function runImport() {
+    fireEvent.change(screen.getByRole("combobox", { name: "Destination project" }), { target: { value: "p-1" } });
+    await screen.findByRole("combobox", { name: "Map status Todo" });
+    fireEvent.click(screen.getByRole("button", { name: "Sync 1 Ticket to Kanbrix" }));
+    return screen.findByText(/1 created/);
+  }
+
+  const sprints = [
+    { external_id: "11", name: "Sprint 11", status: "completed" },
+    { external_id: "12", name: "Sprint 12", status: "active" },
+  ];
+
+  it("shows the Jira sprints it found and imports them", async () => {
+    await previewJira({ sprints }, { sprint_count: 2 });
+    expect(screen.getByRole("checkbox", { name: "Import sprints (1 active, 0 planned, 1 completed)" })).toBeChecked();
+    expect(await runImport()).toHaveTextContent("2 sprints imported.");
+    const sent = vi.mocked(request).mock.calls.find(([path]) => path.endsWith("/sync/import"));
+    const body = JSON.parse(String(sent?.[1]?.body));
+    expect(body.sprints).toEqual(sprints);
+    expect(body.issues[0].sprint_ids).toEqual(["12"]);
+  });
+
+  it("leaves the sprints out when the option is unticked, and ticks it again for the next preview", async () => {
+    await previewJira({ sprints });
+    fireEvent.click(screen.getByRole("checkbox", { name: /Import sprints/ }));
+    expect(screen.getByText(/Sprints are excluded/)).toBeInTheDocument();
+    expect(await runImport()).not.toHaveTextContent(/sprint/);
+    const sent = vi.mocked(request).mock.calls.find(([path]) => path.endsWith("/sync/import"));
+    expect(JSON.parse(String(sent?.[1]?.body))).not.toHaveProperty("sprints");
+
+    fireEvent.change(screen.getByLabelText("Jira API Token"), { target: { value: "secret-token" } });
+    fireEvent.click(screen.getByRole("button", { name: /Fetch & Preview Tickets/ }));
+    await waitFor(() => expect(screen.getByRole("checkbox", { name: /Import sprints/ })).toBeChecked());
+  });
+
+  it("says so when the destination project has sprints turned off", async () => {
+    await previewJira({ sprints }, { sprint_count: 0, sprints_skipped: "disabled" });
+    expect(await runImport()).toHaveTextContent("Sprints are turned off for this project, so none were imported.");
+  });
+
+  it("says so when the user may not manage sprints", async () => {
+    await previewJira({ sprints }, { sprint_count: 0, sprints_skipped: "forbidden" });
+    expect(await runImport()).toHaveTextContent("You may not manage sprints in this workspace, so none were imported.");
+  });
+
+  it("warns before importing when Jira does not share its sprints", async () => {
+    await previewJira({ sprints: null });
+    expect(screen.getByText(/Jira did not share its sprint field/)).toBeInTheDocument();
+  });
+
+  it("stays quiet about sprints when the Jira project has none", async () => {
+    await previewJira({ sprints: [] });
+    expect(screen.queryByText(/sprint field/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("checkbox", { name: /Import sprints/ })).not.toBeInTheDocument();
+  });
+
   it("stops copying when the panel is closed: no new requests, no toast, nothing reported", async () => {
     const issues = Array.from({ length: 6 }, (_, i) => ({
       external_id: `PLAT-${i + 1}`, title: `Ticket ${i + 1}`, description: null, issue_type: "task",

@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, Bookmark, Filter, Pencil, Play, Plus, Trash2 } from "lucide-react";
 import { api } from "../../lib/api";
 import { useIssueForm } from "../../context/useIssueForm";
-import { describeBoardFilters, normalizeFilterParams } from "../../lib/boardFilters";
+import { ACTIVE_SPRINT, describeBoardFilters, normalizeFilterParams } from "../../lib/boardFilters";
 import type { SavedFilter } from "../../types";
 import { Button } from "../ui/Button";
 import { Input } from "../ui/Input";
@@ -412,6 +412,7 @@ export function ManageFiltersModal({
                   onChange={(event) => setParam("sprint", event.target.value || undefined)}
                 >
                   <option value="">All sprints</option>
+                  <option value={ACTIVE_SPRINT}>Active sprint</option>
                   {sprints.map((sprint) => (
                     <option key={sprint.id} value={sprint.id}>
                       {sprint.name}
