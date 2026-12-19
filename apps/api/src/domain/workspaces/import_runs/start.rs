@@ -8,11 +8,11 @@
 
 use super::store::{self, ImportRun};
 use crate::common::auth::verify_workspace_membership;
-use crate::common::error::{AppError, IMPORT_COLUMN_MISSING};
+use crate::common::error::{AppError, IMPORT_COLUMN_MISSING, IMPORT_OPTIONS_FIXED};
 use crate::common::state::AppState;
 use crate::domain::workspaces::configuration::permit;
 use crate::domain::workspaces::import_numbers::{
-    apply_moves, plan_import, ExistingIssue, PlanItem,
+    apply_moves, key_issue_number, plan_import, ExistingIssue, PlanItem,
 };
 use crate::domain::workspaces::import_write::lock_matching_issues;
 use crate::domain::workspaces::jira_sprints::SprintsSkipped;
@@ -35,6 +35,14 @@ const PREPARE_FAILED: &str = "Preparing the import failed and nothing was change
 /// What a person is told when sprints are left out because Jira would not say where they are.
 const SPRINT_FIELD_UNKNOWN: &str =
     "Jira did not say which field holds the sprints, so none were imported.";
+
+/// Why the files that a retry gave back are failed again when the import starts without files.
+const FILES_TURNED_OFF: &str = "Files were turned off when the import was started again";
+
+/// What a person is told when a run is started again with other choices than the first time.
+const OPTIONS_FIXED: &str = "The first start of this import decided whether issues keep their \
+    Jira numbers and whether sprints are imported. Start it again with the same choices; only the \
+    attachments can still be turned on or off.";
 
 /// The mapping of source statuses to destination columns, as the single import takes it.
 #[derive(Debug, Deserialize)]
@@ -427,6 +435,33 @@ async fn prepare(
             "The destination project was archived.".into(),
         )));
     }
+    // A run that has a destination already (after a retry) goes on in the same project: the
+    // issues it imported are there.
+    if let Some(chosen) = run.project_id.filter(|chosen| *chosen != project_id) {
+        let key: Option<String> =
+            sqlx::query_scalar("SELECT project_key FROM projects WHERE id = $1")
+                .bind(chosen)
+                .fetch_optional(&mut **tx)
+                .await?;
+        return Err(refuse(AppError::Conflict(format!(
+            "This import has put its issues into project {}. Starting it again needs the same \
+             project.",
+            key.as_deref().unwrap_or("of the import")
+        ))));
+    }
+    // The numbers and the sprints of what was imported follow from the choices of the first start:
+    // other ones now would change issues that nobody retries. The files can still be left out or
+    // asked for, because they change nothing that is there.
+    let again = run.project_id.is_some();
+    if again
+        && (run.keep_source_ids != Some(req.keep_source_ids)
+            || run.import_sprints != Some(req.import_sprints))
+    {
+        return Err(refuse(AppError::CodedConflict(
+            IMPORT_OPTIONS_FIXED,
+            OPTIONS_FIXED.into(),
+        )));
+    }
     // After the project lock no other run can open an import into it. The unique index is
     // still the last word.
     refuse_while_importing(tx, project_id, Some(run.id))
@@ -499,7 +534,7 @@ async fn prepare(
         .map_err(PlanError::Failed)?;
 
     // Every issue of the project, read after the project lock, decides the numbers.
-    let existing: Vec<ExistingIssue> =
+    let mut existing: Vec<ExistingIssue> =
         sqlx::query_as::<_, (Uuid, i32, Option<String>, Option<String>)>(
             "SELECT id, issue_number, external_id, external_source FROM issues
              WHERE project_id = $1 ORDER BY issue_number",
@@ -538,7 +573,7 @@ async fn prepare(
     // title is empty, when it matches an existing issue (also one of unknown source: the writer
     // skips that row and says so), or when an earlier row created the same external ID.
     let mut first_rows: HashSet<&str> = HashSet::new();
-    let items: Vec<PlanItem<'_>> = rows
+    let mut items: Vec<PlanItem<'_>> = rows
         .iter()
         .map(|(_, external_id, title, _)| {
             let external_id = external_id
@@ -559,6 +594,18 @@ async fn prepare(
             }
         })
         .collect();
+    if again {
+        let settled: HashSet<Uuid> = sqlx::query_scalar(
+            "SELECT issue_id FROM import_run_issues
+             WHERE run_id = $1 AND state IN ('created', 'updated') AND issue_id IS NOT NULL",
+        )
+        .bind(run.id)
+        .fetch_all(&mut **tx)
+        .await?
+        .into_iter()
+        .collect();
+        claim_only_for_what_comes_back(&project_key, &settled, &mut existing, &mut items);
+    }
     let plan = plan_import(
         &project_key,
         source_id,
@@ -578,10 +625,13 @@ async fn prepare(
         let to: Vec<i32> = plan.moves.iter().map(|m| m.to).collect();
         let reasons: Vec<&str> = plan.moves.iter().map(|m| m.reason).collect();
         sqlx::query(
+            // An issue that an earlier start moved and this one moves again keeps the number it
+            // first left, and gets the number it is at now.
             "INSERT INTO import_run_moves (run_id, issue_id, from_number, to_number, reason)
              SELECT $1, t.issue_id, t.from_number, t.to_number, t.reason
              FROM unnest($2::uuid[], $3::int[], $4::int[], $5::text[])
-                  AS t(issue_id, from_number, to_number, reason)",
+                  AS t(issue_id, from_number, to_number, reason)
+             ON CONFLICT (run_id, issue_id) DO UPDATE SET to_number = EXCLUDED.to_number",
         )
         .bind(run.id)
         .bind(&issue_ids)
@@ -608,6 +658,10 @@ async fn prepare(
         .execute(&mut **tx)
         .await?;
 
+    if !req.import_attachments {
+        settle_open_files(tx, run.id).await?;
+    }
+
     // What becomes of the sprints is known now, and does not change by waiting. There is
     // something to decide when Jira gave a sprint, and also when it said, for an issue that is
     // imported now, that it is in none: that takes the issue out of the sprint it was in.
@@ -626,13 +680,36 @@ async fn prepare(
         may_manage_sprints,
         sprints_enabled,
     );
-    let (sprints_state, sprints_reason) = decided;
+    // A run that has a destination did its sprints before (a retry brought it back): they are left
+    // as they are when no issue goes back, and only the issues that go back are placed when some
+    // do. Sprints that failed are done in full again.
+    let restarted = again && run.sprints_state != "failed";
+    let unchanged = restarted && rows.is_empty();
+    let (sprints_state, sprints_reason) = if unchanged {
+        (run.sprints_state.as_str(), run.sprints_reason.as_deref())
+    } else {
+        decided
+    };
+    if again {
+        // What was imported before counts as placed, also when its sprints were left out then: the
+        // issues belong to people now. The run is locked, so no lane works on its rows.
+        sqlx::query(
+            "UPDATE import_run_issues SET sprints_placed = $2
+             WHERE run_id = $1 AND state <> 'pending' AND sprints_placed <> $2",
+        )
+        .bind(run.id)
+        .bind(restarted)
+        .execute(&mut **tx)
+        .await?;
+    }
 
     let opened = sqlx::query(
         "UPDATE import_runs
          SET status = 'importing', project_id = $2, status_ids = $3, keep_source_ids = $4,
              import_attachments = $5, import_sprints = $6, sprints_state = $7,
-             sprints_reason = $8, started_by = $9, prepare_error = NULL
+             sprints_reason = $8, sprints_imported = CASE WHEN $10 THEN sprints_imported ELSE 0 END,
+             sprints_attempts = 0, sprints_partial = CASE WHEN $11 THEN sprints_partial ELSE $12 END,
+             started_by = $9, prepare_error = NULL
          WHERE id = $1",
     )
     .bind(run.id)
@@ -644,6 +721,9 @@ async fn prepare(
     .bind(sprints_state)
     .bind(sprints_reason)
     .bind(user)
+    .bind(restarted)
+    .bind(unchanged)
+    .bind(restarted && !rows.is_empty())
     .execute(&mut **tx)
     .await;
     match opened {
@@ -655,6 +735,77 @@ async fn prepare(
         }
         Err(error) => Err(error.into()),
     }
+}
+
+/// In a run that is started again only the issues that come back claim the number of their key:
+/// `items` are their rows. Every other issue keeps its number, unless one of those claims it. An
+/// issue the run has imported already (`settled`) keeps it even then, and the issue that comes back
+/// gets a free number. An issue without an external id claims nothing in the plan, so the ids of
+/// all others are taken out of it.
+fn claim_only_for_what_comes_back(
+    project_key: &str,
+    settled: &HashSet<Uuid>,
+    existing: &mut [ExistingIssue],
+    items: &mut [PlanItem<'_>],
+) {
+    let kept: HashSet<i32> = existing
+        .iter()
+        .filter(|issue| settled.contains(&issue.id))
+        .map(|issue| issue.number)
+        .collect();
+    for item in items.iter_mut() {
+        item.external_id = item
+            .external_id
+            .filter(|id| key_issue_number(project_key, id).is_none_or(|n| !kept.contains(&n)));
+    }
+    let claiming: HashSet<&str> = items.iter().filter_map(|item| item.external_id).collect();
+    for issue in existing {
+        let claims = !settled.contains(&issue.id)
+            && issue
+                .external_id
+                .as_deref()
+                .is_some_and(|id| claiming.contains(id.trim()));
+        if !claims {
+            issue.external_id = None;
+        }
+    }
+}
+
+/// The files that a retry gave back are open. An import started without files copies none of
+/// them: they are settled as failed, so that a later retry with files brings them back. A thread
+/// that was read again only for such a file is not read. Locks the issues by `seq`, then the
+/// files by `seq` and file id, as a retry does.
+async fn settle_open_files(
+    tx: &mut Transaction<'_, Postgres>,
+    run_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "WITH mine AS (
+             SELECT seq FROM import_run_issues
+             WHERE run_id = $1 AND comments_state = 'pending' AND thread_for_files
+             ORDER BY seq FOR UPDATE)
+         UPDATE import_run_issues i SET comments_state = 'done', thread_for_files = false
+         FROM mine WHERE i.run_id = $1 AND i.seq = mine.seq",
+    )
+    .bind(run_id)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "WITH mine AS (
+             SELECT seq, source_file_id FROM import_run_files
+             WHERE run_id = $1 AND state = 'pending'
+             ORDER BY seq, source_file_id FOR UPDATE)
+         UPDATE import_run_files f
+         SET state = 'failed', reason = $2, checked = true, attempts = 0,
+             claim = NULL, claimed_until = NULL
+         FROM mine
+         WHERE f.run_id = $1 AND f.seq = mine.seq AND f.source_file_id = mine.source_file_id",
+    )
+    .bind(run_id)
+    .bind(FILES_TURNED_OFF)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// What the import does with the sprints, decided when it starts: `pending` when there is

@@ -430,6 +430,12 @@ async fn write(pool: &PgPool, run_id: Uuid) -> Result<Ended, Fail> {
     if jira_sprints::validate(Some(source_id), &sprints).is_err() {
         return Err(Fail::Refused);
     }
+    // A run that did its sprints before (a retry gave a few issues back) only places those
+    // issues, in the sprints that exist; the sprints themselves are left as they are.
+    let partial: bool = sqlx::query_scalar("SELECT sprints_partial FROM import_runs WHERE id = $1")
+        .bind(run_id)
+        .fetch_one(&mut *tx)
+        .await?;
     // Every issue that was imported and whose sprints are known, and that no unit has placed yet.
     let mut issues: Vec<(Uuid, Vec<String>)> = sqlx::query_as(
         "SELECT issue_id, sprint_ids FROM import_run_issues
@@ -441,17 +447,27 @@ async fn write(pool: &PgPool, run_id: Uuid) -> Result<Ended, Fail> {
     .fetch_all(&mut *tx)
     .await?;
     let ids: Vec<Uuid> = issues.iter().map(|(id, _)| *id).collect();
-    let ending = ending_sprints(&mut tx, run_id, project_id, source_id).await?;
+    let ending = if partial {
+        // No sprint that exists is ended, and one that is made here holds only what is placed.
+        Vec::new()
+    } else {
+        ending_sprints(&mut tx, run_id, project_id, source_id).await?
+    };
     let locked = lock_issues(&mut tx, project_id, &ids, &ending).await?;
-    lock_sprints(&mut tx, run_id, project_id, source_id, &ending, &locked).await?;
+    if !partial {
+        lock_sprints(&mut tx, run_id, project_id, source_id, &ending, &locked).await?;
+    }
     // One that was deleted, archived or moved to another project is people's now.
     issues.retain(|(id, _)| locked.contains(id));
     let placed: Vec<(Uuid, &[String])> = issues
         .iter()
         .map(|(id, sprint_ids)| (*id, sprint_ids.as_slice()))
         .collect();
-    let SprintImport { imported, skipped } =
-        jira_sprints::apply(&mut tx, project_id, source_id, &sprints, &placed).await?;
+    let SprintImport { imported, skipped } = if partial {
+        jira_sprints::place(&mut tx, project_id, source_id, &sprints, &placed).await?
+    } else {
+        jira_sprints::apply(&mut tx, project_id, source_id, &sprints, &placed).await?
+    };
     if skipped.is_none() {
         let ids: Vec<Uuid> = placed.iter().map(|(id, _)| *id).collect();
         sqlx::query(
@@ -472,13 +488,15 @@ async fn write(pool: &PgPool, run_id: Uuid) -> Result<Ended, Fail> {
     };
     sqlx::query(
         "UPDATE import_runs
-         SET sprints_state = $2, sprints_reason = $3, sprints_imported = $4
+         SET sprints_state = $2, sprints_reason = $3,
+             sprints_imported = CASE WHEN $5 THEN sprints_imported + $4 ELSE $4 END
          WHERE id = $1",
     )
     .bind(run_id)
     .bind(state)
     .bind(reason)
     .bind(i32::try_from(imported).unwrap_or(i32::MAX))
+    .bind(partial)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;

@@ -213,6 +213,11 @@ fn run_routes(fx: &Fixture, run: Uuid) -> Vec<(Method, String, Value)> {
             format!("{}/report?section=outcomes&limit=10", run_path(fx, run)),
             json!({}),
         ),
+        (
+            Method::POST,
+            format!("{}/retry", run_path(fx, run)),
+            json!({}),
+        ),
     ]
 }
 
@@ -421,6 +426,7 @@ async fn run_of_another_workspace_is_not_found() {
             Method::GET,
             format!("{}/report?section=outcomes", run_path(&mine, run)),
         ),
+        (Method::POST, format!("{}/retry", run_path(&mine, run))),
     ] {
         json_request(
             &app,
