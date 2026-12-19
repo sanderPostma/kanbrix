@@ -2,13 +2,16 @@ export class ApiError extends Error {
   code: string;
   status: number;
   details?: any;
+  /** Seconds to wait before retrying, from the `Retry-After` header (HTTP 429). */
+  retryAfterSeconds?: number;
 
-  constructor(status: number, code: string, message: string, details?: any) {
+  constructor(status: number, code: string, message: string, details?: any, retryAfterSeconds?: number) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
     this.details = details;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
@@ -29,6 +32,11 @@ export function notifyUnauthorized() {
 
 export function isPublicAuthEndpoint(url: string): boolean {
   return PUBLIC_AUTH_ENDPOINT_RE.test(url);
+}
+
+function parseRetryAfter(value: string | null): number | undefined {
+  if (!value || !/^\s*\d+\s*$/.test(value)) return undefined;
+  return Number(value);
 }
 
 export async function request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
@@ -67,6 +75,7 @@ export async function request<T>(endpoint: string, options: RequestInit = {}): P
       errorDetails?.code || "REQUEST_FAILED",
       errorDetails?.message || (typeof data === "string" ? data : "An error occurred"),
       errorDetails?.details,
+      parseRetryAfter(response.headers.get("retry-after")),
     );
   }
 

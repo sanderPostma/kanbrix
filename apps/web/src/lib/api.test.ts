@@ -52,3 +52,19 @@ it("propagates an expired session with the server message", async () => {
   )));
   await expect(api.auth.me()).rejects.toMatchObject({ status: 401, message: "Session expired" });
 });
+
+it("exposes Retry-After seconds on a rate limited response", async () => {
+  vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(Response.json(
+    { error: { code: "RATE_LIMITED", message: "Slow down" } },
+    { status: 429, headers: { "Retry-After": "7" } },
+  )));
+  await expect(api.auth.me()).rejects.toMatchObject({ status: 429, retryAfterSeconds: 7 });
+});
+
+it("leaves retryAfterSeconds unset without a numeric Retry-After header", async () => {
+  vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(Response.json(
+    { error: { code: "RATE_LIMITED", message: "Slow down" } },
+    { status: 429, headers: { "Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT" } },
+  )));
+  await expect(api.auth.me()).rejects.toMatchObject({ status: 429, retryAfterSeconds: undefined });
+});

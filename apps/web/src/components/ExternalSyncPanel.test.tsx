@@ -1,27 +1,20 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ExternalSyncPanel } from "./ExternalSyncPanel";
 import { issuesToCsv, parseImportFile } from "../lib/syncParsers";
-import { ApiError, request } from "../lib/api";
+import { WS, makeRun, ok } from "../lib/importRunsFake";
+import { captureDownloads, connect, createdAs, holdSteps, readBlob, server, setUp, tearDown, toast } from "./jiraImportKit";
 
-vi.mock("../context/WorkspaceContext", () => ({
-  useWorkspace: () => ({
-    projects: [{ id: "p-1", name: "Existing App", project_key: "APP" }],
-    currentProject: { id: "p-1", name: "Existing App", project_key: "APP" },
-    refreshProjects: vi.fn().mockResolvedValue(undefined),
-  }),
-}));
-vi.mock("./ui/Toast", () => ({
-  useToast: () => ({ toast: vi.fn() }),
-}));
-vi.mock("../lib/api", async importOriginal => ({
-  ...await importOriginal<typeof import("../lib/api")>(),
-  request: vi.fn(),
-  api: { issues: { list: vi.fn().mockResolvedValue([]) } },
-}));
-
+vi.mock("../context/WorkspaceContext", async () => {
+  const kit = await import("./jiraImportKit");
+  return { useWorkspace: () => kit.workspace };
+});
+vi.mock("./ui/Toast", async () => {
+  const kit = await import("./jiraImportKit");
+  return { useToast: () => ({ toast: kit.toast }) };
+});
 describe("syncParsers", () => {
   it("parses CSV exports and normalizes types, priorities, and labels", () => {
     const csv = [
@@ -62,91 +55,141 @@ describe("syncParsers", () => {
   });
 });
 
+const PREVIEW = `api/v1/workspaces/${WS}/sync/preview`;
+const IMPORT = `api/v1/workspaces/${WS}/sync/import`;
+
+const githubPreview = {
+  provider: "github",
+  source_id: "github:octocat/hello-world",
+  project_name: "Hello World",
+  project_key: "HELLO",
+  description: null,
+  statuses: ["open", "closed"],
+  issues: [
+    { external_id: "HELLO-1", title: "First", description: null, issue_type: "task", priority: "medium", status: "open", labels: [] },
+    { external_id: "HELLO-2", title: "Second", description: null, issue_type: "bug", priority: "high", status: "closed", labels: [] },
+  ],
+};
+
+beforeEach(() => setUp());
+afterEach(tearDown);
+
+function renderPanel(props: { jiraOnly?: boolean } = {}) {
+  return render(
+    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <MemoryRouter>
+        <ExternalSyncPanel workspaceId={WS} {...props} />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
 describe("ExternalSyncPanel", () => {
-  it("maps Jira statuses to destination columns and refreshes a stale workflow before retrying", async () => {
-    let revision = 7;
-    let column = { id: "column-1", name: "Release verification" };
-    vi.mocked(request).mockImplementation(async path => {
-      if (path.endsWith("/sync/preview")) return {
-        provider: "jira",
-        project_name: "Platform",
-        project_key: "PLAT",
-        statuses: ["QA Review"],
-        issues: [
-          {
-            external_id: "PLAT-1",
-            title: "Migrate auth tokens",
-            description: null,
-            issue_type: "feature",
-            priority: "high",
-            status: "QA Review",
-            labels: ["security"],
-          },
-        ],
-      };
-      if (path === "/projects/p-1/workflow") return { revision, columns: [column] };
-      if (revision === 7) {
-        revision = 8;
-        column = { id: "column-2", name: "Release testing" };
-        throw new ApiError(409, "CONFLICT", "The destination workflow changed.");
-      }
-      return {
-        project_id: "p-1",
-        project_key: "PLAT",
-        imported_count: 1, updated_count: 0, skipped_count: 0,
-      };
-    });
+  it("imports from Jira in steps: a run is created and read, with no preview and no single import", async () => {
+    holdSteps();
+    server.on("create", () => createdAs(makeRun({ status: "scanning" })));
+    renderPanel({ jiraOnly: true });
+    expect(screen.getByRole("heading", { name: "Import from Jira" })).toBeInTheDocument();
+    connect();
+    expect(await screen.findByRole("progressbar")).toBeInTheDocument();
+    expect(server.calls("create")).toHaveLength(1);
+    expect(server.calls(PREVIEW)).toHaveLength(0);
+    expect(server.calls(IMPORT)).toHaveLength(0);
+  });
 
-    render(
-      <QueryClientProvider client={new QueryClient()}>
-        <MemoryRouter>
-          <ExternalSyncPanel workspaceId="ws-1" jiraOnly />
-        </MemoryRouter>
-      </QueryClientProvider>,
+  it("starts at Jira and keeps the other sources on their tabs", () => {
+    renderPanel();
+    expect(screen.getByLabelText("Jira Base URL")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Jira" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByRole("button", { name: "GitHub Issues" }));
+    expect(screen.getByLabelText("GitHub Personal Access Token")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Jira Base URL")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Linear" }));
+    expect(screen.getByLabelText("Linear API Key")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "CSV / JSON File" }));
+    expect(screen.getByText("Choose CSV or JSON file")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Jira" }));
+    expect(screen.getByLabelText("Jira Base URL")).toBeInTheDocument();
+  });
+
+  it("previews a GitHub repository, maps its statuses and imports it as before", async () => {
+    server.on(PREVIEW, () => ok(githubPreview));
+    server.on(IMPORT, () =>
+      ok({
+        project_id: "p-9", project_key: "HELLO", imported_count: 2, updated_count: 0, skipped_count: 0,
+        outcomes: [{ row: 1, external_id: "HELLO-1", issue_id: "i-1", result: "created" }],
+      }),
     );
-
-    fireEvent.change(screen.getByLabelText("Jira Base URL"), {
-      target: { value: "https://acme.atlassian.net" },
-    });
-    fireEvent.change(screen.getByLabelText("Jira API Token"), {
-      target: { value: "secret-token" },
-    });
-    fireEvent.change(screen.getByLabelText("Jira Project Key"), {
-      target: { value: "PLAT" },
-    });
+    renderPanel();
+    fireEvent.click(screen.getByRole("button", { name: "GitHub Issues" }));
+    fireEvent.change(screen.getByLabelText("GitHub Personal Access Token"), { target: { value: "gh-secret" } });
+    fireEvent.change(screen.getByLabelText("Repository (owner/repo)"), { target: { value: "octocat/hello-world" } });
     fireEvent.click(screen.getByRole("button", { name: /Fetch & Preview Tickets/ }));
+    expect(await screen.findByText("Preview: 2 tickets ready to sync")).toBeInTheDocument();
+    expect(screen.getByText(/Attachments, comments and assignees are excluded\./)).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Map status closed" })).toHaveValue("Done");
+    expect(screen.getByRole("combobox", { name: "Map status open" })).toHaveValue("Todo");
+    fireEvent.change(screen.getByRole("combobox", { name: "Map status open" }), { target: { value: "In Progress" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sync 2 Tickets to Kanbrix" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("HELLO: 2 created, 0 updated, 0 skipped.");
+    expect(server.calls(PREVIEW)[0].body).toEqual({ provider: "github", token: "gh-secret", target: "octocat/hello-world" });
+    const sent = server.calls(IMPORT)[0].body as Record<string, unknown>;
+    expect(sent.status_map).toEqual({ open: "In Progress", closed: "Done" });
+    expect(sent.source_id).toBe("github:octocat/hello-world");
+    expect(sent).not.toHaveProperty("status_mapping");
+    expect(sent).not.toHaveProperty("keep_source_ids");
+    expect(server.calls("create")).toHaveLength(0);
+  });
 
-    await waitFor(() =>
-      expect(screen.getByText("1 Jira ticket in preview")).toBeInTheDocument(),
+  it("offers the report of a GitHub import with the same names as before", async () => {
+    server.on(PREVIEW, () => ok(githubPreview));
+    server.on(IMPORT, () =>
+      ok({ project_id: "p-9", project_key: "HELLO", imported_count: 2, updated_count: 0, skipped_count: 0, outcomes: [] }),
     );
-    const sync = screen.getByRole("button", { name: "Sync 1 Ticket to Kanbrix" });
-    expect(sync).toBeDisabled();
-    expect(screen.getByRole("link", { name: /Create a destination project/ })).toHaveAttribute("href", "/projects");
-    fireEvent.change(screen.getByRole("combobox", { name: "Destination project" }), {
-      target: { value: "p-1" },
+    const { blobs } = captureDownloads();
+    renderPanel();
+    fireEvent.click(screen.getByRole("button", { name: "GitHub Issues" }));
+    fireEvent.change(screen.getByLabelText("GitHub Personal Access Token"), { target: { value: "gh-secret" } });
+    fireEvent.change(screen.getByLabelText("Repository (owner/repo)"), { target: { value: "octocat/hello-world" } });
+    fireEvent.click(screen.getByRole("button", { name: /Fetch & Preview Tickets/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Sync 2 Tickets to Kanbrix" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Download import report" }));
+    expect(JSON.parse(await readBlob(blobs[0]))).toEqual({
+      project: "HELLO", source: "github", created: 2, updated: 0, skipped: 0, sprints: 0,
+      excluded_fields: ["attachments", "comments", "assignees"], renumbered: [], outcomes: [],
     });
-    const mapping = await screen.findByRole("combobox", { name: "Map status QA Review" });
-    expect(mapping).toHaveValue("");
-    expect(screen.getByText("1 Jira status needs a destination column.")).toBeInTheDocument();
-    expect(sync).toBeDisabled();
+  });
 
-    fireEvent.change(mapping, { target: { value: "column-1" } });
-    expect(sync).toBeEnabled();
-    fireEvent.click(sync);
-    await screen.findByRole("option", { name: "Release testing" });
-    expect(screen.getByText(/The destination workflow changed/)).toBeInTheDocument();
-    expect(mapping).toHaveValue("");
-    expect(sync).toBeDisabled();
-    fireEvent.change(mapping, { target: { value: "column-2" } });
-    fireEvent.click(sync);
+  it("keeps the tabs still while a Jira import is working", async () => {
+    holdSteps();
+    server.on("create", () => createdAs(makeRun({ status: "scanning" })));
+    renderPanel();
+    expect(screen.getByRole("button", { name: "GitHub Issues" })).toBeEnabled();
+    connect();
+    await screen.findByRole("progressbar");
+    await waitFor(() => expect(screen.getByRole("button", { name: "GitHub Issues" })).toBeDisabled());
+    expect(screen.getByRole("button", { name: "Jira" })).toBeDisabled();
+  });
 
-    await waitFor(() =>
-      expect(screen.getByRole("status")).toHaveTextContent("PLAT: 1 created, 0 updated, 0 skipped"),
-    );
-    const imports = vi.mocked(request).mock.calls.filter(([path]) => path.endsWith("/sync/import"));
-    expect(imports.map(([, options]) => JSON.parse(String(options?.body)).status_mapping)).toEqual([
-      { workflow_revision: 7, status_ids: { "QA Review": "column-1" } },
-      { workflow_revision: 8, status_ids: { "QA Review": "column-2" } },
-    ]);
+  it("shows nothing for a preview that arrives after leaving", async () => {
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    server.on(PREVIEW, async () => {
+      await gate;
+      return ok(githubPreview);
+    });
+    const { unmount } = renderPanel();
+    fireEvent.click(screen.getByRole("button", { name: "GitHub Issues" }));
+    fireEvent.change(screen.getByLabelText("GitHub Personal Access Token"), { target: { value: "gh-secret" } });
+    fireEvent.change(screen.getByLabelText("Repository (owner/repo)"), { target: { value: "octocat/hello-world" } });
+    fireEvent.click(screen.getByRole("button", { name: /Fetch & Preview Tickets/ }));
+    await waitFor(() => expect(server.calls(PREVIEW)).toHaveLength(1));
+    unmount();
+    expect(server.calls(PREVIEW)[0].signal?.aborted).toBe(true);
+    release();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(toast).not.toHaveBeenCalled();
   });
 });
