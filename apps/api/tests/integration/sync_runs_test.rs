@@ -208,6 +208,11 @@ fn run_routes(fx: &Fixture, run: Uuid) -> Vec<(Method, String, Value)> {
             format!("{}/mapping", run_path(fx, run)),
             json!({"status_ids": {}}),
         ),
+        (
+            Method::GET,
+            format!("{}/report?section=outcomes&limit=10", run_path(fx, run)),
+            json!({}),
+        ),
     ]
 }
 
@@ -412,6 +417,10 @@ async fn run_of_another_workspace_is_not_found() {
     for (method, path) in [
         (Method::GET, run_path(&mine, run)),
         (Method::POST, format!("{}/cancel", run_path(&mine, run))),
+        (
+            Method::GET,
+            format!("{}/report?section=outcomes", run_path(&mine, run)),
+        ),
     ] {
         json_request(
             &app,
@@ -681,7 +690,7 @@ async fn people_are_deleted_on_cancel() {
 
 // ---- the Run JSON ----------------------------------------------------------
 
-const RUN_FIELDS: [&str; 22] = [
+const RUN_FIELDS: [&str; 24] = [
     "attachments",
     "comments",
     "content_copy",
@@ -689,6 +698,7 @@ const RUN_FIELDS: [&str; 22] = [
     "created_by_name",
     "destination",
     "files",
+    "finished_at",
     "id",
     "issues",
     "mapping",
@@ -699,6 +709,7 @@ const RUN_FIELDS: [&str; 22] = [
     "scanned",
     "source",
     "sprints",
+    "started_by_name",
     "statuses",
     "status",
     "total",
@@ -1458,5 +1469,98 @@ async fn sizes_that_add_up_to_more_than_fits_stop_at_the_largest_number() {
     assert_eq!(get(run_path(&fx, run)).await["attachments"], expected);
     let list = get(runs_path(&fx)).await;
     assert_eq!(list["runs"][0]["attachments"], expected);
+    cleanup(&pool, &[fx]).await;
+}
+
+// ---- who started a run, and when it ended ----------------------------------
+
+#[tokio::test]
+async fn the_run_names_who_started_it_beside_who_created_it() {
+    let pool = test_pool().await;
+    let app = test_router(pool.clone());
+    let fx = fixture(&pool, "Owner").await;
+    let run = add_open_run(&pool, fx.workspace_id, "ready").await;
+    let path = run_path(&fx, run);
+    let get = || {
+        json_request(
+            &app,
+            &fx.token,
+            Method::GET,
+            &path,
+            json!({}),
+            StatusCode::OK,
+        )
+    };
+    assert_eq!(get().await["started_by_name"], Value::Null, "not started");
+
+    let starter: Uuid = sqlx::query_scalar(
+        "INSERT INTO users (name, email, password_hash) VALUES ('Jane Doe', $1, 'test-hash')
+         RETURNING id",
+    )
+    .bind(format!("{}@endpoint-test.invalid", Uuid::new_v4()))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE import_runs SET created_by = $2, started_by = $3 WHERE id = $1")
+        .bind(run)
+        .bind(fx.user_id)
+        .bind(starter)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let json = get().await;
+    assert_eq!(json["created_by_name"], "Endpoint Test User");
+    assert_eq!(json["started_by_name"], "Jane Doe");
+
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(starter)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        get().await["started_by_name"],
+        Value::Null,
+        "that user is gone"
+    );
+    cleanup(&pool, &[fx]).await;
+}
+
+#[tokio::test]
+async fn the_list_is_in_the_order_in_which_runs_ended_or_were_created() {
+    let pool = test_pool().await;
+    let app = test_router(pool.clone());
+    let fx = fixture(&pool, "Owner").await;
+    let ago = |hours: i64| Utc::now() - Duration::hours(hours);
+    let ws = fx.workspace_id;
+    let ended_last = add_run(&pool, ws, "finished", ago(90), Some(ago(1))).await;
+    let open_new = add_run(&pool, ws, "ready", ago(2), None).await;
+    let cancelled = add_run(&pool, ws, "cancelled", ago(80), Some(ago(3))).await;
+    let ended_early = add_run(&pool, ws, "finished", ago(50), Some(ago(40))).await;
+    let open_old = add_run(&pool, ws, "importing", ago(70), None).await;
+    for (query, expected) in [
+        (
+            "",
+            vec![ended_last, open_new, cancelled, ended_early, open_old],
+        ),
+        ("?open=true", vec![open_new, open_old]),
+    ] {
+        let path = format!("{}{query}", runs_path(&fx));
+        let list = json_request(
+            &app,
+            &fx.token,
+            Method::GET,
+            &path,
+            json!({}),
+            StatusCode::OK,
+        )
+        .await;
+        let ids: Vec<Value> = list["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|run| run["id"].clone())
+            .collect();
+        assert_eq!(json!(ids), json!(expected), "{query}");
+    }
     cleanup(&pool, &[fx]).await;
 }
