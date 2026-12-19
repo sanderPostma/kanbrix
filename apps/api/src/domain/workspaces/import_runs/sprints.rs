@@ -22,6 +22,7 @@ use super::issues::own_reason;
 use super::scan::{Step, Unit};
 use super::store;
 use crate::common::error::AppError;
+use crate::common::quiet;
 use crate::domain::workspaces::jira_sprints::{
     self, SprintImport, SprintStatus, SprintsSkipped, SyncSprint,
 };
@@ -368,7 +369,7 @@ async fn lock_sprints(
 
 /// The transaction.
 async fn write(pool: &PgPool, run_id: Uuid) -> Result<Ended, Fail> {
-    let mut tx = pool.begin().await?;
+    let mut tx = quiet::begin(pool).await?;
     let Some(run) = store::lock_run_unless_busy(&mut tx, run_id).await? else {
         // Asked in the transaction that is open: a second connection may not be there to ask with.
         let exists: bool =

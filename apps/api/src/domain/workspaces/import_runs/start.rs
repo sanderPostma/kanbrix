@@ -9,6 +9,7 @@
 use super::store::{self, ImportRun};
 use crate::common::auth::verify_workspace_membership;
 use crate::common::error::{AppError, IMPORT_COLUMN_MISSING, IMPORT_OPTIONS_FIXED};
+use crate::common::quiet;
 use crate::common::state::AppState;
 use crate::domain::workspaces::configuration::permit;
 use crate::domain::workspaces::import_numbers::{
@@ -353,7 +354,7 @@ async fn plan_in_transaction(
     req: &StartRequest,
     may_manage_sprints: bool,
 ) -> Result<Planned, PlanError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = quiet::begin(pool).await?;
     let Some(run) = store::lock_run_unless_busy(&mut tx, run_id).await? else {
         // Someone else holds the run: a plan is under way, or the run is gone. Asked in the
         // transaction that is open: a second connection may not be there to ask with.

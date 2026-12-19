@@ -1,3 +1,4 @@
+use crate::common::quiet::Writes;
 use crate::common::storage::{self, Storage, StorageError};
 use crate::common::{auth::AuthenticatedUser, error::AppError, state::AppState};
 use crate::domain::workspaces::import_runs::store::FileGuard;
@@ -191,6 +192,7 @@ pub async fn upload(
         data,
         None,
         None,
+        Writes::Normal,
         None,
     )
     .await?;
@@ -203,6 +205,7 @@ pub async fn upload(
 /// With `workspace`, the issue and its project are locked and checked again when
 /// the row is written, after the file reached storage: if either was archived in
 /// the meantime the file is removed again and the call fails with 404.
+/// `writes` is how the row is written: quiet for an import run, like the rest of its writes.
 /// `guard` is the claim of an import run's file: the row is then written only in a transaction that
 /// holds the run and the file's row (see `FileGuard`), else the bytes are removed again and the
 /// call fails with `ImportStopped`.
@@ -216,6 +219,7 @@ pub(crate) async fn store_attachment(
     data: bytes::Bytes,
     external_id: Option<&str>,
     workspace: Option<Uuid>,
+    writes: Writes,
     guard: Option<FileGuard>,
 ) -> Result<Attachment, AppError> {
     let id = Uuid::new_v4();
@@ -234,6 +238,7 @@ pub(crate) async fn store_attachment(
         content_type,
         size,
         external_id,
+        writes,
         guard,
     )
     .await;
@@ -365,11 +370,12 @@ async fn insert_attachment(
     content_type: &str,
     size: i64,
     external_id: Option<&str>,
+    writes: Writes,
     guard: Option<FileGuard>,
 ) -> Result<Attachment, AppError> {
     let mut tx = match guard {
         Some(guard) => guard.begin(pool).await?,
-        None => pool.begin().await?,
+        None => writes.begin(pool).await?,
     };
     if let Some(workspace) = workspace {
         lock_active_issue(&mut tx, workspace, issue).await?;
