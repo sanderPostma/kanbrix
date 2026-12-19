@@ -114,12 +114,23 @@ pub async fn start(
 ) -> Result<Json<TicketTime>, AppError> {
     require_access(&state.pool, issue_id, user.id, true).await?;
     let mut tx = state.pool.begin().await?;
-    sqlx::query_scalar::<_, Uuid>(
-        "SELECT issue.id FROM issues issue JOIN projects project ON project.id = issue.project_id
-         WHERE issue.id = $1 AND issue.archived_at IS NULL AND project.archived_at IS NULL
-         FOR SHARE OF issue, project",
+    // The project is locked before the issue, as an import does: with the issue first, the two
+    // could wait for each other. The issue must still be in that project when it is locked.
+    let project: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM projects
+         WHERE id = (SELECT project_id FROM issues WHERE id = $1) AND archived_at IS NULL
+         FOR SHARE",
     )
     .bind(issue_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM issues
+         WHERE id = $1 AND project_id = $2 AND archived_at IS NULL
+         FOR SHARE",
+    )
+    .bind(issue_id)
+    .bind(project)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| AppError::NotFound("Issue is unavailable".into()))?;

@@ -99,6 +99,16 @@ pub async fn bulk_update_issues(
     }
 
     let mut tx = state.pool.begin().await.map_err(AppError::DatabaseError)?;
+    // The project is locked before any issue, as an import does: otherwise the two could wait for
+    // each other.
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM projects WHERE id = $1 AND archived_at IS NULL FOR SHARE",
+    )
+    .bind(project_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(AppError::DatabaseError)?
+    .ok_or_else(|| AppError::NotFound("Project not found or access denied".into()))?;
 
     if let Some(status_id) = req.status_id {
         let valid: bool = sqlx::query_scalar(
@@ -179,6 +189,19 @@ pub async fn bulk_update_issues(
             ));
         }
     }
+
+    // All issues are locked in id order before the first one changes: two edits of the same issues
+    // then queue, and no trigger locks a sprint while an issue is still waited for.
+    sqlx::query(
+        "SELECT id FROM issues
+         WHERE project_id = $1 AND id = ANY($2) AND archived_at IS NULL
+         ORDER BY id FOR NO KEY UPDATE",
+    )
+    .bind(project_id)
+    .bind(&req.issue_ids)
+    .execute(&mut *tx)
+    .await
+    .map_err(AppError::DatabaseError)?;
 
     let affected_ids: Vec<Uuid> = sqlx::query_scalar(
         r#"

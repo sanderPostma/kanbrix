@@ -43,6 +43,20 @@ describe("issue Markdown",()=>{
    expect(screen.getByRole("listitem").textContent).toBe("item");
    expect(container.querySelector("pre code")?.textContent).toContain("const x");
  });
+ it("shows an imported reporter note on plain text without turning the text into HTML",()=>{
+   const text="*Originally reported by Jane Doe in Jira*\n\nExample: <img src=\"https://example.test/pixel\">\nSecond line";
+   const {container}=renderWithRouter(<Markdown text={text}/>);
+   expect(container.querySelector("img")).toBeNull();
+   expect(container.querySelector("em")?.textContent).toBe("Originally reported by Jane Doe in Jira");
+   expect(container.textContent).toContain("Second line");
+ });
+ it("shows a reporter name with Markdown and HTML characters literally",()=>{
+   const text="*Originally reported by \\*A\\_b\\* \\[c\\] \\<d\\> in Jira*\n\nBody";
+   const {container}=renderWithRouter(<Markdown text={text}/>);
+   expect(container.querySelector("em")?.textContent).toBe("Originally reported by *A_b* [c] <d> in Jira");
+   expect(container.querySelectorAll("em")).toHaveLength(1);
+   expect(container.querySelector("a")).toBeNull();
+ });
  it("previews the current draft and preserves it when returning to write mode",()=>{
    renderWithRouter(<DraftMarkdownEditor/>);fireEvent.change(screen.getByRole("textbox"),{target:{value:"**Ready**"}});
    fireEvent.click(screen.getByRole("button",{name:"Preview"}));expect(screen.getByText("Ready").tagName).toBe("STRONG");

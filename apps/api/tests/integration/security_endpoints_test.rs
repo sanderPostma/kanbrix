@@ -1,5 +1,6 @@
 use super::support::{
     add_session, cleanup, fixture, test_pool, test_router, test_router_with_backup_admin,
+    ScratchStorage,
 };
 use axum::{
     body::Body,
@@ -8,8 +9,6 @@ use axum::{
 use serde_json::json;
 use tower::ServiceExt;
 use uuid::Uuid;
-
-static ATTACHMENT_STORAGE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn bearer_request(uri: String, token: &str) -> Request<Body> {
     Request::builder()
@@ -262,10 +261,7 @@ fn attachment_upload_request_with_type(
 
 #[tokio::test]
 async fn attachment_upload_download_and_validation_are_enforced() {
-    let _storage_lock = ATTACHMENT_STORAGE_LOCK.lock().await;
-    let storage_root = std::env::temp_dir().join(format!("kanbrix-attachments-{}", Uuid::new_v4()));
-    let previous_storage_root = std::env::var_os("STORAGE_LOCAL_PATH");
-    std::env::set_var("STORAGE_LOCAL_PATH", &storage_root);
+    let _storage = ScratchStorage::new().await;
 
     let pool = test_pool().await;
     let member = fixture(&pool, "Member").await;
@@ -421,20 +417,11 @@ async fn attachment_upload_download_and_validation_are_enforced() {
     assert_eq!(multiple_upload.status(), StatusCode::BAD_REQUEST);
 
     cleanup(&pool, &[member, viewer, outsider]).await;
-    let _ = tokio::fs::remove_dir_all(&storage_root).await;
-    if let Some(previous) = previous_storage_root {
-        std::env::set_var("STORAGE_LOCAL_PATH", previous);
-    } else {
-        std::env::remove_var("STORAGE_LOCAL_PATH");
-    }
 }
 
 #[tokio::test]
 async fn active_content_attachments_force_download_even_with_inline() {
-    let _storage_lock = ATTACHMENT_STORAGE_LOCK.lock().await;
-    let storage_root = std::env::temp_dir().join(format!("kanbrix-attachments-{}", Uuid::new_v4()));
-    let previous_storage_root = std::env::var_os("STORAGE_LOCAL_PATH");
-    std::env::set_var("STORAGE_LOCAL_PATH", &storage_root);
+    let _storage = ScratchStorage::new().await;
 
     let pool = test_pool().await;
     let member = fixture(&pool, "Member").await;
@@ -511,10 +498,4 @@ async fn active_content_attachments_force_download_even_with_inline() {
     }
 
     cleanup(&pool, &[member]).await;
-    let _ = tokio::fs::remove_dir_all(&storage_root).await;
-    if let Some(previous) = previous_storage_root {
-        std::env::set_var("STORAGE_LOCAL_PATH", previous);
-    } else {
-        std::env::remove_var("STORAGE_LOCAL_PATH");
-    }
 }

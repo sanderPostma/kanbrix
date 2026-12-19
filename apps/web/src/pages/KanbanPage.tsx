@@ -43,6 +43,7 @@ import {
   extractBoardFilterParams,
   extractUrlFilterParams,
   sortProjectBoards,
+  ACTIVE_SPRINT,
 } from "../lib/boardFilters";
 
 interface KanbanPageProps {
@@ -127,6 +128,10 @@ export function KanbanPage({ onIssueClick, onAddIssueToStatus, onIssueCreated }:
     queryFn: () => api.sprints.list(projectId!),
     enabled: !!projectId,
   });
+  const runningSprints = sprints.data?.filter(sprint => sprint.status === "active") ?? [];
+  const activeSprintLabel = runningSprints.length === 1
+    ? `Active sprint: ${runningSprints[0].name}`
+    : runningSprints.length > 1 ? `Active sprints (${runningSprints.length})` : "Active sprint";
   const slaSummaryQuery = useQuery({
     queryKey: ["project-sla-summary", projectId],
     queryFn: () => api.projects.sla.summary(projectId!),
@@ -267,6 +272,7 @@ export function KanbanPage({ onIssueClick, onAddIssueToStatus, onIssueCreated }:
     flagged: flaggedOnly ? true : undefined,
     label_id: labelFilter,
     label_ids: allActiveLabelIds.length > 0 ? allActiveLabelIds : undefined,
+    active_sprint: sprintId === ACTIVE_SPRINT || undefined,
     sprint_id: sprints.data?.some(sprint => sprint.id === sprintId) ? sprintId : undefined,
   };
   const [extraPages, setExtraPages] = useState<Record<string, number>>({});
@@ -970,15 +976,25 @@ export function KanbanPage({ onIssueClick, onAddIssueToStatus, onIssueCreated }:
         onFlaggedChange={() => updateFilter("flagged", flaggedOnly ? undefined : "true")}
         selectedLabels={allActiveLabelIds}
         onSelectedLabelsChange={handleSelectedLabelsChange}
-        hasMemberFilters={selectedAssignees.length > 0}
-        memberFilter={
+        hasQuickFilters={selectedAssignees.length > 0 || !!sprintId}
+        quickFilters={<>
           <MemberAvatarFilter
             selectedIds={selectedAssignees}
             includeUnassigned={includeUnassigned}
             onToggleMember={toggleAssignee}
             onToggleUnassigned={toggleUnassigned}
           />
-        }
+          {(!!sprintId || !!sprints.data?.length) && (
+            <SelectBox aria-label="Filter board by sprint" value={sprintId} data-filter-active={!!sprintId}
+              unavailableLabel={sprints.isPending ? "Loading sprints…" : "Sprint unavailable"}
+              onChange={event => updateFilter("sprint", event.target.value)}>
+              <option value="">All sprints</option>
+              <option value={ACTIVE_SPRINT}>{activeSprintLabel}</option>
+              {sprints.data?.map(sprint => <option key={sprint.id} value={sprint.id}>{sprint.name}</option>)}
+            </SelectBox>
+          )}
+          {sprints.isError && <button type="button" className="text-sm text-primary underline" onClick={() => void sprints.refetch()}>Retry sprints</button>}
+        </>}
         manageFiltersAction={
           <button
             type="button"
@@ -1003,15 +1019,8 @@ export function KanbanPage({ onIssueClick, onAddIssueToStatus, onIssueCreated }:
           setSaveFilterOpen(false);
           setParams(clearFilters(), { replace: true });
         }}
-        additionalActiveFilters={Number(Boolean(sprintId)) + Number(Boolean(releaseId)) + Number(Boolean(fieldId))}
+        additionalActiveFilters={Number(Boolean(releaseId)) + Number(Boolean(fieldId))}
         additionalFilters={<>
-          <SelectBox aria-label="Filter board by sprint" value={sprintId} data-filter-active={!!sprintId}
-            unavailableLabel={sprints.isPending ? "Loading sprints…" : "Sprint unavailable"}
-            onChange={event => updateFilter("sprint", event.target.value)}>
-            <option value="">All sprints</option>
-            {sprints.data?.map(sprint => <option key={sprint.id} value={sprint.id}>{sprint.name}</option>)}
-          </SelectBox>
-          {sprints.isError && <button type="button" className="text-sm text-primary underline" onClick={() => void sprints.refetch()}>Retry sprints</button>}
           <SelectBox aria-label="Filter board by release" value={releaseId} data-filter-active={!!releaseId}
             unavailableLabel={releases.isPending ? "Loading releases…" : "Release unavailable"}
             onChange={event => updateFilter("release", event.target.value)}>
