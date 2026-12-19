@@ -1,3 +1,5 @@
+#[path = "integration/attachments_commit_test.rs"]
+mod attachments_commit_test;
 #[path = "integration/attachments_test.rs"]
 mod attachments_test;
 #[path = "integration/issue_lock_order_test.rs"]

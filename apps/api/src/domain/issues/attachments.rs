@@ -1,4 +1,4 @@
-use crate::common::storage::{self, StorageError};
+use crate::common::storage::{self, Storage, StorageError};
 use crate::common::{auth::AuthenticatedUser, error::AppError, state::AppState};
 use crate::domain::workspaces::jira_content::lock_active_issue;
 use axum::{
@@ -10,6 +10,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+use std::time::Duration;
 use uuid::Uuid;
 
 pub const MAX_BYTES: usize = 100 * 1024 * 1024;
@@ -206,10 +207,7 @@ pub(crate) async fn store_attachment(
     let store = storage::from_env().map_err(storage_error)?;
     let key = id.to_string();
     let size = data.len() as i64;
-    if let Err(e) = store.put(&key, data).await {
-        let _ = store.delete(&key).await;
-        return Err(storage_error(e));
-    }
+    put_within(&*store, &key, data, PUT_LIMIT).await?;
     let result = insert_attachment(
         pool,
         workspace,
@@ -225,11 +223,118 @@ pub(crate) async fn store_attachment(
     .await;
     match result {
         Ok(row) => Ok(row),
-        Err(e) => {
-            let _ = store.delete(&key).await;
-            Err(e)
+        Err(e) => settle_failed_insert(pool, &*store, id, &key, e, REMOVE_LIMIT).await,
+    }
+}
+
+/// The insert failed. When nobody knows whether the row was committed, that is looked up (see
+/// `settle_unknown_commit`). Otherwise there is no row, and the bytes are removed.
+async fn settle_failed_insert(
+    pool: &PgPool,
+    store: &dyn Storage,
+    id: Uuid,
+    key: &str,
+    error: AppError,
+    remove_limit: Duration,
+) -> Result<Attachment, AppError> {
+    if commit_outcome_unknown(&error) {
+        return settle_unknown_commit(pool, id, key, error).await;
+    }
+    remove_bytes(store, key, remove_limit).await;
+    Err(error)
+}
+
+/// The longest the storage may take to write one file. Without a limit a storage that stops
+/// answering would hold the request, or the job of an import run, for ever.
+const PUT_LIMIT: Duration = Duration::from_secs(600);
+/// The longest the removal of bytes that no row points to is waited for.
+const REMOVE_LIMIT: Duration = Duration::from_secs(10);
+/// The longest the lookup after an unknown commit may take.
+const LOOKUP_LIMIT: Duration = Duration::from_secs(10);
+
+/// Removes bytes that no row points to, waiting at most `limit`. What cannot be removed stays in
+/// storage, and the log names its key.
+async fn remove_bytes(store: &dyn Storage, key: &str, limit: Duration) {
+    match tokio::time::timeout(limit, store.delete(key)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::error!("Bytes without an attachment stay in storage under {key}: {error}");
+        }
+        Err(_) => {
+            tracing::error!(
+                "Bytes without an attachment may stay in storage under {key}: removing them took \
+                 longer than {limit:?}"
+            );
         }
     }
+}
+
+/// Writes the bytes to storage, for at most `limit`. When that fails or takes longer, what was
+/// written is removed as far as the storage allows and the call fails: no row points to it yet.
+async fn put_within(
+    store: &dyn Storage,
+    key: &str,
+    data: bytes::Bytes,
+    limit: Duration,
+) -> Result<(), AppError> {
+    let error = match tokio::time::timeout(limit, store.put(key, data)).await {
+        Ok(Ok(())) => return Ok(()),
+        Ok(Err(error)) => error,
+        Err(_) => StorageError::Backend(format!(
+            "writing {key} took longer than {} seconds",
+            limit.as_secs()
+        )),
+    };
+    remove_bytes(store, key, REMOVE_LIMIT.min(limit)).await;
+    Err(storage_error(error))
+}
+
+/// Whether the database may have committed the row although the call failed: the connection broke
+/// (or the answer never arrived) after the commit was sent. An error the database itself answers
+/// with, and a pool that gave no connection at all, are definite: nothing was committed.
+pub(crate) fn commit_outcome_unknown(error: &AppError) -> bool {
+    matches!(
+        error,
+        AppError::DatabaseError(
+            sqlx::Error::Io(_)
+                | sqlx::Error::Tls(_)
+                | sqlx::Error::Protocol(_)
+                | sqlx::Error::WorkerCrashed
+        )
+    )
+}
+
+/// The insert or its commit failed in a way that does not say whether the row was committed. The
+/// row is looked up by the id generated for it, on a connection of its own: found, the call
+/// succeeded. Otherwise the call fails with the original error, which callers treat as a passing
+/// one, and the bytes stay: a commit that is still on its way to the database takes effect after
+/// the lookup, so a row that is not there proves nothing. Bytes that no row ever points to are the
+/// price of that; the log names their key.
+async fn settle_unknown_commit(
+    pool: &PgPool,
+    id: Uuid,
+    key: &str,
+    error: AppError,
+) -> Result<Attachment, AppError> {
+    let looked_up = tokio::time::timeout(LOOKUP_LIMIT, async {
+        let mut conn = pool.acquire().await?;
+        sqlx::query_as::<_, Attachment>(
+            "SELECT id, filename, size, content_type FROM attachments WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await
+    })
+    .await;
+    if let Ok(Ok(Some(row))) = looked_up {
+        tracing::warn!("The answer of a commit was lost, but attachment {id} is stored");
+        return Ok(row);
+    }
+    tracing::error!(
+        "Nobody knows whether attachment {id} was committed, so its bytes stay in storage under \
+         the key {key}: {error:?}"
+    );
+    Err(error)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -368,7 +473,81 @@ pub async fn download(
 
 #[cfg(test)]
 mod tests {
-    use super::{allows_inline, is_active_content};
+    use super::{
+        allows_inline, commit_outcome_unknown, is_active_content, put_within, settle_failed_insert,
+    };
+    use crate::common::error::AppError;
+    use crate::common::storage::{ObjectStream, Storage, StorageError, StorageResult};
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    /// A storage that never finishes a write and notes what is deleted.
+    #[derive(Default)]
+    struct Stalled {
+        deleted: Mutex<Vec<String>>,
+        /// A removal never ends either.
+        deaf: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Storage for Stalled {
+        async fn put(&self, _: &str, _: bytes::Bytes) -> StorageResult<()> {
+            std::future::pending().await
+        }
+        async fn get_stream(&self, _: &str) -> StorageResult<ObjectStream> {
+            Err(StorageError::NotFound)
+        }
+        async fn delete(&self, key: &str) -> StorageResult<()> {
+            self.deleted.lock().unwrap().push(key.into());
+            if self.deaf {
+                std::future::pending().await
+            }
+            Ok(())
+        }
+        fn local_path(&self, _: &str) -> Option<PathBuf> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_that_never_ends_fails_after_the_limit_and_its_bytes_are_removed() {
+        for deaf in [false, true] {
+            let store = Stalled {
+                deaf,
+                ..Stalled::default()
+            };
+            let limit = Duration::from_millis(20);
+            let put = put_within(&store, "key-1", bytes::Bytes::from_static(b"x"), limit);
+            let ended = tokio::time::timeout(Duration::from_secs(5), put)
+                .await
+                .expect("the write was not given up");
+            assert!(matches!(ended, Err(AppError::Internal(_))), "{ended:?}");
+            assert_eq!(*store.deleted.lock().unwrap(), ["key-1"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn after_a_refused_insert_a_removal_that_never_ends_is_given_up() {
+        let pool = sqlx::PgPool::connect_lazy("postgres://localhost/unused").unwrap();
+        for deaf in [false, true] {
+            let store = Stalled {
+                deaf,
+                ..Stalled::default()
+            };
+            let refused = AppError::NotFound("Issue not found".into());
+            let (id, limit) = (uuid::Uuid::new_v4(), Duration::from_millis(20));
+            let settled = settle_failed_insert(&pool, &store, id, "key-1", refused, limit);
+            let ended = tokio::time::timeout(Duration::from_secs(5), settled)
+                .await
+                .expect("the removal was not given up");
+            assert!(
+                matches!(ended, Err(AppError::NotFound(_))),
+                "the caller is told why the insert failed"
+            );
+            assert_eq!(*store.deleted.lock().unwrap(), ["key-1"]);
+        }
+    }
 
     #[test]
     fn active_content_types_are_detected() {
@@ -391,5 +570,27 @@ mod tests {
         assert!(!allows_inline("image/svg+xml"));
         assert!(allows_inline("image/png"));
         assert!(allows_inline("application/pdf"));
+    }
+
+    #[test]
+    fn only_a_broken_connection_leaves_the_outcome_of_a_commit_unknown() {
+        let broken = |error: sqlx::Error| AppError::DatabaseError(error);
+        for unknown in [
+            sqlx::Error::Io(std::io::ErrorKind::ConnectionReset.into()),
+            sqlx::Error::Protocol("unexpected end of stream".into()),
+            sqlx::Error::WorkerCrashed,
+        ] {
+            assert!(commit_outcome_unknown(&broken(unknown)));
+        }
+        // The database answered, or never gave a connection: nothing was committed.
+        for definite in [
+            sqlx::Error::PoolTimedOut,
+            sqlx::Error::PoolClosed,
+            sqlx::Error::RowNotFound,
+        ] {
+            assert!(!commit_outcome_unknown(&broken(definite)));
+        }
+        assert!(!commit_outcome_unknown(&AppError::NotFound("x".into())));
+        assert!(!commit_outcome_unknown(&AppError::Internal("x".into())));
     }
 }
