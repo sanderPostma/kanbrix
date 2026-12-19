@@ -59,6 +59,10 @@ pub struct StepLimits {
     pub jobs_per_run: u32,
     /// How a long comment thread is read, and how patiently.
     pub thread_read: ReadLimits,
+    /// Most downloads of files in progress for one run.
+    pub file_jobs_per_run: u32,
+    /// Most files settled together without a download.
+    pub file_batch: usize,
 }
 
 impl Default for StepLimits {
@@ -83,6 +87,8 @@ impl Default for StepLimits {
                 request_timeout: Some(Duration::from_secs(30)),
                 ..ReadLimits::default()
             },
+            file_jobs_per_run: 4,
+            file_batch: 200,
         }
     }
 }
@@ -155,6 +161,8 @@ pub(super) struct Step<'a> {
     pub(super) sprints_failed: bool,
     /// A unit failed because a thread could not be written, or its job ended abnormally.
     pub(super) comments_failed: bool,
+    /// A unit failed because a file could not be stored or linked, or its job ended abnormally.
+    pub(super) files_failed: bool,
     pub(super) phase: Option<&'static str>,
     /// A thread or a file was settled in this step: the endpoints of the comments and of the
     /// downloads work, whatever the issues did earlier in the step.
@@ -185,6 +193,7 @@ impl<'a> Step<'a> {
             database_failed: false,
             sprints_failed: false,
             comments_failed: false,
+            files_failed: false,
             phase: None,
             content_worked: false,
         }
@@ -278,6 +287,8 @@ pub async fn run_step(
             AppError::Internal("The sprints of the import could not be written".into())
         } else if step.comments_failed {
             AppError::Internal("The comments of the import could not be written".into())
+        } else if step.files_failed {
+            AppError::Internal("The files of the import could not be written".into())
         } else if step.database_failed {
             AppError::Internal("The issues of the import could not be written".into())
         } else {
@@ -486,7 +497,10 @@ impl Step<'_> {
         let single = used == 1;
         let mut fault = classify(&error);
         if single && matches!(fault, Fault::Failure) {
-            match self.prove_jira_works(phase, run, project_id, claim).await? {
+            match self
+                .prove_jira_works(Held::Row(phase), run, project_id, claim)
+                .await?
+            {
                 Proof::Reads if phase.reads_prove => {
                     store::release_claim(self.pool, phase, self.run_id, claim, Charge::Now).await?;
                     return Ok(Unit::Again);
@@ -527,8 +541,17 @@ impl Step<'_> {
     }
 }
 
+/// What a probe checks before it sends a request: that the work it is for is still its own.
+#[derive(Clone, Copy)]
+pub(super) enum Held {
+    /// An open row of an issue phase that carries the claim.
+    Row(Phase),
+    /// A file that carries the claim.
+    File,
+}
+
 /// What the probe after a failed read of one issue showed.
-enum Proof {
+pub(super) enum Proof {
     /// An issue scanned before can be read: reading works, this issue is the problem.
     Reads,
     /// Only the project call works: Jira is up, but reading may be broken for all.
@@ -541,13 +564,28 @@ enum Proof {
 }
 
 impl Step<'_> {
+    /// How much of an issue a probe for this work reads.
+    fn probe_detail(held: Held) -> Detail {
+        match held {
+            Held::Row(phase) => phase.probe,
+            Held::File => Detail::Scan,
+        }
+    }
+
+    async fn still_ours(&self, held: Held, claim: Uuid) -> Result<bool, AppError> {
+        match held {
+            Held::Row(phase) => store::claim_is_ours(self.pool, phase, self.run_id, claim).await,
+            Held::File => super::files::claim_is_ours(self.pool, self.run_id, claim).await,
+        }
+    }
+
     /// Reads an issue of this run that was scanned before, picked at random, with the fields the
     /// phase reads, and throws the answer away; without one, or when it proves nothing (the issue
     /// is gone or retriable), asks for the project. Within the step's deadline. Right before each
     /// request the run must still be in the phase and the claim still be this lane's.
-    async fn prove_jira_works(
+    pub(super) async fn prove_jira_works(
         &self,
-        phase: Phase,
+        held: Held,
         run: &store::StepState,
         project_id: &str,
         claim: Uuid,
@@ -556,10 +594,10 @@ impl Step<'_> {
         // right before each request, not before the lookup.
         let reference = store::scanned_reference(self.pool, self.run_id, claim).await?;
         if let Some(reference) = reference {
-            if !store::claim_is_ours(self.pool, phase, self.run_id, claim).await? {
+            if !self.still_ours(held, claim).await? {
                 return Ok(Proof::NotOurs);
             }
-            let detail = phase.probe;
+            let detail = Self::probe_detail(held);
             // Only the scan asks for the sprints.
             let sprint_field = run
                 .sprint_field
@@ -579,7 +617,7 @@ impl Step<'_> {
                 Err(error) => return Ok(Proof::Refused(classify(&error))),
             }
         }
-        if !store::claim_is_ours(self.pool, phase, self.run_id, claim).await? {
+        if !self.still_ours(held, claim).await? {
             return Ok(Proof::NotOurs);
         }
         Ok(match self.jira_call(self.jira.project(project_id)).await {

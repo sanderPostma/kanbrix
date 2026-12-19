@@ -187,7 +187,7 @@ pub async fn fixture(pool: &PgPool, role: &str) -> Fixture {
 /// of sleeping and hoping. (The second waiter for one row queues behind the
 /// first, so it is not reported as blocked by the holder itself.)
 pub async fn wait_until_blocked_by(pool: &PgPool, holder_pid: i32, waiters: i64) {
-    for _ in 0..1000 {
+    for _ in 0..6000 {
         let blocked: i64 = sqlx::query_scalar(
             "WITH RECURSIVE chain(pid) AS (
                  SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))

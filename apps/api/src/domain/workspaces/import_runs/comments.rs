@@ -29,7 +29,8 @@
 //! - the database: a deadlock, a lost connection or a timeout is tried again without a charge, and
 //!   any other error is counted and fails the thread on the third time.
 //!
-//! A failed thread never changes the outcome of the issue and never keeps the run open.
+//! A failed thread never changes the outcome of the issue and never keeps the run open. The files
+//! of the issues follow when no thread is left (`files.rs`).
 
 use super::jobs::{self, JobEnd, Waited};
 use super::scan::{Step, StepLimits, Unit};
@@ -215,7 +216,8 @@ impl Step<'_> {
                 .await?;
                 if waiting == 0 {
                     store::finish_run(self.pool, self.run_id).await?;
-                    return Ok(None);
+                    // The files come after the threads.
+                    return self.import_file(run).await;
                 }
                 return Ok(Some(if held > 0 { Unit::Busy } else { Unit::Again }));
             }

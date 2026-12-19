@@ -6,6 +6,7 @@
 //! derives `Debug`.
 
 mod comments;
+mod files;
 pub mod issues;
 mod jobs;
 pub mod scan;
@@ -21,7 +22,7 @@ use crate::domain::workspaces::import_people::{self, MatchKind};
 use crate::domain::workspaces::jira_content::{
     require_integration_admin, JiraAuth, JiraFetchError,
 };
-use crate::domain::workspaces::jira_source::{is_numeric_id, JiraApi, JiraSource};
+use crate::domain::workspaces::jira_source::{is_numeric_id, DownloadClient, JiraApi, JiraSource};
 use crate::domain::workspaces::sync::{approved_jira_url, jira_base, pinned_jira_client};
 use axum::{
     extract::{Path, Query, State},
@@ -324,7 +325,9 @@ pub async fn step(
             .filter(|email| !email.is_empty())
             .map(str::to_string),
         token.to_string(),
-    );
+    )
+    // The client for the files is made when the first one is downloaded, once for this step.
+    .with_downloads(DownloadClient::pinned(url.clone()));
     Ok(Json(
         run_step(&state, run_id, user.id, &source, &StepLimits::default()).await?,
     ))

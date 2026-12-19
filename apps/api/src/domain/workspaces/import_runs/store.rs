@@ -609,10 +609,13 @@ pub async fn run_json(pool: &PgPool, runs: &[ImportRun]) -> Result<Vec<Value>, A
                 },
                 "files": {
                     "pending": file("pending"),
+                    // A file that the issue had already, from an earlier import, counts as copied:
+                    // it is on the issue, and its placeholders are linked.
                     "copied": file("done"),
                     "failed": file("failed"),
                     // The issues that have a failed file, not the files.
                     "failed_issues": failed_issues.get(&run.id).copied().unwrap_or(0),
+                    "left_out": file("left_out"),
                 },
                 // The status of Jira and the column it goes to, once the import has started.
                 "mapping": run.project_id.and(run.status_ids.clone()),
@@ -1041,6 +1044,49 @@ pub(crate) async fn lock_claimed_issues(
     .fetch_all(&mut **tx)
     .await?;
     Ok(ours.len() == claimed.len())
+}
+
+/// What a write of the files of one issue must still be true of at the moment it is committed:
+/// the run is importing, and the file rows of the issue that the writer claimed are still its
+/// own. `begin` is the transaction of such a write: it takes the run `FOR SHARE` (so `cancel`,
+/// which needs it `FOR UPDATE`, answers before the write begins or after it has committed, never
+/// in between), then the claimed rows `FOR UPDATE` in the order of the files, and only then the
+/// project and the issue, as every write of a run does.
+#[derive(Clone, Copy, Debug)]
+pub struct FileGuard {
+    pub run_id: Uuid,
+    pub claim: Uuid,
+    /// The issue the files belong to, by the `seq` of its row.
+    pub seq: i32,
+}
+
+impl FileGuard {
+    /// The transaction, or `ImportStopped` when the run is not importing or no file of the issue
+    /// carries the claim any more (it ran out and another lane took the file, or `cancel` cleared
+    /// it). Nothing was written then.
+    pub async fn begin(
+        &self,
+        pool: &PgPool,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, AppError> {
+        let mut tx = pool.begin().await?;
+        if !share_run(&mut tx, Phase::ISSUES, self.run_id).await? {
+            return Err(AppError::ImportStopped);
+        }
+        let held: Vec<String> = sqlx::query_scalar(
+            "SELECT source_file_id FROM import_run_files
+             WHERE run_id = $1 AND claim = $2 AND seq = $3 AND state = 'pending'
+             ORDER BY source_file_id FOR UPDATE",
+        )
+        .bind(self.run_id)
+        .bind(self.claim)
+        .bind(self.seq)
+        .fetch_all(&mut *tx)
+        .await?;
+        if held.is_empty() {
+            return Err(AppError::ImportStopped);
+        }
+        Ok(tx)
+    }
 }
 
 async fn take_rows(
