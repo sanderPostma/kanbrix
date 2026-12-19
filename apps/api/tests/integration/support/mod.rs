@@ -9,6 +9,10 @@ use sqlx::{postgres::PgPoolOptions, PgPool};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+/// Tests that point `STORAGE_LOCAL_PATH` at a scratch directory hold this lock
+/// (through `ScratchStorage`), because the variable is process-wide.
+static ATTACHMENT_STORAGE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub struct Fixture {
     pub user_id: Uuid,
     pub token: String,
@@ -170,6 +174,33 @@ pub async fn fixture(pool: &PgPool, role: &str) -> Fixture {
     }
 }
 
+/// Waits until at least `waiters` other sessions are blocked, directly or behind
+/// another waiter, by the session with backend pid `holder_pid`, as PostgreSQL
+/// itself reports it, so a test can act at the moment a lock is contended instead
+/// of sleeping and hoping. (The second waiter for one row queues behind the
+/// first, so it is not reported as blocked by the holder itself.)
+pub async fn wait_until_blocked_by(pool: &PgPool, holder_pid: i32, waiters: i64) {
+    for _ in 0..1000 {
+        let blocked: i64 = sqlx::query_scalar(
+            "WITH RECURSIVE chain(pid) AS (
+                 SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))
+                 UNION
+                 SELECT a.pid FROM pg_stat_activity a JOIN chain c ON c.pid = ANY(pg_blocking_pids(a.pid))
+             )
+             SELECT count(*) FROM chain",
+        )
+        .bind(holder_pid)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if blocked >= waiters {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("{waiters} sessions never became blocked by backend {holder_pid}");
+}
+
 pub async fn add_session(pool: &PgPool, user_id: Uuid, token: &str) {
     sqlx::query("INSERT INTO sessions(user_id,token_hash,expires_at) VALUES($1,$2,$3)")
         .bind(user_id)
@@ -192,5 +223,117 @@ pub async fn cleanup(pool: &PgPool, fixtures: &[Fixture]) {
             .execute(pool)
             .await
             .unwrap();
+    }
+}
+
+/// Approves Jira sites (origins) for the fixture's workspace.
+pub async fn approve_sites(pool: &PgPool, fx: &Fixture, sites: &[&str]) {
+    let sites: Vec<String> = sites.iter().map(|site| site.to_string()).collect();
+    sqlx::query(
+        "INSERT INTO integration_settings (workspace_id, jira_allowed_origins) VALUES ($1, $2)",
+    )
+    .bind(fx.workspace_id)
+    .bind(&sites)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+pub async fn mark_imported(pool: &PgPool, fx: &Fixture, key: Option<&str>, source: Option<&str>) {
+    sqlx::query("UPDATE issues SET external_id = $2, external_source = $3 WHERE id = $1")
+        .bind(fx.issue_id)
+        .bind(key)
+        .bind(source)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// Fails unless `backend` (the value of `STORAGE_BACKEND`) selects local storage.
+pub fn require_local_storage(backend: Option<&str>) -> Result<(), String> {
+    match backend.map(str::trim) {
+        None | Some("") => Ok(()),
+        Some(name) if name.eq_ignore_ascii_case("local") => Ok(()),
+        Some(name) => Err(format!(
+            "STORAGE_BACKEND={name}: tests that store files only run against local storage, \
+             so they never write to a real bucket"
+        )),
+    }
+}
+
+/// Points attachment storage at a scratch directory for the duration of a test,
+/// and removes it afterwards. Tests that store files use this and nothing else.
+/// It panics first, before anything is written, when `STORAGE_BACKEND` selects
+/// anything but local storage.
+pub struct ScratchStorage {
+    root: std::path::PathBuf,
+    previous: Option<std::ffi::OsString>,
+    _guard: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl ScratchStorage {
+    pub async fn new() -> Self {
+        if let Err(message) =
+            require_local_storage(std::env::var("STORAGE_BACKEND").ok().as_deref())
+        {
+            panic!("{message}");
+        }
+        let guard = ATTACHMENT_STORAGE_LOCK.lock().await;
+        let root = std::env::temp_dir().join(format!("kanbrix-attachments-{}", Uuid::new_v4()));
+        let previous = std::env::var_os("STORAGE_LOCAL_PATH");
+        std::env::set_var("STORAGE_LOCAL_PATH", &root);
+        Self {
+            root,
+            previous,
+            _guard: guard,
+        }
+    }
+}
+
+impl ScratchStorage {
+    /// How many files the scratch storage holds right now.
+    pub fn file_count(&self) -> usize {
+        fn count(dir: &std::path::Path) -> usize {
+            std::fs::read_dir(dir)
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .map(|entry| match entry.path() {
+                            path if path.is_dir() => count(&path),
+                            _ => 1,
+                        })
+                        .sum()
+                })
+                .unwrap_or(0)
+        }
+        count(&self.root)
+    }
+}
+
+impl Drop for ScratchStorage {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+        match self.previous.take() {
+            Some(previous) => std::env::set_var("STORAGE_LOCAL_PATH", previous),
+            None => std::env::remove_var("STORAGE_LOCAL_PATH"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::require_local_storage;
+
+    #[test]
+    fn only_local_storage_is_accepted_for_tests_that_write_files() {
+        assert_eq!(require_local_storage(None), Ok(()));
+        assert_eq!(require_local_storage(Some("")), Ok(()));
+        assert_eq!(require_local_storage(Some("local")), Ok(()));
+        assert_eq!(require_local_storage(Some(" Local ")), Ok(()));
+        for remote in ["s3", "S3", "gcs", "azure", "something-else"] {
+            let message = require_local_storage(Some(remote)).unwrap_err();
+            assert!(message.contains("STORAGE_BACKEND"), "{message}");
+            assert!(message.contains(remote), "{message}");
+        }
     }
 }

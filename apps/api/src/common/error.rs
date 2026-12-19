@@ -50,6 +50,11 @@ pub enum AppError {
 
     #[error("Password hashing error")]
     PasswordHashError(String),
+
+    #[error("Rate limited")]
+    /// `retry_after_secs` is `None` when the upstream sent no `Retry-After`; the
+    /// response then carries no header so the client picks its own backoff.
+    RateLimited { retry_after_secs: Option<u64> },
 }
 
 impl IntoResponse for AppError {
@@ -123,6 +128,22 @@ impl IntoResponse for AppError {
                     "INTERNAL_ERROR",
                     "An unexpected error occurred".to_string(),
                 )
+            }
+            AppError::RateLimited { retry_after_secs } => {
+                let body = Json(ErrorResponse {
+                    error: ErrorDetails {
+                        code: "RATE_LIMITED".to_string(),
+                        message: "The upstream service is rate limiting requests".to_string(),
+                        details: None,
+                    },
+                });
+                let mut response = (StatusCode::TOO_MANY_REQUESTS, body).into_response();
+                if let Some(secs) = retry_after_secs {
+                    response
+                        .headers_mut()
+                        .insert(axum::http::header::RETRY_AFTER, (*secs).into());
+                }
+                return response;
             }
         };
 
