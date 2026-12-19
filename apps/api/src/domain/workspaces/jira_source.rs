@@ -12,6 +12,7 @@
 //! Requests, status errors, the size limit and the test for a restricted comment
 //! are the ones `jira_content` gives the comment and attachment readers.
 
+use crate::common::error::AppError;
 use crate::domain::workspaces::import_people::{self, SourcePerson};
 use crate::domain::workspaces::jira_attachments;
 use crate::domain::workspaces::jira_content::{
@@ -25,6 +26,9 @@ use crate::domain::workspaces::sync::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Longest answer Kanbrix reads from Jira.
@@ -71,6 +75,56 @@ pub struct JiraProject {
     pub estimated_total: Option<i32>,
 }
 
+type MakeClient = dyn Fn() -> Pin<Box<dyn Future<Output = Result<reqwest::Client, AppError>> + Send>>
+    + Send
+    + Sync;
+
+/// The client that downloads files. It has the limits of a large download, and it is made when
+/// the first file is to be downloaded, once, however many steps and jobs share it: a step that
+/// copies no file never resolves the address of Jira for it.
+#[derive(Clone)]
+pub struct DownloadClient {
+    made: Arc<tokio::sync::OnceCell<reqwest::Client>>,
+    make: Arc<MakeClient>,
+}
+
+impl DownloadClient {
+    /// A client that exists already.
+    pub fn ready(client: reqwest::Client) -> Self {
+        Self::lazy(move || {
+            let client = client.clone();
+            async move { Ok(client) }
+        })
+    }
+
+    /// A client that `make` builds when it is first needed.
+    pub fn lazy<F, Fut>(make: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<reqwest::Client, AppError>> + Send + 'static,
+    {
+        Self {
+            made: Arc::new(tokio::sync::OnceCell::new()),
+            make: Arc::new(move || Box::pin(make())),
+        }
+    }
+
+    /// The client of the file downloads of an approved site, pinned to a public address as the
+    /// request that copies the files of one issue pins it.
+    pub fn pinned(url: reqwest::Url) -> Self {
+        Self::lazy(move || {
+            let url = url.clone();
+            async move { crate::domain::workspaces::sync::pinned_jira_download_client(&url).await }
+        })
+    }
+
+    /// The client, made now if nobody needed it before. A client that could not be made (the
+    /// address does not resolve to a public one) is tried again next time.
+    pub async fn get(&self) -> Result<reqwest::Client, AppError> {
+        self.made.get_or_try_init(|| (self.make)()).await.cloned()
+    }
+}
+
 /// A client for one Jira site and one login. The token and the email exist only
 /// here and in the requests; `Debug` hides both. A background job owns a copy: the login
 /// lives in the memory of the task and nowhere else.
@@ -84,6 +138,8 @@ pub struct JiraSource {
     pub token: String,
     /// Time limit of each request; 25 seconds unless a test shortens it.
     pub request_limit: Duration,
+    /// The client for downloading files. Without one, files are downloaded with `client`.
+    pub downloads: Option<DownloadClient>,
 }
 
 impl std::fmt::Debug for JiraSource {
@@ -358,7 +414,33 @@ impl JiraSource {
             email,
             token,
             request_limit: REQUEST_LIMIT,
+            downloads: None,
         }
+    }
+
+    /// The client that downloads files: the one given, made once, or else the client of the source.
+    pub async fn download_client(&self) -> Result<reqwest::Client, AppError> {
+        match &self.downloads {
+            Some(downloads) => downloads.get().await,
+            None => Ok(self.client.clone()),
+        }
+    }
+
+    /// Downloads one file with `client` (from `download_client`), as the request that copies the
+    /// files of one issue does: no more than `max_bytes`, no redirect.
+    pub async fn download(
+        &self,
+        client: &reqwest::Client,
+        id: &str,
+        max_bytes: usize,
+    ) -> Result<(bytes::Bytes, Option<String>), JiraFetchError> {
+        jira_attachments::download_attachment(client, &self.base, &self.auth(), id, max_bytes).await
+    }
+
+    /// The same source, with the client that downloads files.
+    pub fn with_downloads(mut self, downloads: DownloadClient) -> Self {
+        self.downloads = Some(downloads);
+        self
     }
 
     fn auth(&self) -> JiraAuth<'_> {
@@ -892,6 +974,47 @@ fn fetched_issue(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn the_download_client_is_made_when_first_asked_for_and_then_shared() {
+        let made = Arc::new(AtomicUsize::new(0));
+        let counted = made.clone();
+        let downloads = DownloadClient::lazy(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            async { Ok(reqwest::Client::new()) }
+        });
+        let shared = downloads.clone();
+        assert_eq!(
+            made.load(Ordering::SeqCst),
+            0,
+            "nothing is made before it is needed"
+        );
+        downloads.get().await.unwrap();
+        downloads.get().await.unwrap();
+        shared.get().await.unwrap();
+        assert_eq!(made.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_download_client_that_could_not_be_made_is_tried_again_next_time() {
+        let tries = Arc::new(AtomicUsize::new(0));
+        let counted = tries.clone();
+        let downloads = DownloadClient::lazy(move || {
+            let attempt = counted.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if attempt == 0 {
+                    Err(AppError::BadRequest("the address did not resolve".into()))
+                } else {
+                    Ok(reqwest::Client::new())
+                }
+            }
+        });
+        assert!(downloads.get().await.is_err());
+        assert!(downloads.get().await.is_ok());
+        assert_eq!(tries.load(Ordering::SeqCst), 2);
+    }
+
     use super::*;
 
     fn comment(id: &str, account: &str, extra: Value) -> Value {

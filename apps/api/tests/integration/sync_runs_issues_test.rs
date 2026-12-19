@@ -7,7 +7,7 @@
 use super::support::{
     cleanup, fixture, json_request,
     mock_jira::{comment_total, issue_id, LabelRule, MockJira, EMAIL, TOKEN},
-    test_router, wait_until_blocked_by, Fixture,
+    test_router, wait_until_blocked_by, Fixture, ScratchStorage,
 };
 use super::sync_runs_start_test::{destination, Dest};
 use super::sync_runs_step_test::{
@@ -587,7 +587,7 @@ impl Holder {
 
 /// Waits until `waiters` sessions are blocked by `holder_pid`, and fails when `answered` ends
 /// first: a call that must wait for the transaction that is under way did not wait.
-async fn blocked_while_pending<T>(
+pub(super) async fn blocked_while_pending<T>(
     pool: &PgPool,
     holder_pid: i32,
     waiters: i64,
@@ -618,7 +618,7 @@ async fn blocked_while_pending<T>(
     panic!("{waiters} sessions never became blocked by backend {holder_pid}");
 }
 
-fn cancel_in_background(world: &World) -> tokio::task::JoinHandle<Result<(), AppError>> {
+pub(super) fn cancel_in_background(world: &World) -> tokio::task::JoinHandle<Result<(), AppError>> {
     let (pool, ws, run) = (world.pool.clone(), world.fx.workspace_id, world.run);
     tokio::spawn(async move { store::cancel_run(&pool, ws, run).await.map(|_| ()) })
 }
@@ -832,9 +832,27 @@ async fn open_threads_files_or_sprints_keep_the_run_importing_and_the_step_answe
     assert_eq!(world.settle().await.status, "finished");
     world.finish().await;
 
-    // Open files keep a run open, and so do sprints that are still to be done.
+    // A file that is being downloaded keeps a run open.
+    let _storage = ScratchStorage::new().await;
     let world = World::started(5, true).await;
-    assert_eq!(world.settle().await.status, "importing");
+    let held = world.mock.hold("GET /rest/api/3/attachment/content/{id}");
+    let short = StepLimits {
+        total: Duration::from_secs(2),
+        ..limits()
+    };
+    let busy = run_step(
+        &world.state,
+        world.run,
+        world.fx.user_id,
+        &world.source(),
+        &short,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (busy.status.as_str(), busy.wait_reason),
+        ("importing", Some("busy"))
+    );
     let files: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM import_run_files WHERE run_id = $1 AND state = 'pending'",
     )
@@ -843,6 +861,15 @@ async fn open_threads_files_or_sprints_keep_the_run_importing_and_the_step_answe
     .await
     .unwrap();
     assert!(files > 0);
+    held.release();
+    assert_eq!(world.settle().await.status, "finished");
+    world.finish().await;
+
+    // Open files keep a run open without a download too, and so do sprints that are still to be
+    // done.
+    let world = World::started(5, true).await;
+    settle_without_downloads(&world).await;
+    assert_eq!(world.run_status().await, "importing");
     sqlx::query("UPDATE import_run_files SET state = 'done' WHERE run_id = $1")
         .bind(world.run)
         .execute(&world.pool)
@@ -855,10 +882,6 @@ async fn open_threads_files_or_sprints_keep_the_run_importing_and_the_step_answe
         .unwrap();
     // A step does the sprints now. While that is held up the run stays open; after it, it ends.
     let holder = Holder::project(&world.pool, world.dest.id).await;
-    let short = StepLimits {
-        total: Duration::from_secs(2),
-        ..limits()
-    };
     let held_up = run_step(
         &world.state,
         world.run,
@@ -1692,12 +1715,13 @@ async fn every_outcome_adds_up_to_the_listed_ids() {
 
 #[tokio::test]
 async fn the_files_of_created_and_updated_issues_are_recorded_in_jiras_order_once() {
+    let _storage = ScratchStorage::new().await;
     let world = World::ready(14).await;
     // Issue 12 has two files called image.png, issue 7 one called spec.pdf.
     world.existing(12, Some("KEY-12"), "Backlog").await;
     world.start(true).await;
     world.mock.set(|s| s.deleted = [1].into_iter().collect());
-    world.settle().await;
+    settle_without_downloads(&world).await;
     let rows = world.rows().await;
     assert_eq!(rows[&12].state, "updated");
     assert_eq!(rows[&1].state, "skipped");
@@ -1756,6 +1780,38 @@ async fn the_files_of_created_and_updated_issues_are_recorded_in_jiras_order_onc
     );
     assert_eq!(world.rows().await[&12].state, "updated");
     world.finish().await;
+}
+
+/// Steps until the issues are in and every file was looked at, and starts no download: the files
+/// are as the issue phase recorded them.
+async fn settle_without_downloads(world: &World) {
+    let limits = StepLimits {
+        file_jobs_per_run: 0,
+        ..limits()
+    };
+    for _ in 0..200 {
+        run_step(
+            &world.state,
+            world.run,
+            world.fx.user_id,
+            &world.source(),
+            &limits,
+        )
+        .await
+        .unwrap();
+        let open: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM import_run_issues WHERE run_id = $1 AND state = 'pending')
+                  + (SELECT count(*) FROM import_run_files WHERE run_id = $1 AND NOT checked)",
+        )
+        .bind(world.run)
+        .fetch_one(&world.pool)
+        .await
+        .unwrap();
+        if open == 0 {
+            return;
+        }
+    }
+    panic!("the issues were never imported");
 }
 
 // ---- lanes, claims, cancel ----------------------------------------------------------------------
@@ -2012,9 +2068,21 @@ async fn cancel_stops_further_writes() {
 
 #[tokio::test]
 async fn cancel_forgets_the_files_of_restricted_comments_with_the_people() {
-    // Files are still to be copied, so the run is open when it is cancelled.
+    // Files are still to be copied, so the run is open when it is cancelled: the first download
+    // is held.
+    let _storage = ScratchStorage::new().await;
     let world = World::started(8, true).await;
-    world.settle().await;
+    let held = world.mock.hold("GET /rest/api/3/attachment/content/{id}");
+    let lane = tokio::spawn({
+        let (state, source, user, run) = (
+            world.state.clone(),
+            world.source(),
+            world.fx.user_id,
+            world.run,
+        );
+        async move { run_step(&state, run, user, &source, &limits()).await }
+    });
+    held.arrived().await;
     let before = world.rows().await;
     assert!(before.values().any(|row| row.comment_files.is_some()));
     assert!(super::sync_runs_step_test::people_count(&world.pool, world.run).await > 0);
@@ -2032,6 +2100,8 @@ async fn cancel_forgets_the_files_of_restricted_comments_with_the_people() {
     );
     // What was imported stays.
     assert_eq!(world.issue_count().await, 8);
+    held.release();
+    lane.await.unwrap().unwrap();
     world.finish().await;
 }
 
@@ -2404,6 +2474,7 @@ async fn the_user_who_calls_the_step_imports_when_the_user_who_started_the_run_i
 
 #[tokio::test]
 async fn run_responses_never_contain_descriptions_or_comments() {
+    let _storage = ScratchStorage::new().await;
     let world = World::started(18, true).await;
     world.settle().await;
     let app = app_of(&world);
@@ -2431,6 +2502,7 @@ async fn run_responses_never_contain_descriptions_or_comments() {
 
 #[tokio::test]
 async fn no_table_contains_the_token_or_the_login_email_after_an_import() {
+    let _storage = ScratchStorage::new().await;
     let world = World::started(30, true).await;
     world.mock.set(|s| s.deleted = [4].into_iter().collect());
     world.settle().await;

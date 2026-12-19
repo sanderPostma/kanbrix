@@ -789,6 +789,7 @@ async fn run_json_has_every_field_of_a_run() {
         ("b", "pending"),
         ("c", "done"),
         ("d", "failed"),
+        ("e", "left_out"),
     ] {
         add_file(&pool, run, 2, id, state).await;
     }
@@ -845,7 +846,7 @@ async fn run_json_has_every_field_of_a_run() {
     );
     assert_eq!(
         json["files"],
-        json!({"pending": 2, "copied": 1, "failed": 1, "failed_issues": 1})
+        json!({"pending": 2, "copied": 1, "failed": 1, "failed_issues": 1, "left_out": 1})
     );
     assert_eq!(
         json["statuses"],
@@ -913,7 +914,7 @@ async fn a_new_run_has_empty_values_for_the_later_phases() {
     );
     assert_eq!(
         json["files"],
-        json!({"pending": 0, "copied": 0, "failed": 0, "failed_issues": 0})
+        json!({"pending": 0, "copied": 0, "failed": 0, "failed_issues": 0, "left_out": 0})
     );
     assert_eq!(json["mapping"], Value::Null);
     assert_eq!(json["statuses"], json!([]));

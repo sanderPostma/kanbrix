@@ -7,6 +7,7 @@ use crate::common::state::AppState;
 use crate::domain::issues::attachments::{
     guess_content_type, is_active_content, store_attachment, Attachment, MAX_BYTES,
 };
+use crate::domain::workspaces::import_runs::store::FileGuard;
 use crate::domain::workspaces::jira_adf;
 use crate::domain::workspaces::jira_content::{
     check_status, ensure_imported_from, jira_get, jira_get_accepting, load_issue_source,
@@ -452,6 +453,7 @@ where
             attachment,
             data,
             response_type.as_deref(),
+            None,
         )
         .await;
         match stored {
@@ -467,7 +469,7 @@ where
             }
         }
     }
-    relink_placeholders(pool, job.workspace_id, issue_id, job.listed).await?;
+    relink_placeholders(pool, job.workspace_id, issue_id, job.listed, None).await?;
     Ok(ImportAttachmentsResponse {
         imported,
         skipped,
@@ -541,6 +543,7 @@ pub(crate) fn download_failure(error: &JiraFetchError, max_bytes: usize) -> Stri
 
 /// Stores what Jira served for a file of the list, under the name, type and id of the list. The
 /// issue is checked and locked when the row is written (see `store_attachment`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn store_downloaded(
     pool: &PgPool,
     workspace_id: Uuid,
@@ -549,6 +552,7 @@ pub(crate) async fn store_downloaded(
     file: &SourceAttachment,
     data: Bytes,
     served_type: Option<&str>,
+    guard: Option<FileGuard>,
 ) -> Result<Attachment, AppError> {
     let content_type = stored_content_type(&file.filename, served_type, file.mime_type.as_deref());
     store_attachment(
@@ -560,6 +564,7 @@ pub(crate) async fn store_downloaded(
         data,
         Some(&file.id),
         Some(workspace_id),
+        guard,
     )
     .await
 }
@@ -674,15 +679,36 @@ pub(crate) async fn relink_placeholders(
     workspace_id: Uuid,
     issue_id: Uuid,
     attachments: &[SourceAttachment],
+    guard: Option<FileGuard>,
 ) -> Result<(), AppError> {
     let ids: Vec<&str> = attachments.iter().map(|a| a.id.as_str()).collect();
+    // Nothing stored, nothing to link: the issue is not even locked.
+    let any: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM attachments WHERE issue_id = $1 AND external_id = ANY($2))",
+    )
+    .bind(issue_id)
+    .bind(&ids)
+    .fetch_one(pool)
+    .await?;
+    if !any {
+        return Ok(());
+    }
+    let mut tx = match guard {
+        Some(guard) => guard.begin(pool).await?,
+        None => pool.begin().await?,
+    };
+    lock_active_issue(&mut tx, workspace_id, issue_id).await?;
+    // The files that are stored are read with the issue locked: a file that another copy stored
+    // while this one waited for the lock is linked as well, and the last copy to finish sees every
+    // file there is. Read before the lock, a copy could link on a picture that is no longer true,
+    // and put a file in the place of another of the same name.
     let rows: Vec<(String, Uuid, String)> = sqlx::query_as(
         "SELECT external_id, id, content_type FROM attachments
          WHERE issue_id = $1 AND external_id = ANY($2)",
     )
     .bind(issue_id)
     .bind(&ids)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
     let stored: HashMap<&str, (Uuid, &str)> = rows
         .iter()
@@ -703,9 +729,6 @@ pub(crate) async fn relink_placeholders(
                 }),
         })
         .collect();
-
-    let mut tx = pool.begin().await?;
-    lock_active_issue(&mut tx, workspace_id, issue_id).await?;
     let description: Option<String> =
         sqlx::query_scalar("SELECT description FROM issues WHERE id = $1")
             .bind(issue_id)

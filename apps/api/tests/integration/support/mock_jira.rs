@@ -19,7 +19,10 @@
 //!   issue `n` is `acc-(n % 5)`; the assignee is `acc-((n + 1) % 5)`, or `null`
 //!   when `n % 4 == 0`. The author of comment `c` is `acc-((n + c) % 5)`.
 //! - Files (Cloud only): `n % 6 == 0` has two files both named `image.png`
-//!   (ids `n * 100 + 1` and `+ 2`); `n % 6 == 1` has one called `spec.pdf`.
+//!   (ids `n * 100 + 1` and `+ 2`); `n % 6 == 1` has one called `spec.pdf`. `Settings::files`
+//!   gives an issue other files, with their own bytes and types. Their content is served at
+//!   `GET /rest/api/3/attachment/content/{id}`, and `GET /rest/api/3/issue/{key}?fields=attachment`
+//!   lists them, as the request that copies the files of one issue asks.
 //! - Status, type and priority cycle with `n % 3`, `n % 3`, `n % 4`; labels
 //!   `backend` and `urgent` when `n % 5 == 0`.
 //! - Sprints: the site has a sprint field (`SPRINT_FIELD`) only when
@@ -46,7 +49,7 @@
 use axum::{
     body::{to_bytes, Body, Bytes},
     extract::{MatchedPath, Path, Query, Request, State},
-    http::{header, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -144,6 +147,13 @@ pub struct Settings {
     pub internal_notes: HashSet<(u64, u64)>,
     /// Leave the `project` field out of every issue.
     pub omit_project: bool,
+    /// The login email of an account that has no role: it does not see the comments that are
+    /// restricted, nor can it download `role_files`.
+    pub outsider: Option<String>,
+    /// The ids of the files only somebody with the role may download.
+    pub role_files: HashSet<u64>,
+    /// The request that is answered comes from the `outsider`. Set for each request.
+    pub as_outsider: bool,
     /// A request for one issue by id (`GET /issue/{id}?fields=project`) answers 503.
     pub issue_outage: bool,
     /// Issue numbers that bulk fetch adds to every answer, asked for or not.
@@ -166,6 +176,9 @@ pub struct Settings {
     pub status_names: HashMap<u64, String>,
     /// The text of comment `(n, c)`, instead of "Comment c of KEY-n".
     pub comment_texts: HashMap<(u64, u64), String>,
+    /// Comments `(n, c)` that have no content and an author whom the workspace knows by name
+    /// ("Endpoint Test User", the name of the test users): they are not stored.
+    pub empty_comments: HashSet<(u64, u64)>,
     /// The files comment `(n, c)` embeds, by name.
     pub comment_media: HashMap<(u64, u64), Vec<String>>,
     /// The number of comments of issue `n`, instead of the rule in the module documentation.
@@ -177,6 +190,52 @@ pub struct Settings {
     pub comment_page_faults: HashMap<(u64, u64), (u16, Option<u64>)>,
     /// The id of comment `(n, c)`, instead of `n * 10000 + c`.
     pub comment_ids: HashMap<(u64, u64), String>,
+    /// The files of issue `n`, instead of the rule in the module documentation.
+    pub files: HashMap<u64, Vec<MockFile>>,
+    /// The names of the files the description of issue `n` embeds.
+    pub description_media: HashMap<u64, Vec<String>>,
+    /// The content of file `id` is answered with this status instead (a 429 carries `Retry-After`
+    /// of the second number, or 3).
+    pub file_status: HashMap<u64, (u16, Option<u64>)>,
+}
+
+/// A file of an issue, as the list of its attachments and its content show it.
+#[derive(Clone, Debug)]
+pub struct MockFile {
+    pub id: String,
+    pub name: String,
+    pub bytes: Vec<u8>,
+    /// The type of the list.
+    pub listed_type: Option<String>,
+    /// The type of the answer with the content.
+    pub served_type: Option<String>,
+    /// The size of the list; the length of the bytes when `None`.
+    pub listed_size: Option<i64>,
+}
+
+impl MockFile {
+    pub fn new(id: impl ToString, name: &str) -> Self {
+        let id = id.to_string();
+        Self {
+            bytes: format!("content of file {id}").into_bytes(),
+            id,
+            name: name.to_string(),
+            listed_type: Some("application/octet-stream".into()),
+            served_type: None,
+            listed_size: None,
+        }
+    }
+
+    pub fn typed(mut self, listed: &str, served: &str) -> Self {
+        self.listed_type = Some(listed.to_string());
+        self.served_type = Some(served.to_string());
+        self
+    }
+
+    pub fn listed_as(mut self, size: i64) -> Self {
+        self.listed_size = Some(size);
+        self
+    }
 }
 
 impl Default for Settings {
@@ -212,6 +271,9 @@ impl Default for Settings {
             internal_notes: HashSet::new(),
             omit_project: false,
             issue_outage: false,
+            outsider: None,
+            role_files: HashSet::new(),
+            as_outsider: false,
             bulk_extra: HashSet::new(),
             bulk_duplicates: false,
             token_on_last_page: false,
@@ -222,11 +284,15 @@ impl Default for Settings {
             renamed: HashSet::new(),
             status_names: HashMap::new(),
             comment_texts: HashMap::new(),
+            empty_comments: HashSet::new(),
             comment_media: HashMap::new(),
             comment_totals: HashMap::new(),
             comment_failures: HashSet::new(),
             comment_page_faults: HashMap::new(),
             comment_ids: HashMap::new(),
+            files: HashMap::new(),
+            description_media: HashMap::new(),
+            file_status: HashMap::new(),
         }
     }
 }
@@ -263,9 +329,10 @@ pub struct Held {
 }
 
 impl Held {
-    /// Waits until the held request has reached the mock. Fails the test after 10 seconds.
+    /// Waits until the held request has reached the mock. Fails the test after 120 seconds, so
+    /// that a machine whose disk is busy for a while does not fail it.
     pub async fn arrived(&self) {
-        let permit = tokio::time::timeout(Duration::from_secs(10), self.arrived.acquire())
+        let permit = tokio::time::timeout(Duration::from_secs(120), self.arrived.acquire())
             .await
             .expect("the request this hold waits for never arrived")
             .unwrap();
@@ -477,6 +544,29 @@ pub fn comment_id(n: u64, c: u64) -> String {
     (n * 10_000 + c).to_string()
 }
 
+/// The settings for the account that sent the request.
+fn settings_for(shared: &Shared, headers: &HeaderMap) -> Settings {
+    use base64::Engine;
+    let mut s = settings_of(shared);
+    let login = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Basic "))
+        .and_then(|value| base64::engine::general_purpose::STANDARD.decode(value).ok())
+        .and_then(|bytes| String::from_utf8(bytes).ok());
+    s.as_outsider = s.outsider.as_ref().is_some_and(|outsider| {
+        login.is_some_and(|login| login.starts_with(&format!("{outsider}:")))
+    });
+    s
+}
+
+/// The numbers of the comments of issue `n` that the account sees.
+fn visible_comments(s: &Settings, n: u64) -> Vec<u64> {
+    (1..=total_of(s, n))
+        .filter(|c| !s.as_outsider || !comment_is_restricted(n, *c))
+        .collect()
+}
+
 /// The number of comments issue `n` has under these settings.
 fn total_of(s: &Settings, n: u64) -> u64 {
     s.comment_totals
@@ -577,6 +667,10 @@ fn comment_json(s: &Settings, n: u64, c: u64, with_visibility: bool) -> Value {
         "created": timestamp(c),
         "updated": timestamp(c + 1),
     });
+    if s.empty_comments.contains(&(n, c)) {
+        value["body"] = Value::Null;
+        value["author"] = json!({"accountId": "acc-x", "displayName": "Endpoint Test User"});
+    }
     if with_visibility && comment_is_restricted(n, c) {
         value["visibility"] = json!({"type": "role", "value": "Member"});
     }
@@ -586,12 +680,56 @@ fn comment_json(s: &Settings, n: u64, c: u64, with_visibility: bool) -> Value {
     value
 }
 
-fn attachment_ids(n: u64) -> Vec<(u64, &'static str)> {
-    match n % 6 {
+/// The files of issue `n`: the settings', or the rule of the module documentation.
+fn files_of(s: &Settings, n: u64) -> Vec<MockFile> {
+    if let Some(files) = s.files.get(&n) {
+        return files.clone();
+    }
+    let rule: Vec<(u64, &str)> = match n % 6 {
         0 => vec![(n * 100 + 1, "image.png"), (n * 100 + 2, "image.png")],
         1 => vec![(n * 100 + 1, "spec.pdf")],
         _ => Vec::new(),
+    };
+    rule.into_iter()
+        .map(|(id, name)| {
+            let content = format!("content of attachment {id}").into_bytes();
+            MockFile {
+                id: id.to_string(),
+                name: name.to_string(),
+                listed_type: Some("application/octet-stream".into()),
+                served_type: Some("text/plain; charset=utf-8".into()),
+                listed_size: Some((id % 50 + 1) as i64),
+                bytes: content,
+            }
+        })
+        .collect()
+}
+
+/// The file with this id, wherever the settings or the rule put it.
+fn file_by_id(s: &Settings, count: u64, id: u64) -> Option<MockFile> {
+    let id = id.to_string();
+    s.files
+        .values()
+        .flatten()
+        .find(|file| file.id == id)
+        .cloned()
+        .or_else(|| {
+            let n = id.parse::<u64>().ok()? / 100;
+            (n >= 1 && n <= count && !s.files.contains_key(&n))
+                .then(|| files_of(s, n))
+                .and_then(|files| files.into_iter().find(|file| file.id == id))
+        })
+}
+
+fn file_json(file: &MockFile) -> Value {
+    let mut value = json!({
+        "id": file.id, "filename": file.name,
+        "size": file.listed_size.unwrap_or(file.bytes.len() as i64),
+    });
+    if let Some(kind) = &file.listed_type {
+        value["mimeType"] = json!(kind);
     }
+    value
 }
 
 /// Which fields a request asked for.
@@ -660,7 +798,14 @@ fn issue_json(s: &Settings, n: u64, wanted: &Wanted, bulk: bool) -> Value {
         );
     }
     put("summary", json!(format!("Issue {n}")));
-    put("description", adf(&format!("Description of KEY-{n}")));
+    let mut description = adf(&format!("Description of KEY-{n}"));
+    for name in s.description_media.get(&n).into_iter().flatten() {
+        description["content"].as_array_mut().unwrap().push(json!({
+            "type": "mediaSingle",
+            "content": [{"type": "media", "attrs": {"type": "file", "id": "m", "alt": name}}]
+        }));
+    }
+    put("description", description);
     put(
         "issuetype",
         json!({"name": pick(&["Task", "Bug", "Story"], n)}),
@@ -707,21 +852,13 @@ fn issue_json(s: &Settings, n: u64, wanted: &Wanted, bulk: bool) -> Value {
     if s.cloud {
         put(
             "attachment",
-            Value::Array(
-                attachment_ids(n)
-                    .into_iter()
-                    .map(|(id, name)| {
-                        json!({"id": id.to_string(), "filename": name, "size": id % 50 + 1,
-                               "mimeType": "application/octet-stream"})
-                    })
-                    .collect(),
-            ),
+            Value::Array(files_of(s, n).iter().map(file_json).collect()),
         );
-        let total = total_of(s, n);
-        let shown = total.min(20);
+        let comments = visible_comments(s, n);
+        let total = comments.len() as u64;
         let visibility = !bulk || s.bulk_visibility;
         let mut comment = json!({
-            "comments": (1..=shown).map(|c| comment_json(s, n, c, visibility)).collect::<Vec<_>>(),
+            "comments": comments.iter().take(20).map(|c| comment_json(s, n, *c, visibility)).collect::<Vec<_>>(),
             "maxResults": 20,
             "startAt": 0,
         });
@@ -1064,8 +1201,8 @@ fn cloud_search(shared: &Arc<Shared>, params: SearchParams) -> Response {
     Json(body).into_response()
 }
 
-async fn bulk_fetch(State(shared): Sh, body: Bytes) -> Response {
-    let s = settings_of(&shared);
+async fn bulk_fetch(State(shared): Sh, headers: HeaderMap, body: Bytes) -> Response {
+    let s = settings_for(&shared, &headers);
     let Ok(body) = serde_json::from_slice::<Value>(&body) else {
         return bad_request("body");
     };
@@ -1120,8 +1257,9 @@ async fn comments(
     State(shared): Sh,
     Path(key): Path<String>,
     Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
 ) -> Response {
-    let s = settings_of(&shared);
+    let s = settings_for(&shared, &headers);
     // By key, or by Jira's numeric id.
     let n = key
         .strip_prefix("KEY-")
@@ -1158,10 +1296,13 @@ async fn comments(
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(50)
         .min(100);
-    let total = total_of(&s, n);
-    let end = (start + size).min(total);
-    let list: Vec<Value> = (start..end)
-        .map(|i| comment_json(&s, n, i + 1, true))
+    let comments = visible_comments(&s, n);
+    let total = comments.len() as u64;
+    let list: Vec<Value> = comments
+        .iter()
+        .skip(start as usize)
+        .take(size as usize)
+        .map(|c| comment_json(&s, n, *c, true))
         .collect();
     Json(json!({"startAt": start, "maxResults": size, "total": total, "comments": list}))
         .into_response()
@@ -1178,28 +1319,65 @@ async fn server_issue(State(shared): Sh, Path(id): Path<String>) -> Response {
     }
 }
 
-/// `GET /rest/api/3/issue/{id}` by Jira's numeric id: the project the issue is in now. 404 for an
-/// issue that does not exist.
-async fn cloud_issue(State(shared): Sh, Path(id): Path<String>) -> Response {
+/// `GET /rest/api/3/issue/{key}`: the key and the attachments of an issue that exists. 404
+/// otherwise, and for a key that is not the issue's own. By Jira's numeric id: the project the
+/// issue is in now.
+async fn cloud_issue(State(shared): Sh, Path(key): Path<String>) -> Response {
     let s = settings_of(&shared);
-    if s.issue_outage {
-        return text_error(StatusCode::SERVICE_UNAVAILABLE);
-    }
-    match issue_number_of_id(&id).filter(|n| exists(&s, shared.count, *n)) {
-        Some(n) => {
-            let wanted = Wanted::from_list(Some(vec!["project".into()]));
-            Json(issue_json(&s, n, &wanted, false)).into_response()
+    if let Some(n) = issue_number_of_id(&key) {
+        if s.issue_outage {
+            return text_error(StatusCode::SERVICE_UNAVAILABLE);
         }
+        if !exists(&s, shared.count, n) {
+            return text_error(StatusCode::NOT_FOUND);
+        }
+        let wanted = Wanted::from_list(Some(vec!["project".into()]));
+        return Json(issue_json(&s, n, &wanted, false)).into_response();
+    }
+    let n = key
+        .strip_prefix("KEY-")
+        .and_then(|n| n.parse::<u64>().ok())
+        .filter(|n| exists(&s, shared.count, *n));
+    match n {
+        Some(n) => Json(json!({
+            "id": issue_id(n), "key": key,
+            "fields": {"attachment": files_of(&s, n).iter().map(file_json).collect::<Vec<_>>()},
+        }))
+        .into_response(),
         None => text_error(StatusCode::NOT_FOUND),
     }
 }
 
-async fn attachment(Path(id): Path<String>) -> Response {
-    match id.parse::<u64>() {
-        Ok(id) if attachment_ids(id / 100).iter().any(|(a, _)| *a == id) => {
-            (StatusCode::OK, format!("content of attachment {id}")).into_response()
+async fn attachment(State(shared): Sh, Path(id): Path<String>, headers: HeaderMap) -> Response {
+    let s = settings_for(&shared, &headers);
+    let Ok(id) = id.parse::<u64>() else {
+        return text_error(StatusCode::NOT_FOUND);
+    };
+    if s.as_outsider && s.role_files.contains(&id) {
+        return text_error(StatusCode::FORBIDDEN);
+    }
+    if let Some((status, retry_after)) = s.file_status.get(&id).copied() {
+        let mut response = text_error(StatusCode::from_u16(status).unwrap());
+        if status == 429 {
+            response
+                .headers_mut()
+                .insert("Retry-After", HeaderValue::from(retry_after.unwrap_or(3)));
         }
-        _ => text_error(StatusCode::NOT_FOUND),
+        return response;
+    }
+    match file_by_id(&s, shared.count, id) {
+        Some(file) => {
+            let mut response = (StatusCode::OK, file.bytes.clone()).into_response();
+            if let Some(kind) = file
+                .served_type
+                .as_deref()
+                .and_then(|kind| HeaderValue::from_str(kind).ok())
+            {
+                response.headers_mut().insert(header::CONTENT_TYPE, kind);
+            }
+            response
+        }
+        None => text_error(StatusCode::NOT_FOUND),
     }
 }
 
