@@ -73,7 +73,7 @@ fn patient() -> StepLimits {
 }
 
 /// The issues that the test gave no files have none, instead of the files the mock gives by rule.
-fn quiet(count: u64, s: &mut Settings) {
+pub(super) fn quiet(count: u64, s: &mut Settings) {
     for n in 1..=count {
         s.files.entry(n).or_default();
     }
@@ -1930,7 +1930,7 @@ async fn the_run_reports_pending_copied_failed_and_left_out_files_while_and_afte
 // ---- the same as the page -----------------------------------------------------------------------
 
 /// The mock of the comparison: files of every kind the page has met.
-fn every_kind_of_file(s: &mut Settings) {
+pub(super) fn every_kind_of_file(s: &mut Settings) {
     let renamed = "shot (6f1c9a5e-2b1d-4e7a-9a3c-0d5f8e2b7c41).png";
     // Shared by name: three files, three places in the text.
     s.comment_totals.insert(1, 3);
@@ -2000,7 +2000,7 @@ fn every_kind_of_file(s: &mut Settings) {
     s.comment_media.insert((39, 2), vec!["".into()]);
 }
 
-const ISSUES_OF_EVERY_KIND: [u64; 7] = [1, 2, 4, 5, 13, 26, 39];
+pub(super) const ISSUES_OF_EVERY_KIND: [u64; 7] = [1, 2, 4, 5, 13, 26, 39];
 
 /// What the page reports for an issue: the failures as (name, reason), and the names left out.
 type Report = (Vec<(String, String)>, Vec<String>);

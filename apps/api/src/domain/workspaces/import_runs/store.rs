@@ -309,7 +309,9 @@ pub async fn cancel_run(pool: &PgPool, ws: Uuid, run_id: Uuid) -> Result<ImportR
     Ok(run)
 }
 
-/// The workspace's runs, newest first, at most 50.
+/// The workspace's runs, at most 50, newest first: an open run by when it was created, one that
+/// finished or was cancelled by when it ended. Only the workspace is looked up in an index; its
+/// runs are few (ended ones are deleted after some weeks), so they are sorted.
 pub async fn list_runs(
     pool: &PgPool,
     ws: Uuid,
@@ -320,7 +322,7 @@ pub async fn list_runs(
         run_columns!(),
         " FROM import_runs
          WHERE workspace_id = $1 AND (NOT $2 OR status NOT IN ('finished', 'cancelled'))
-         ORDER BY created_at DESC, id DESC LIMIT $3"
+         ORDER BY COALESCE(finished_at, created_at) DESC, id DESC LIMIT $3"
     ))
     .bind(ws)
     .bind(open_only)
@@ -539,7 +541,11 @@ pub async fn run_json(pool: &PgPool, runs: &[ImportRun]) -> Result<Vec<Value>, A
         }));
     }
 
-    let user_ids: Vec<Uuid> = runs.iter().filter_map(|run| run.created_by).collect();
+    let user_ids: Vec<Uuid> = runs
+        .iter()
+        .flat_map(|run| [run.created_by, run.started_by])
+        .flatten()
+        .collect();
     let names: HashMap<Uuid, String> =
         sqlx::query_as::<_, (Uuid, String)>("SELECT id, name FROM users WHERE id = ANY($1)")
             .bind(&user_ids)
@@ -586,7 +592,11 @@ pub async fn run_json(pool: &PgPool, runs: &[ImportRun]) -> Result<Vec<Value>, A
                 },
                 "content_copy": run.api_version == Some(3),
                 "created_by_name": run.created_by.and_then(|id| names.get(&id)),
+                // Who started the import last; null before the start, or when that user is gone.
+                "started_by_name": run.started_by.and_then(|id| names.get(&id)),
                 "created_at": run.created_at,
+                // When the run finished or was cancelled; null while it is open.
+                "finished_at": run.finished_at,
                 "total": total,
                 "total_is_estimate": listing,
                 "scanned": counts.scanned,

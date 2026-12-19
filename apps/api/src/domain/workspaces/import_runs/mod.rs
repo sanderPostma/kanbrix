@@ -9,6 +9,7 @@ mod comments;
 mod files;
 pub mod issues;
 mod jobs;
+mod report;
 pub mod scan;
 pub mod sprints;
 pub mod start;
@@ -432,4 +433,41 @@ pub async fn people(
         "people": page,
         "next": next,
     })))
+}
+
+#[derive(Deserialize)]
+pub struct ReportQuery {
+    pub section: Option<String>,
+    pub after: Option<String>,
+    pub limit: Option<i64>,
+}
+
+/// One page of a section of the report of a run, in any status: what became of every listed
+/// issue, what was renumbered, and what could not be copied. Rows are listed after the cursor
+/// `after`, in an order that does not change while the run goes on; `next` is the cursor of the
+/// next page, or `null` after the last.
+///
+/// The pages of a run that is still working are provisional: a row that is written after the
+/// cursor has passed it (an issue that fails later than the page that ends behind it) is not in
+/// the pages that were read before. A page that is to be complete is read, or read again, once the
+/// run has finished or was cancelled.
+pub async fn report(
+    user: AuthenticatedUser,
+    State(state): State<AppState>,
+    Path((ws, run_id)): Path<(Uuid, Uuid)>,
+    Query(query): Query<ReportQuery>,
+) -> Result<Json<Value>, AppError> {
+    require_integration_admin(&state, ws, user.id).await?;
+    store::load_run(&state.pool, ws, run_id).await?;
+    let section = report::Section::parse(query.section.as_deref())?;
+    let limit = query.limit.unwrap_or(report::MAX_LIMIT);
+    if !(1..=report::MAX_LIMIT).contains(&limit) {
+        return Err(AppError::BadRequest(format!(
+            "The limit must be from 1 to {}",
+            report::MAX_LIMIT
+        )));
+    }
+    let (rows, next) =
+        report::page(&state.pool, run_id, section, query.after.as_deref(), limit).await?;
+    Ok(Json(json!({"rows": rows, "next": next})))
 }

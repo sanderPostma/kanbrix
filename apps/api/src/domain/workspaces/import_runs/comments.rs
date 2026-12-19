@@ -591,7 +591,8 @@ async fn try_write(job: &ThreadJob, comments: &[JiraComment]) -> Result<Wrote, W
     sqlx::query(
         "UPDATE import_run_issues
          SET comments_state = 'done', comments_error = NULL, restricted_comments = $4,
-             comment_files = $5::jsonb, attempts = 0, attempted_at = NULL, alone = false,
+             comment_files = $5::jsonb, removed_comments = $6, empty_comments = $7,
+             attempts = 0, attempted_at = NULL, alone = false,
              claim = NULL, claimed_until = NULL
          WHERE run_id = $1 AND seq = $2 AND claim = $3",
     )
@@ -600,6 +601,8 @@ async fn try_write(job: &ThreadJob, comments: &[JiraComment]) -> Result<Wrote, W
     .bind(job.claim)
     .bind(i32::try_from(counts.restricted).unwrap_or(i32::MAX))
     .bind(super::issues::comment_files(&counts).to_string())
+    .bind(i32::try_from(counts.removed).unwrap_or(i32::MAX))
+    .bind(i32::try_from(counts.empty).unwrap_or(i32::MAX))
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;

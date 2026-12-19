@@ -167,6 +167,9 @@ pub struct Settings {
     pub status_names: HashMap<u64, String>,
     /// The text of comment `(n, c)`, instead of "Comment c of KEY-n".
     pub comment_texts: HashMap<(u64, u64), String>,
+    /// Comments `(n, c)` that have no content and an author whom the workspace knows by name
+    /// ("Endpoint Test User", the name of the test users): they are not stored.
+    pub empty_comments: HashSet<(u64, u64)>,
     /// The files comment `(n, c)` embeds, by name.
     pub comment_media: HashMap<(u64, u64), Vec<String>>,
     /// The number of comments of issue `n`, instead of the rule in the module documentation.
@@ -268,6 +271,7 @@ impl Default for Settings {
             renamed: HashSet::new(),
             status_names: HashMap::new(),
             comment_texts: HashMap::new(),
+            empty_comments: HashSet::new(),
             comment_media: HashMap::new(),
             comment_totals: HashMap::new(),
             comment_failures: HashSet::new(),
@@ -627,6 +631,10 @@ fn comment_json(s: &Settings, n: u64, c: u64, with_visibility: bool) -> Value {
         "created": timestamp(c),
         "updated": timestamp(c + 1),
     });
+    if s.empty_comments.contains(&(n, c)) {
+        value["body"] = Value::Null;
+        value["author"] = json!({"accountId": "acc-x", "displayName": "Endpoint Test User"});
+    }
     if with_visibility && comment_is_restricted(n, c) {
         value["visibility"] = json!({"type": "role", "value": "Member"});
     }

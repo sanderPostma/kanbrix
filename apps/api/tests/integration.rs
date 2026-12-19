@@ -36,6 +36,8 @@ mod sync_runs_files_test;
 mod sync_runs_issues_test;
 #[path = "integration/sync_runs_lanes_test.rs"]
 mod sync_runs_lanes_test;
+#[path = "integration/sync_runs_report_test.rs"]
+mod sync_runs_report_test;
 #[path = "integration/sync_runs_sprint_import_test.rs"]
 mod sync_runs_sprint_import_test;
 #[path = "integration/sync_runs_sprints_test.rs"]

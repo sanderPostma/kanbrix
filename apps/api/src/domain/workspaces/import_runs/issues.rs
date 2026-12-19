@@ -140,6 +140,8 @@ struct Outcome {
     unknown_source: bool,
     comments_state: &'static str,
     restricted: i32,
+    removed: i32,
+    empty: i32,
     /// What the file phase needs from the comments, as JSON text; `None` until the thread was read.
     comment_files: Option<String>,
     files: Vec<FileRow>,
@@ -155,6 +157,8 @@ impl Outcome {
             unknown_source: false,
             comments_state: "none",
             restricted: 0,
+            removed: 0,
+            empty: 0,
             comment_files: None,
             files: Vec::new(),
         }
@@ -685,6 +689,8 @@ async fn write_one(
                     inner.commit().await?;
                     outcome.comments_state = "done";
                     outcome.restricted = i32::try_from(counts.restricted).unwrap_or(i32::MAX);
+                    outcome.removed = i32::try_from(counts.removed).unwrap_or(i32::MAX);
+                    outcome.empty = i32::try_from(counts.empty).unwrap_or(i32::MAX);
                     outcome.comment_files = Some(comment_files(&counts).to_string());
                 }
                 Err(error) if data_reason(&error).is_some() => {
@@ -745,6 +751,8 @@ async fn save_outcomes(
         let unknown: Vec<bool> = outcomes.iter().map(|o| o.unknown_source).collect();
         let comments: Vec<&str> = outcomes.iter().map(|o| o.comments_state).collect();
         let restricted: Vec<i32> = outcomes.iter().map(|o| o.restricted).collect();
+        let removed: Vec<i32> = outcomes.iter().map(|o| o.removed).collect();
+        let empty: Vec<i32> = outcomes.iter().map(|o| o.empty).collect();
         let files: Vec<Option<&str>> = outcomes
             .iter()
             .map(|o| o.comment_files.as_deref())
@@ -754,12 +762,14 @@ async fn save_outcomes(
              SET state = u.state, issue_id = u.issue_id, reason = u.reason,
                  unknown_source = u.unknown, comments_state = u.comments_state,
                  thread_phase = r.thread_phase OR u.comments_state = 'pending',
-                 restricted_comments = u.restricted, comment_files = u.files::jsonb,
+                 restricted_comments = u.restricted, removed_comments = u.removed,
+                 empty_comments = u.empty, comment_files = u.files::jsonb,
                  attempts = 0, attempted_at = NULL, alone = false,
                  claim = NULL, claimed_until = NULL
              FROM unnest($3::int[], $4::text[], $5::uuid[], $6::text[], $7::bool[], $8::text[],
-                         $9::int[], $10::text[])
-                  AS u(seq, state, issue_id, reason, unknown, comments_state, restricted, files)
+                         $9::int[], $10::text[], $11::int[], $12::int[])
+                  AS u(seq, state, issue_id, reason, unknown, comments_state, restricted, files,
+                       removed, empty)
              WHERE r.run_id = $1 AND r.claim = $2 AND r.state = 'pending' AND r.seq = u.seq",
         )
         .bind(batch.run_id)
@@ -772,6 +782,8 @@ async fn save_outcomes(
         .bind(&comments)
         .bind(&restricted)
         .bind(&files)
+        .bind(&removed)
+        .bind(&empty)
         .execute(&mut **tx)
         .await?;
     }
