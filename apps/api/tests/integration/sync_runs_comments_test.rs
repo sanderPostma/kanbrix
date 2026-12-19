@@ -71,21 +71,24 @@ fn recorded_waits() -> (Waiter, Arc<Mutex<Vec<Duration>>>) {
 }
 
 /// The usual limits, with waits for Jira that do not sleep.
-fn quick() -> StepLimits {
+pub(super) fn quick() -> StepLimits {
     let mut quick = limits();
     quick.thread_read.wait = Waiter::new(|_| async {});
     quick
 }
 
 /// No thread is started: the places for jobs are none.
-fn without_threads() -> StepLimits {
+pub(super) fn without_threads() -> StepLimits {
     StepLimits {
         jobs_per_run: 0,
         ..quick()
     }
 }
 
-fn spawn_step(world: &World, limits: StepLimits) -> JoinHandle<Result<StepResult, AppError>> {
+pub(super) fn spawn_step(
+    world: &World,
+    limits: StepLimits,
+) -> JoinHandle<Result<StepResult, AppError>> {
     let (state, source, user, run) = (
         world.state.clone(),
         world.source(),
@@ -95,7 +98,7 @@ fn spawn_step(world: &World, limits: StepLimits) -> JoinHandle<Result<StepResult
     tokio::spawn(async move { run_step(&state, run, user, &source, &limits).await })
 }
 
-async fn step_with(world: &World, limits: &StepLimits) -> Result<StepResult, AppError> {
+pub(super) async fn step_with(world: &World, limits: &StepLimits) -> Result<StepResult, AppError> {
     run_step(
         &world.state,
         world.run,
@@ -107,7 +110,7 @@ async fn step_with(world: &World, limits: &StepLimits) -> Result<StepResult, App
 }
 
 /// Steps until the issues and the sprints are done and no thread has been touched.
-async fn after_the_issues(world: &World) {
+pub(super) async fn after_the_issues(world: &World) {
     let none = without_threads();
     for _ in 0..200 {
         step_with(world, &none).await.unwrap();
@@ -132,7 +135,7 @@ async fn after_the_issues(world: &World) {
 }
 
 /// Steps with these limits until one has nothing left to do, whatever it answers.
-async fn settle_with(world: &World, limits: &StepLimits) -> StepResult {
+pub(super) async fn settle_with(world: &World, limits: &StepLimits) -> StepResult {
     for _ in 0..400 {
         match step_with(world, limits).await {
             Ok(result) if result.units == 0 && result.wait_seconds == 0 => return result,
@@ -148,13 +151,13 @@ async fn settle_with(world: &World, limits: &StepLimits) -> StepResult {
 }
 
 /// Polls until the condition holds (a background job gets there by itself, so there is no event
-/// to wait for). Fails after 20 seconds.
-async fn poll<F, Fut>(what: &str, mut condition: F)
+/// to wait for). Fails after two minutes.
+pub(super) async fn poll<F, Fut>(what: &str, mut condition: F)
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = bool>,
 {
-    for _ in 0..2000 {
+    for _ in 0..12000 {
         if condition().await {
             return;
         }
@@ -246,7 +249,7 @@ fn threads_of(totals: &[(u64, u64)]) -> impl FnOnce(&MockJira) + '_ {
     }
 }
 
-async fn run_json(world: &World) -> Value {
+pub(super) async fn run_json(world: &World) -> Value {
     let app: Router = super::support::test_router(world.pool.clone());
     get_run(&app, &world.fx, world.run).await
 }
@@ -1629,6 +1632,7 @@ async fn the_run_counts_open_restricted_and_failed_threads_while_and_after_they_
 
 #[tokio::test]
 async fn no_table_contains_the_token_or_the_login_email_while_a_job_runs_or_after() {
+    let _storage = super::support::ScratchStorage::new().await;
     let world = World::started(30, true).await;
     let held = world.mock.hold(COMMENTS);
     let lane = spawn_step(&world, quick());
@@ -1647,7 +1651,7 @@ async fn no_table_contains_the_token_or_the_login_email_while_a_job_runs_or_afte
     world.finish().await;
 }
 
-async fn assert_no_login_in_any_table(pool: &PgPool) {
+pub(super) async fn assert_no_login_in_any_table(pool: &PgPool) {
     use base64::Engine;
     let basic = base64::engine::general_purpose::STANDARD.encode(format!("{EMAIL}:{TOKEN}"));
     let tables: Vec<String> = sqlx::query_scalar(

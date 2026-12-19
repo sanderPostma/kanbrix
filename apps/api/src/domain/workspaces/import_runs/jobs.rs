@@ -69,6 +69,51 @@ where
     }
 }
 
+/// Runs `work` to its end, renewing the claim every `renewal` with `renew` meanwhile. Unlike
+/// `supervise` it never drops the work: it is for what must not be cut off in the middle (a file
+/// that is being stored), and keeps the claim alive for as long as that takes. Whether the claim
+/// is still ours is not its concern.
+///
+/// The work and the renewal are polled together. A renewal may wait for a connection that the
+/// work holds (a pool that is full), so the work must go on while it waits; and a renewal that
+/// takes longer than a beat is given up on, and a new one is tried at the next beat.
+pub(super) async fn keep_renewing<T, Renew, Renewal>(
+    renewal: Duration,
+    mut renew: Renew,
+    work: impl Future<Output = T>,
+) -> T
+where
+    Renew: FnMut() -> Renewal,
+    Renewal: Future<Output = Result<bool, AppError>>,
+{
+    tokio::pin!(work);
+    let renewal = renewal.max(Duration::from_millis(1));
+    let mut beat = tokio::time::interval_at(Instant::now() + renewal, renewal);
+    beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut renewing = None;
+    loop {
+        tokio::select! {
+            output = &mut work => return output,
+            _ = beat.tick(), if renewing.is_none() => {
+                renewing = Some(Box::pin(tokio::time::timeout(renewal, renew())));
+            }
+            ended = async {
+                match renewing.as_mut() {
+                    Some(running) => running.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                renewing = None;
+                match ended {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => tracing::warn!("Renewing the claim of a job failed: {error:?}"),
+                    Err(_) => tracing::warn!("Renewing the claim of a job took too long"),
+                }
+            }
+        }
+    }
+}
+
 /// Starts a job: `work` in a task of its own, and a task that owns it and sees it through whether
 /// or not a step still waits. Work that ends abnormally (a panic) settles nothing, so `crashed` is
 /// run for it: it charges the row an attempt under the claim of the job, because the row would
@@ -226,6 +271,97 @@ mod tests {
         .await;
         assert_eq!(end, JobEnd::Lost);
         assert_eq!(tries.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn work_that_must_not_be_cut_off_is_finished_while_the_claim_is_renewed() {
+        let renewed = Arc::new(AtomicU32::new(0));
+        let counted = renewed.clone();
+        let seen = renewed.clone();
+        let output = tokio::time::timeout(
+            Duration::from_secs(5),
+            keep_renewing(
+                BEAT,
+                move || {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    // The claim is gone: the work goes on all the same.
+                    async { Ok(false) }
+                },
+                async move {
+                    while seen.load(Ordering::SeqCst) < 3 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    "stored"
+                },
+            ),
+        )
+        .await
+        .expect("the claim was never renewed, so the work could not end");
+        assert_eq!(output, "stored");
+        assert!(renewed.load(Ordering::SeqCst) >= 3);
+    }
+
+    #[tokio::test]
+    async fn work_that_must_not_be_cut_off_is_polled_while_a_renewal_is_stuck() {
+        // The renewal waits for something the work holds (a connection of a pool of one): it never
+        // ends by itself. The work has to be polled all the same, or it never lets go.
+        let output = tokio::time::timeout(
+            Duration::from_secs(5),
+            keep_renewing(
+                BEAT,
+                std::future::pending::<Result<bool, AppError>>,
+                async {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    "stored"
+                },
+            ),
+        )
+        .await
+        .expect("the work was not polled while the renewal waited");
+        assert_eq!(output, "stored");
+    }
+
+    #[tokio::test]
+    async fn a_renewal_that_takes_longer_than_a_beat_is_given_up_and_tried_again() {
+        let tries = Arc::new(AtomicU32::new(0));
+        let counted = tries.clone();
+        let seen = tries.clone();
+        let output = tokio::time::timeout(
+            Duration::from_secs(5),
+            keep_renewing(
+                BEAT,
+                move || {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    std::future::pending::<Result<bool, AppError>>()
+                },
+                async move {
+                    while seen.load(Ordering::SeqCst) < 3 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    "stored"
+                },
+            ),
+        )
+        .await
+        .expect("a stuck renewal was never given up");
+        assert_eq!(output, "stored");
+    }
+
+    #[tokio::test]
+    async fn work_that_ends_before_the_first_beat_is_not_renewed_when_it_must_not_be_cut_off() {
+        let renewed = Arc::new(AtomicU32::new(0));
+        let counted = renewed.clone();
+        let output = keep_renewing(
+            LONG,
+            move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                async { Ok(true) }
+            },
+            async { 9 },
+        )
+        .await;
+        assert_eq!(output, 9);
+        assert_eq!(renewed.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

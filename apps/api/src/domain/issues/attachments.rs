@@ -1,5 +1,6 @@
 use crate::common::storage::{self, Storage, StorageError};
 use crate::common::{auth::AuthenticatedUser, error::AppError, state::AppState};
+use crate::domain::workspaces::import_runs::store::FileGuard;
 use crate::domain::workspaces::jira_content::lock_active_issue;
 use axum::{
     body::Body,
@@ -181,8 +182,18 @@ pub async fn upload(
     {
         return Err(AppError::BadRequest("Upload one file per request".into()));
     }
-    let attachment =
-        store_attachment(&s.pool, issue, u.id, &name, &content_type, data, None, None).await?;
+    let attachment = store_attachment(
+        &s.pool,
+        issue,
+        u.id,
+        &name,
+        &content_type,
+        data,
+        None,
+        None,
+        None,
+    )
+    .await?;
     Ok((StatusCode::CREATED, Json(attachment)))
 }
 
@@ -192,6 +203,9 @@ pub async fn upload(
 /// With `workspace`, the issue and its project are locked and checked again when
 /// the row is written, after the file reached storage: if either was archived in
 /// the meantime the file is removed again and the call fails with 404.
+/// `guard` is the claim of an import run's file: the row is then written only in a transaction that
+/// holds the run and the file's row (see `FileGuard`), else the bytes are removed again and the
+/// call fails with `ImportStopped`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn store_attachment(
     pool: &PgPool,
@@ -202,6 +216,7 @@ pub(crate) async fn store_attachment(
     data: bytes::Bytes,
     external_id: Option<&str>,
     workspace: Option<Uuid>,
+    guard: Option<FileGuard>,
 ) -> Result<Attachment, AppError> {
     let id = Uuid::new_v4();
     let store = storage::from_env().map_err(storage_error)?;
@@ -219,6 +234,7 @@ pub(crate) async fn store_attachment(
         content_type,
         size,
         external_id,
+        guard,
     )
     .await;
     match result {
@@ -349,8 +365,12 @@ async fn insert_attachment(
     content_type: &str,
     size: i64,
     external_id: Option<&str>,
+    guard: Option<FileGuard>,
 ) -> Result<Attachment, AppError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = match guard {
+        Some(guard) => guard.begin(pool).await?,
+        None => pool.begin().await?,
+    };
     if let Some(workspace) = workspace {
         lock_active_issue(&mut tx, workspace, issue).await?;
     }
