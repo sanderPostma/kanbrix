@@ -1,12 +1,14 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { lazy, Suspense, useContext, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import ReactMarkdown from "react-markdown";
-import { Node, mergeAttributes, type Editor } from "@tiptap/core";
+import { Mark, Node, mergeAttributes, type Editor } from "@tiptap/core";
 import { EditorContent, useEditor, useEditorState } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import { TableKit } from "@tiptap/extension-table";
 import { Highlight } from "@tiptap/extension-highlight";
 import { Image } from "@tiptap/extension-image";
+import { TaskItem } from "@tiptap/extension-task-item";
+import { TaskList } from "@tiptap/extension-task-list";
 import { CharacterCount, Placeholder } from "@tiptap/extensions";
 import { CodeBlockLowlight } from "@tiptap/extension-code-block-lowlight";
 import { common, createLowlight } from "lowlight";
@@ -17,6 +19,7 @@ import {
 } from "lucide-react";
 import { projectDocPath } from "../lib/docLinks";
 import { isRichText, sanitizeRichText } from "../lib/richText";
+import { MediaUploadContext, mediaFiles } from "../lib/mediaUpload";
 import { cn } from "../lib/utils";
 import { LinkDialog } from "./ui/ActionDialogs";
 import { ProjectSpinner } from "./ui/ProjectSpinner";
@@ -124,6 +127,37 @@ const VideoNode = Node.create({
   },
 });
 
+// Jira subscript and superscript text. Only the stored tags are supported; there is no toolbar button.
+const SubscriptMark = Mark.create({
+  name: "subscript",
+  excludes: "superscript",
+  parseHTML() {
+    return [{ tag: "sub" }];
+  },
+  renderHTML({ HTMLAttributes }) {
+    return ["sub", HTMLAttributes, 0];
+  },
+});
+
+const SuperscriptMark = Mark.create({
+  name: "superscript",
+  excludes: "subscript",
+  parseHTML() {
+    return [{ tag: "sup" }];
+  },
+  renderHTML({ HTMLAttributes }) {
+    return ["sup", HTMLAttributes, 0];
+  },
+});
+
+// Stored as a plain <li data-type="taskItem" data-checked>: the checkbox is drawn by the editor's
+// node view (and, in the read view, added when the content is shown), never saved.
+const TaskItemNode = TaskItem.extend({
+  renderHTML({ HTMLAttributes }) {
+    return ["li", mergeAttributes(this.options.HTMLAttributes, HTMLAttributes, { "data-type": this.name }), 0];
+  },
+});
+
 const MAX_INLINE_MEDIA_BYTES = 10 * 1024 * 1024;
 
 function readFileAsDataUrl(file: File): Promise<string> {
@@ -157,6 +191,10 @@ export default function RichText({
   const [htmlSource, setHtmlSource] = useState<string | null>(null);
   const [focused, setFocused] = useState(false);
   const [uploadError, setUploadError] = useState("");
+  const [uploadingCount, setUploadingCount] = useState(0);
+  const uploadMedia = useContext(MediaUploadContext);
+  // Paste/drop handlers are registered once with the editor; they call the latest closure.
+  const insertMediaRef = useRef<(files: File[]) => void>(() => undefined);
   const [mentionChoice, setMentionChoice] = useState<{ key: string; index: number } | null>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const videoInputRef = useRef<HTMLInputElement>(null);
@@ -170,6 +208,10 @@ export default function RichText({
       StarterKit.configure({ codeBlock: false, link: { openOnClick: false, defaultProtocol: "https" } }),
       TableKit.configure({ table: { renderWrapper: true } }),
       Highlight,
+      SubscriptMark,
+      SuperscriptMark,
+      TaskList,
+      TaskItemNode.configure({ nested: true }),
       Image.configure({ allowBase64: true }),
       VideoNode,
       MentionNode,
@@ -183,6 +225,21 @@ export default function RichText({
     editable: !disabled,
     editorProps: {
       transformPastedHTML: sanitizeRichText,
+      handlePaste: (_view, event) => {
+        const files = mediaFiles(event.clipboardData?.files);
+        if (!files.length) return false;
+        event.preventDefault();
+        insertMediaRef.current(files);
+        return true;
+      },
+      handleDrop: (_view, event, _slice, moved) => {
+        if (moved) return false;
+        const files = mediaFiles(event.dataTransfer?.files);
+        if (!files.length) return false;
+        event.preventDefault();
+        insertMediaRef.current(files);
+        return true;
+      },
       attributes: {
         role: "textbox",
         "aria-label": label,
@@ -204,6 +261,30 @@ export default function RichText({
   useEffect(() => {
     if (editor && !editor.isDestroyed) editor.setEditable(!disabled, false);
   }, [editor, disabled]);
+
+  async function insertMediaFile(file: File) {
+    const video = file.type.startsWith("video/");
+    const kind = video ? "Video" : "Image";
+    if (!uploadMedia && file.size > MAX_INLINE_MEDIA_BYTES) {
+      throw new Error(`${kind} is too large. Maximum inline size is 10 MiB.`);
+    }
+    // In an issue, media becomes an attachment that the content links to; elsewhere it is inlined.
+    const src = uploadMedia ? await uploadMedia(file) : await readFileAsDataUrl(file);
+    if (!editor || editor.isDestroyed) return;
+    if (video) editor.chain().focus().insertContent({ type: "video", attrs: { src } }).run();
+    else editor.chain().focus().setImage({ src, alt: file.name }).run();
+  }
+
+  insertMediaRef.current = (files: File[]) => {
+    if (disabled) return;
+    setUploadError("");
+    for (const file of files) {
+      setUploadingCount(count => count + 1);
+      insertMediaFile(file)
+        .catch(err => setUploadError(err instanceof Error ? err.message : "Could not add the file."))
+        .finally(() => setUploadingCount(count => count - 1));
+    }
+  };
 
   useEffect(() => {
     if (!editor || editor.isDestroyed || (editor.isEmpty && !content) || content === editor.getHTML()) return;
@@ -465,6 +546,11 @@ export default function RichText({
           )}
         </>
       )}
+      {uploadingCount > 0 && (
+        <p role="status" className="border-t border-border px-3 py-1.5 text-xs text-muted-foreground">
+          Uploading {uploadingCount === 1 ? "attachment" : `${uploadingCount} attachments`}…
+        </p>
+      )}
       {uploadError && (
         <p role="alert" className="border-t border-destructive/30 bg-destructive/10 px-3 py-1.5 text-xs text-destructive">
           {uploadError}
@@ -480,23 +566,10 @@ export default function RichText({
         accept="image/png,image/jpeg,image/gif,image/webp,image/svg+xml"
         aria-label="Upload image file"
         className="hidden"
-        onChange={async (e) => {
-          const file = e.target.files?.[0];
+        onChange={(e) => {
+          const files = mediaFiles(e.target.files);
           e.target.value = "";
-          if (!file) return;
-          setUploadError("");
-          if (file.size > MAX_INLINE_MEDIA_BYTES) {
-            setUploadError("Image is too large. Maximum inline size is 10 MiB.");
-            return;
-          }
-          try {
-            const src = await readFileAsDataUrl(file);
-            if (!editor.isDestroyed) {
-              editor.chain().focus().setImage({ src, alt: file.name }).run();
-            }
-          } catch (err) {
-            setUploadError(err instanceof Error ? err.message : "Could not read image file.");
-          }
+          insertMediaRef.current(files);
         }}
       />
       <input
@@ -505,23 +578,10 @@ export default function RichText({
         accept="video/mp4,video/webm,video/ogg"
         aria-label="Upload video file"
         className="hidden"
-        onChange={async (e) => {
-          const file = e.target.files?.[0];
+        onChange={(e) => {
+          const files = mediaFiles(e.target.files);
           e.target.value = "";
-          if (!file) return;
-          setUploadError("");
-          if (file.size > MAX_INLINE_MEDIA_BYTES) {
-            setUploadError("Video is too large. Maximum inline size is 10 MiB.");
-            return;
-          }
-          try {
-            const src = await readFileAsDataUrl(file);
-            if (!editor.isDestroyed) {
-              editor.chain().focus().insertContent({ type: "video", attrs: { src } }).run();
-            }
-          } catch (err) {
-            setUploadError(err instanceof Error ? err.message : "Could not read video file.");
-          }
+          insertMediaRef.current(files);
         }}
       />
       {linkOpen && (

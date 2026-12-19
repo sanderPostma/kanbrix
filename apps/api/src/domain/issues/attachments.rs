@@ -1,13 +1,17 @@
 use crate::common::storage::{self, StorageError};
-use crate::common::{auth::AuthenticatedUser, error::AppError, state::AppState};
+use crate::common::{
+    auth::AuthenticatedUser, byte_range::ByteRange, error::AppError, state::AppState,
+};
+use crate::domain::workspaces::jira_content::lock_active_issue;
 use axum::{
     body::Body,
     extract::{Multipart, Path, Query, State},
-    http::{header, HeaderName, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::Response,
     Json,
 };
 use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 pub const MAX_BYTES: usize = 100 * 1024 * 1024;
@@ -48,7 +52,14 @@ fn storage_error(e: StorageError) -> AppError {
     AppError::Internal("Attachment storage unavailable".into())
 }
 
-fn guess_content_type(filename: &str, declared: Option<&str>) -> String {
+fn read_error(e: StorageError) -> AppError {
+    match e {
+        StorageError::NotFound => AppError::NotFound("Attachment unavailable".into()),
+        other => storage_error(other),
+    }
+}
+
+pub(crate) fn guess_content_type(filename: &str, declared: Option<&str>) -> String {
     let declared = declared.unwrap_or("").trim();
     if !declared.is_empty() && !declared.eq_ignore_ascii_case("application/octet-stream") {
         return declared.to_ascii_lowercase();
@@ -178,6 +189,28 @@ pub async fn upload(
     {
         return Err(AppError::BadRequest("Upload one file per request".into()));
     }
+    let attachment =
+        store_attachment(&s.pool, issue, u.id, &name, &content_type, data, None, None).await?;
+    Ok((StatusCode::CREATED, Json(attachment)))
+}
+
+/// Writes the file to storage and records it on the issue. Shared by uploads and
+/// the Jira import; deliberately emits no notifications or activity.
+/// `external_id` marks files copied from another system so a re-run can skip them.
+/// With `workspace`, the issue and its project are locked and checked again when
+/// the row is written, after the file reached storage: if either was archived in
+/// the meantime the file is removed again and the call fails with 404.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn store_attachment(
+    pool: &PgPool,
+    issue: Uuid,
+    uploader: Uuid,
+    filename: &str,
+    content_type: &str,
+    data: bytes::Bytes,
+    external_id: Option<&str>,
+    workspace: Option<Uuid>,
+) -> Result<Attachment, AppError> {
     let id = Uuid::new_v4();
     let store = storage::from_env().map_err(storage_error)?;
     let key = id.to_string();
@@ -186,25 +219,60 @@ pub async fn upload(
         let _ = store.delete(&key).await;
         return Err(storage_error(e));
     }
-    let result = sqlx::query_as(
-        "INSERT INTO attachments(id,issue_id,uploader_id,storage_key,filename,content_type,size) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id,filename,size,content_type",
+    let result = insert_attachment(
+        pool,
+        workspace,
+        id,
+        issue,
+        uploader,
+        &key,
+        filename,
+        content_type,
+        size,
+        external_id,
+    )
+    .await;
+    match result {
+        Ok(row) => Ok(row),
+        Err(e) => {
+            let _ = store.delete(&key).await;
+            Err(e)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_attachment(
+    pool: &PgPool,
+    workspace: Option<Uuid>,
+    id: Uuid,
+    issue: Uuid,
+    uploader: Uuid,
+    key: &str,
+    filename: &str,
+    content_type: &str,
+    size: i64,
+    external_id: Option<&str>,
+) -> Result<Attachment, AppError> {
+    let mut tx = pool.begin().await?;
+    if let Some(workspace) = workspace {
+        lock_active_issue(&mut tx, workspace, issue).await?;
+    }
+    let row = sqlx::query_as(
+        "INSERT INTO attachments(id,issue_id,uploader_id,storage_key,filename,content_type,size,external_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id,filename,size,content_type",
     )
     .bind(id)
     .bind(issue)
-    .bind(u.id)
-    .bind(&key)
-    .bind(&name)
-    .bind(&content_type)
+    .bind(uploader)
+    .bind(key)
+    .bind(filename)
+    .bind(content_type)
     .bind(size)
-    .fetch_one(&s.pool)
-    .await;
-    match result {
-        Ok(row) => Ok((StatusCode::CREATED, Json(row))),
-        Err(e) => {
-            let _ = store.delete(&key).await;
-            Err(e.into())
-        }
-    }
+    .bind(external_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(row)
 }
 #[utoipa::path(delete,operation_id="remove_issue_attachment",path="/api/v1/issues/{issue}/attachments/{id}",params(("issue"=Uuid,Path,description="Issue ID"),("id"=Uuid,Path,description="Attachment ID")),responses((status=204,description="Attachment removed")))]
 pub async fn remove(
@@ -233,6 +301,57 @@ pub async fn remove(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Serve a stored file, or the part of it that the request asks for. Browsers need parts to
+/// seek in media, and to play MP4 files whose index is at the end.
+async fn file_response(
+    key: &str,
+    method: &Method,
+    request_headers: &HeaderMap,
+) -> Result<Response, StorageError> {
+    let store = storage::from_env()?;
+    let total = store.size(key).await?;
+    // HTTP defines ranges for GET only.
+    let range = if method == Method::GET {
+        ByteRange::from_headers(request_headers, total)
+    } else {
+        ByteRange::Full
+    };
+    let (status, content_range, length, body) = match range {
+        ByteRange::Full if method == Method::HEAD => (StatusCode::OK, None, total, Body::empty()),
+        ByteRange::Full => {
+            let body = Body::from_stream(store.get_stream(key).await?.stream);
+            (StatusCode::OK, None, total, body)
+        }
+        ByteRange::Partial(range) => {
+            let content_range = format!("bytes {}-{}/{total}", range.start, range.end - 1);
+            let length = range.end - range.start;
+            let body = Body::from_stream(store.get_range_stream(key, range).await?.stream);
+            (
+                StatusCode::PARTIAL_CONTENT,
+                Some(content_range),
+                length,
+                body,
+            )
+        }
+        ByteRange::Unsatisfiable => (
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            Some(format!("bytes */{total}")),
+            0,
+            Body::empty(),
+        ),
+    };
+
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+    if let Some(value) = content_range.and_then(|v| HeaderValue::from_str(&v).ok()) {
+        headers.insert(header::CONTENT_RANGE, value);
+    }
+    Ok(response)
+}
+
 #[utoipa::path(
     get,
     operation_id = "download_issue_attachment",
@@ -240,15 +359,22 @@ pub async fn remove(
     params(
         ("issue" = Uuid, Path, description = "Issue ID"),
         ("id" = Uuid, Path, description = "Attachment ID"),
-        ("inline" = Option<bool>, Query, description = "Serve for in-browser preview when true/1; ignored for HTML/SVG/XML")
+        ("inline" = Option<bool>, Query, description = "Serve for in-browser preview when true/1; ignored for HTML/SVG/XML"),
+        ("Range" = Option<String>, Header, description = "A single byte range, such as bytes=0-1023")
     ),
-    responses((status = 200, content_type = "application/octet-stream"))
+    responses(
+        (status = 200, content_type = "application/octet-stream"),
+        (status = 206, description = "The requested byte range", content_type = "application/octet-stream"),
+        (status = 416, description = "The byte range lies outside the file")
+    )
 )]
 pub async fn download(
     u: AuthenticatedUser,
     State(s): State<AppState>,
     Path((issue, id)): Path<(Uuid, Uuid)>,
     Query(query): Query<DownloadQuery>,
+    method: Method,
+    request_headers: HeaderMap,
 ) -> Result<Response, AppError> {
     access(&s, issue, u.id).await?;
     let row: (String, Option<String>) = sqlx::query_as(
@@ -261,15 +387,9 @@ pub async fn download(
     .ok_or_else(|| AppError::NotFound("Attachment unavailable".into()))?;
     let (name, stored_type) = row;
     let content_type = guess_content_type(&name, stored_type.as_deref());
-    let object = storage::from_env()
-        .map_err(storage_error)?
-        .get_stream(&id.to_string())
+    let mut response = file_response(&id.to_string(), &method, &request_headers)
         .await
-        .map_err(|e| match e {
-            StorageError::NotFound => AppError::NotFound("Attachment unavailable".into()),
-            other => storage_error(other),
-        })?;
-    let stream = object.stream;
+        .map_err(read_error)?;
     let encoded: String = name.bytes().map(|b| format!("%{b:02X}")).collect();
     let inline = query.inline && allows_inline(&content_type);
     let disposition = if inline {
@@ -278,19 +398,20 @@ pub async fn download(
         format!("attachment; filename*=UTF-8''{encoded}")
     };
 
-    let mut response = Response::new(Body::from_stream(stream));
-    *response.status_mut() = StatusCode::OK;
+    let has_file = response.status() != StatusCode::RANGE_NOT_SATISFIABLE;
     let headers = response.headers_mut();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_str(&content_type)
-            .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
-    );
-    headers.insert(
-        header::CONTENT_DISPOSITION,
-        HeaderValue::from_str(&disposition)
-            .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
-    );
+    if has_file {
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_str(&content_type)
+                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+        );
+        headers.insert(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_str(&disposition)
+                .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+        );
+    }
     headers.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, no-store"),

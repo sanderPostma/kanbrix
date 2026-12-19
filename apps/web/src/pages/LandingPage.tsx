@@ -7,6 +7,7 @@ import {
   ArrowDown, ArrowRight, Check, ChevronDown, ClipboardList, Columns3, Copy, Cpu, FileText,
   GitBranch, GitPullRequest, Package, RotateCcw, Server, Terminal,
 } from "lucide-react";
+import { api } from "../lib/api";
 import { useDocumentMeta } from "../lib/useDocumentMeta";
 import { copyTextToClipboard } from "../lib/utils";
 import { version as featuredVersion } from "../../package.json";
@@ -175,6 +176,16 @@ export function LandingPage({ marketingOnly = false }: { marketingOnly?: boolean
   const previousCardPositions = useRef(new Map<string, DOMRect>());
   const focusedCard = useRef<string | undefined>(undefined);
   const [Board, setBoard] = useState<ComponentType<BoardProps>>(() => DemoBoard);
+  // Unknown until the instance answers, so a closed instance never flashes a sign-up button.
+  const [registrationOpen, setRegistrationOpen] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (marketingOnly) return;
+    let active = true;
+    api.auth.oidcConfig()
+      .then(config => { if (active) setRegistrationOpen(config.registration_enabled !== false); })
+      .catch(() => { if (active) setRegistrationOpen(true); });
+    return () => { active = false; };
+  }, [marketingOnly]);
   useEffect(() => {
     let active = true;
     const load = () => { void import("./DraggableDemo").then(module => {
@@ -309,8 +320,16 @@ export function LandingPage({ marketingOnly = false }: { marketingOnly?: boolean
                 <a className="launch-btn-primary" href={`${import.meta.env.BASE_URL}install/`}>
                   Install with Docker <ArrowRight size={16} aria-hidden="true" />
                 </a>
+              ) : registrationOpen === false ? (
+                <Link className="launch-btn-primary" to="/login">
+                  Sign in <ArrowRight size={16} aria-hidden="true" />
+                </Link>
               ) : (
-                <Link className="launch-btn-primary" to="/register">
+                <Link
+                  className="launch-btn-primary"
+                  to="/register"
+                  style={registrationOpen === null ? { visibility: "hidden" } : undefined}
+                >
                   Create an account <ArrowRight size={16} aria-hidden="true" />
                 </Link>
               )}

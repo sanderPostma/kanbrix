@@ -23,6 +23,7 @@ import { useAuth } from "../../context/AuthContext";
 import { Attachments } from "./Attachments";
 import { CompactRichEditor, Markdown } from "../MarkdownEditor";
 import React, { useMemo, useState, useEffect, useRef } from "react";
+import { createIssueMediaUploader, MediaUploadContext } from "../../lib/mediaUpload";
 import { useIssueForm } from "../../context/useIssueForm";
 import { useConfiguration } from "../../context/useConfiguration";
 import { useWorkspace } from "../../context/WorkspaceContext";
@@ -313,6 +314,14 @@ export function IssueDetailModal({
     });
     return () => { active = false; };
   }, [isOpen, issueId]);
+
+  const uploadMedia = useMemo(
+    () => issueId
+      ? createIssueMediaUploader(issueId, () =>
+          void client.invalidateQueries({ queryKey: ["get", "/api/v1/issues/{issue}/attachments"] }))
+      : null,
+    [issueId, client],
+  );
 
   if (!issue) return null;
 
@@ -639,7 +648,7 @@ export function IssueDetailModal({
     }
   };
 
-  return (
+  const modal = (
     <Modal
       isOpen={isOpen}
       onClose={() => {
@@ -1710,5 +1719,12 @@ export function IssueDetailModal({
         />
       )}
     </Modal>
+  );
+
+  // Rich text inside the issue uploads pasted or dropped media as attachments of this issue.
+  return (
+    <MediaUploadContext.Provider value={canEditIssues ? uploadMedia : null}>
+      {modal}
+    </MediaUploadContext.Provider>
   );
 }

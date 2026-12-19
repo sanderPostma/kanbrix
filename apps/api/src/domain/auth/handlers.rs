@@ -25,6 +25,17 @@ pub async fn register(
     jar: CookieJar,
     Json(payload): Json<RegisterRequest>,
 ) -> Result<(CookieJar, impl IntoResponse), AppError> {
+    // With open registration off, only invited people can sign up. The invitation is
+    // claimed in the same transaction as the account, so an invalid token creates nothing.
+    let has_invitation = payload
+        .invitation_token
+        .as_deref()
+        .is_some_and(|token| !token.trim().is_empty());
+    if !state.config.allow_registration && !has_invitation {
+        return Err(AppError::Forbidden(
+            "Registration on this instance is by invitation only.".into(),
+        ));
+    }
     if !state.config.allow_local_login && OidcConfig::from_env(&state.config).is_some() {
         return Err(AppError::Forbidden(
             "Local registration is disabled. Please sign in with SSO.".into(),

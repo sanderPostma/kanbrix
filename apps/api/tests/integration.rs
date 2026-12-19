@@ -1,5 +1,7 @@
 #[path = "integration/attachments_test.rs"]
 mod attachments_test;
+#[path = "integration/auth_registration_test.rs"]
+mod auth_registration_test;
 #[path = "integration/mention_notifications_test.rs"]
 mod mention_notifications_test;
 #[path = "integration/personal_access_tokens_test.rs"]
@@ -14,6 +16,12 @@ mod security_endpoints_test;
 mod support;
 #[path = "integration/sync_import_test.rs"]
 mod sync_import_test;
+#[path = "integration/sync_jira_attachments_test.rs"]
+mod sync_jira_attachments_test;
+#[path = "integration/sync_jira_content_test.rs"]
+mod sync_jira_content_test;
+#[path = "integration/sync_jira_sprints_test.rs"]
+mod sync_jira_sprints_test;
 #[path = "integration/ticket_tools_test.rs"]
 mod ticket_tools_test;
 #[path = "integration/workspace_roles_test.rs"]
