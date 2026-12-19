@@ -142,6 +142,10 @@ pub fn routes() -> Router<AppState> {
             "/{workspace_id}/sync/runs/{run_id}/report",
             get(import_runs::report),
         )
+        .route(
+            "/{workspace_id}/sync/runs/{run_id}/retry",
+            post(import_runs::retry),
+        )
         .route("/{workspace_id}/sync/seed-demo", post(sync::seed_demo))
         .route(
             "/{workspace_id}/teams",

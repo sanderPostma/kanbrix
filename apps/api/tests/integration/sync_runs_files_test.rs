@@ -222,7 +222,7 @@ async fn bytes_of(pool: &PgPool, issue: Uuid, external: &str) -> Vec<u8> {
 
 /// The description and the comments of the issue, with the id of every stored copy in a link
 /// replaced by the id Jira gave the file, so that two copies of the same import can be compared.
-async fn texts_of(pool: &PgPool, issue: Uuid) -> Vec<String> {
+pub(super) async fn texts_of(pool: &PgPool, issue: Uuid) -> Vec<String> {
     let copies: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT id, external_id FROM attachments WHERE issue_id = $1 AND external_id IS NOT NULL",
     )
