@@ -3,6 +3,7 @@
 
 use crate::common::auth::AuthenticatedUser;
 use crate::common::error::AppError;
+use crate::common::quiet::Writes;
 use crate::common::state::AppState;
 use crate::domain::issues::attachments::{
     guess_content_type, is_active_content, store_attachment, Attachment, MAX_BYTES,
@@ -453,6 +454,7 @@ where
             attachment,
             data,
             response_type.as_deref(),
+            Writes::Normal,
             None,
         )
         .await;
@@ -469,7 +471,15 @@ where
             }
         }
     }
-    relink_placeholders(pool, job.workspace_id, issue_id, job.listed, None).await?;
+    relink_placeholders(
+        pool,
+        job.workspace_id,
+        issue_id,
+        job.listed,
+        Writes::Normal,
+        None,
+    )
+    .await?;
     Ok(ImportAttachmentsResponse {
         imported,
         skipped,
@@ -552,6 +562,7 @@ pub(crate) async fn store_downloaded(
     file: &SourceAttachment,
     data: Bytes,
     served_type: Option<&str>,
+    writes: Writes,
     guard: Option<FileGuard>,
 ) -> Result<Attachment, AppError> {
     let content_type = stored_content_type(&file.filename, served_type, file.mime_type.as_deref());
@@ -564,6 +575,7 @@ pub(crate) async fn store_downloaded(
         data,
         Some(&file.id),
         Some(workspace_id),
+        writes,
         guard,
     )
     .await
@@ -679,6 +691,7 @@ pub(crate) async fn relink_placeholders(
     workspace_id: Uuid,
     issue_id: Uuid,
     attachments: &[SourceAttachment],
+    writes: Writes,
     guard: Option<FileGuard>,
 ) -> Result<(), AppError> {
     let ids: Vec<&str> = attachments.iter().map(|a| a.id.as_str()).collect();
@@ -695,7 +708,7 @@ pub(crate) async fn relink_placeholders(
     }
     let mut tx = match guard {
         Some(guard) => guard.begin(pool).await?,
-        None => pool.begin().await?,
+        None => writes.begin(pool).await?,
     };
     lock_active_issue(&mut tx, workspace_id, issue_id).await?;
     // The files that are stored are read with the issue locked: a file that another copy stored

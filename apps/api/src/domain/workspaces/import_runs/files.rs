@@ -61,6 +61,7 @@ use super::store::{
     self, FileGuard, Phase, StepState, MOVED_SINCE, NO_LONGER_IN_JIRA, PROJECT_UNKNOWN,
 };
 use crate::common::error::AppError;
+use crate::common::quiet::Writes;
 use crate::domain::issues::attachments::MAX_BYTES;
 use crate::domain::workspaces::jira_attachments::{
     before_download, download_failure, is_partial, listing_problem, relink_placeholders,
@@ -690,6 +691,7 @@ impl Step<'_> {
                 run.workspace_id,
                 issue_id,
                 &issue.listed,
+                Writes::Quiet,
                 Some(guard),
             )
             .await
@@ -1167,6 +1169,7 @@ async fn store_and_link(
             file,
             data,
             served_type.as_deref(),
+            Writes::Quiet,
             Some(guard_of(job)),
         ),
     )
@@ -1212,6 +1215,7 @@ async fn link_and_finish(job: &FileJob, issue: &IssueFacts) -> FileEnd {
         job.run.workspace_id,
         issue_id,
         &issue.listed,
+        Writes::Quiet,
         Some(guard_of(job)),
     )
     .await

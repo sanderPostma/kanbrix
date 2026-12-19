@@ -38,6 +38,8 @@ mod sync_runs_files_test;
 mod sync_runs_issues_test;
 #[path = "integration/sync_runs_lanes_test.rs"]
 mod sync_runs_lanes_test;
+#[path = "integration/sync_runs_quiet_test.rs"]
+mod sync_runs_quiet_test;
 #[path = "integration/sync_runs_report_test.rs"]
 mod sync_runs_report_test;
 #[path = "integration/sync_runs_retry_test.rs"]

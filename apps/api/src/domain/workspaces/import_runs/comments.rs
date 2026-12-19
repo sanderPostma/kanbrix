@@ -49,6 +49,7 @@ use super::store::{
     self, Charge, Phase, StepState, MOVED_SINCE, NO_LONGER_IN_JIRA, PROJECT_UNKNOWN,
 };
 use crate::common::error::AppError;
+use crate::common::quiet;
 use crate::domain::workspaces::import_people::{self, MemberIndex};
 use crate::domain::workspaces::jira_content::{
     lock_active_issue, thread_file_facts, upsert_comments, JiraComment, JiraFetchError,
@@ -548,7 +549,7 @@ async fn count_attempt(job: &ThreadJob) -> ThreadEnd {
 async fn try_write(job: &ThreadJob, comments: &[JiraComment]) -> Result<Wrote, WriteError> {
     let members = import_people::workspace_members(&job.pool, job.run.workspace_id).await?;
     let index = MemberIndex::new(&members);
-    let mut tx = job.pool.begin().await?;
+    let mut tx = quiet::begin(&job.pool).await?;
     if !store::share_run(&mut tx, Phase::COMMENTS, job.run_id).await? {
         return Ok(Wrote::Discarded);
     }

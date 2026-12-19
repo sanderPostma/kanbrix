@@ -17,6 +17,7 @@ use super::store::{
     self, Charge, ClaimedRow, Phase, StepState, MOVED_IN_JIRA, NO_LONGER_IN_JIRA, PROJECT_UNKNOWN,
 };
 use crate::common::error::AppError;
+use crate::common::quiet;
 use crate::domain::workspaces::import_people::{self, Member, MemberIndex};
 use crate::domain::workspaces::import_write::{
     create_labels, find_existing, import_item, lock_matching_issues, LabelCache, WriteContext,
@@ -433,7 +434,7 @@ async fn write_issues(
     batch: Batch<'_>,
     mut labels: LabelCache,
 ) -> Result<Wrote, WriteError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = quiet::begin(pool).await?;
     // The run is shared and the lane's rows are locked, in `seq` order, before anything else. If
     // one is no longer this lane's (its claim ran out and another lane took it, or the run was
     // cancelled) nothing at all is written.
