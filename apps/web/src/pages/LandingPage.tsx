@@ -1,32 +1,33 @@
-import { Suspense, lazy, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { DemoBoard, initial, stages, tasks, type BoardProps } from "./DemoBoard";
 import { LandingBoardPreview } from "./LandingBoardPreview";
 import type { ComponentType } from "react";
 import { Link } from "react-router-dom";
 import {
   ArrowDown, ArrowRight, Check, ChevronDown, ClipboardList, Columns3, Copy, Cpu, FileText,
-  GitBranch, GitPullRequest, Package, RotateCcw, Server, Terminal,
+  GitPullRequest, Package, Server, Terminal,
 } from "lucide-react";
 import { useDocumentMeta } from "../lib/useDocumentMeta";
 import { copyTextToClipboard } from "../lib/utils";
 import { version as featuredVersion } from "../../package.json";
+import { ReleaseWorkflow } from "./ReleaseWorkflow";
 import "./landing.css";
 
 const stableVersion = "1.3.0";
 const dockerQuickstart = `git clone https://github.com/toozuuu/kanbrix.git\ncd kanbrix\ndocker compose -f docker-compose.yml -f docker-compose.prebuilt.yml up -d --no-build --pull always --wait`;
 
 export const LANDING_DESCRIPTION =
-  "Self-host Kanbrix v1.3.0, a fast Rust + React open-source Jira alternative & software forge (AGPL-3.0) with Kanban/Scrum boards, project docs, native Git hosting, PRs with AI code review, CI/CD Actions, OCI/package registry, Keycloak SSO, SCIM 2.0, and MCP—running on as little as 1 vCPU and 1 GB RAM.";
+  "Self-host Kanbrix, an open-source Jira alternative with Kanban and Scrum boards, project docs, Git hosting, AI code review and CI/CD. Start with 1 vCPU and 1 GB RAM.";
 
 export const LANDING_FEATURES = [
   {
     icon: GitPullRequest,
     title: "Native Git hosting, PRs & AI code review",
-    body: "Host bare Git repositories right alongside your boards—with Smart HTTP push/pull, Pull Requests, and built-in CI/CD.",
+    body: "Host Git repositories alongside your boards. Push and pull over Smart HTTP, review pull requests and run CI/CD jobs.",
     details: [
       "Browse branches, tags, line-numbered code, verified commit badges, and .tar.gz archives, protected by branch protection rules and OpenSSH keys.",
       "Review Pull Requests with unified diffs, inline comments, Merge/Squash/Rebase, automatic Closes KEY-123 issue closing, and one-click AI Code Review.",
-      "Run self-hosted Kanbrix Actions CI runners with masked secrets, terminal logs, and AI failure triage—plus a built-in OCI (/v2/), npm, Cargo & generic registry.",
+      "Run Kanbrix Actions on your own servers with masked secrets, terminal logs and AI help for failed jobs. Publish OCI images, npm packages, Cargo crates and other files to the built-in registry.",
     ],
   },
   {
@@ -148,10 +149,6 @@ const ARCHITECTURE_SPECS = [
   { label: "Minimum VPS", value: "1 vCPU · 1 GB RAM · 10 GB SSD" },
 ];
 
-const HeroThreeScene = lazy(() =>
-  import("./HeroThreeScene").then((module) => ({ default: module.HeroThreeScene })),
-);
-
 const useBoardLayoutEffect = typeof window === "undefined" ? useEffect : useLayoutEffect;
 
 export function LandingPage({ marketingOnly = false }: { marketingOnly?: boolean }) {
@@ -164,10 +161,7 @@ export function LandingPage({ marketingOnly = false }: { marketingOnly?: boolean
   const [notice, setNotice] = useState("");
   const [shareUrl, setShareUrl] = useState("");
   const [copiedCmd, setCopiedCmd] = useState(false);
-  const [mounted, setMounted] = useState(false);
-  const [heroPointer, setHeroPointer] = useState({ x: 0, y: 0 });
   useEffect(() => {
-    setMounted(true);
     const saved = new URLSearchParams(window.location.search).get("demo");
     if (saved && /^[012]{3}$/.test(saved)) setPositions([...saved].map(Number));
   }, []);
@@ -301,8 +295,8 @@ export function LandingPage({ marketingOnly = false }: { marketingOnly?: boolean
             </div>
             <h1>Issue tracking &amp; software forge on your hardware.</h1>
             <p>
-              Plan sprints, track issues, write project docs, host Git repos with AI-reviewed PRs, run CI/CD Actions,
-              and publish OCI packages in one fast Rust workspace—running on as little as 1 vCPU and 1 GB RAM.
+              Plan sprints, track issues and write docs alongside your Git repos. Review pull requests with AI,
+              run CI/CD jobs and publish OCI images. Kanbrix runs on as little as 1 vCPU and 1 GB RAM.
             </p>
             <div className="launch-actions">
               {marketingOnly ? (
@@ -325,62 +319,7 @@ export function LandingPage({ marketingOnly = false }: { marketingOnly?: boolean
             </section>
           </div>
 
-          <div
-            className="release-preview"
-            onPointerMove={(e) => {
-              const rect = e.currentTarget.getBoundingClientRect();
-              if (!rect.width || !rect.height) return;
-              setHeroPointer({
-                x: ((e.clientX - rect.left) / rect.width) * 2 - 1,
-                y: ((e.clientY - rect.top) / rect.height) * 2 - 1,
-              });
-            }}
-            onPointerLeave={() => setHeroPointer({ x: 0, y: 0 })}
-          >
-            {mounted && (
-              <Suspense fallback={null}>
-                <HeroThreeScene stage={positions[0]} pointer={heroPointer} />
-              </Suspense>
-            )}
-            <div className="release-preview-content">
-              <div className="release-heading">
-                <span><GitBranch size={16} aria-hidden="true" /> Release workflow</span>
-                <span className="release-key">{tasks[0].key}</span>
-              </div>
-              <fieldset className="release-track" aria-label="Release workflow stages">
-                <div className="release-track-line"><i style={{ width: `${positions[0] * 50}%` }} /></div>
-                {stages.map((stage, i) => (
-                  <button
-                    type="button"
-                    key={stage}
-                    className="release-stop"
-                    data-reached={i <= positions[0]}
-                    aria-pressed={i === positions[0]}
-                    onClick={() => move(0, i)}
-                  >
-                    <span aria-hidden="true">
-                      {i < positions[0] || (i === 2 && positions[0] === 2) ? <Check size={13} /> : <i />}
-                    </span>
-                    {stage}
-                  </button>
-                ))}
-              </fieldset>
-              <div className="release-ticket">
-                <div className="release-ticket-body" key={positions[0]}>
-                  <span className="release-state">{stages[positions[0]]}</span>
-                  <h2>{tasks[0].title}</h2>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => move(0)}
-                  aria-label={`${tasks[0].title}: ${["start work", "complete work", "reopen issue"][positions[0]]}`}
-                >
-                  {["Start work", "Mark done", "Reopen issue"][positions[0]]}
-                  {positions[0] === 2 ? <RotateCcw size={15} aria-hidden="true" /> : <ArrowRight size={15} aria-hidden="true" />}
-                </button>
-              </div>
-            </div>
-          </div>
+          <ReleaseWorkflow stage={positions[0]} onMove={next => move(0, next)} />
         </section>
 
         <LandingBoardPreview
@@ -399,7 +338,7 @@ export function LandingPage({ marketingOnly = false }: { marketingOnly?: boolean
         <section id="features" className="launch-section" aria-labelledby="features-heading">
           <div className="launch-section-head">
             <h2 id="features-heading">Project planning and development tools</h2>
-            <p>Everything your engineering team needs in one coherent workspace—without per-seat bloat.</p>
+            <p>Keep issues, code and releases together without paying per seat.</p>
           </div>
 
           <div className="launch-spotlights">
@@ -472,8 +411,8 @@ export function LandingPage({ marketingOnly = false }: { marketingOnly?: boolean
           <div className="launch-section-head">
             <h2 id="hardware-heading">Hardware &amp; server requirements</h2>
             <p>
-              Because Kanbrix compiles to a single native Rust binary instead of a heavy JVM or Node runtime,
-              your entire team can run on modest hardware—from a $5/mo VPS or Raspberry Pi up to Kubernetes.
+              The Kanbrix server runs as a single Rust binary. You can start on a Raspberry Pi or a $5/month VPS
+              and move to Kubernetes as your team grows.
             </p>
           </div>
 
