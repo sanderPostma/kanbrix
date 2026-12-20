@@ -1,5 +1,5 @@
 import type React from 'react';
-import { sanitizeRichText } from "../../lib/richText";
+import { addTaskCheckboxes, sanitizeRichText } from "../../lib/richText";
 
 type MarkdownRendererProps = {
     content: string;
@@ -10,7 +10,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
     content,
     className = '',
 }) => {
-    const sanitizedContent = sanitizeRichText(content);
+    const sanitizedContent = addTaskCheckboxes(sanitizeRichText(content));
 
     return (
         <div
