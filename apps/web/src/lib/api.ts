@@ -32,6 +32,9 @@ export type {
 } from "./api/workspaces";
 export type { BackupRecord, BackupSettingsResponse } from "./api/systemBackups";
 
+/** Issues per page when a request names no limit; matches DEFAULT_ISSUE_PAGE in the API. */
+const ISSUE_PAGE_SIZE = 500;
+
 export const api = {
   configuration: configurationApi,
   auth: authApi,
@@ -460,6 +463,8 @@ export const api = {
         type?: string;
         priority?: string;
         sprint_id?: string;
+        active_sprint?: boolean;
+        exclude_completed_sprints?: boolean;
         search?: string;
         limit?: number;
         offset?: number;
@@ -471,7 +476,8 @@ export const api = {
         flagged?: boolean;
         label_id?: string;
         label_ids?: string[];
-      } = {}
+      } = {},
+      signal?: AbortSignal,
     ) => {
       const params = new URLSearchParams();
       Object.entries(filters).forEach(([k, v]) => {
@@ -484,7 +490,18 @@ export const api = {
         }
       });
       const qs = params.toString();
-      return request<Issue[]>(`/projects/${projectId}/issues${qs ? `?${qs}` : ""}`);
+      return request<Issue[]>(`/projects/${projectId}/issues${qs ? `?${qs}` : ""}`, { signal });
+    },
+    /** Every issue the planning page shows, page by page: those not in a completed sprint. */
+    listOpenSprints: async (projectId: string, signal?: AbortSignal): Promise<Issue[]> => {
+      // An issue that moves while the pages load can appear twice.
+      const issues = new Map<string, Issue>();
+      for (let offset = 0; ; offset += ISSUE_PAGE_SIZE) {
+        // No limit: the API caps a requested limit at 101.
+        const page = await api.issues.list(projectId, { exclude_completed_sprints: true, offset }, signal);
+        for (const issue of page) issues.set(issue.id, issue);
+        if (page.length < ISSUE_PAGE_SIZE) return [...issues.values()];
+      }
     },
     create: (
       projectId: string,

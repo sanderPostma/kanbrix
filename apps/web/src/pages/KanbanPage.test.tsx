@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { KanbanPage } from "./KanbanPage";
 import { api } from "../lib/api";
 import type { ProjectBoard } from "../types";
@@ -71,13 +71,13 @@ describe("KanbanPage column editing permissions", () => {
     vi.spyOn(api.issues, "list").mockResolvedValue([]);
   });
 
-  function renderKanban() {
+  function renderKanban(entry = "/board?view=board") {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
     return render(
       <QueryClientProvider client={client}>
-        <MemoryRouter initialEntries={["/board?view=board"]}>
+        <MemoryRouter initialEntries={[entry]}>
           <KanbanPage
             onIssueClick={vi.fn()}
             onAddIssueToStatus={vi.fn()}
@@ -140,6 +140,51 @@ describe("KanbanPage column editing permissions", () => {
       "proj-1",
       expect.objectContaining({ board_id: "board-bugs", type: "Bug", status_id: "st-1" }),
     );
+  });
+
+  it("opens a board on the running sprint and can show all sprints again", async () => {
+    workspaceRole = "Owner";
+    vi.spyOn(api.projects.boards, "list").mockResolvedValue([
+      {
+        id: "board-1",
+        project_id: "proj-1",
+        name: "Board",
+        position: 1000,
+        filter_params: { sprint: "active" },
+        is_default: true,
+        created_at: "2026-01-01",
+        updated_at: "2026-01-01",
+      },
+    ]);
+
+    vi.spyOn(api.sprints, "list").mockResolvedValue([
+      { id: "sp-12", project_id: "proj-1", name: "Sprint 12", status: "active", created_at: "2026-01-20" },
+      { id: "sp-11", project_id: "proj-1", name: "Sprint 11", status: "completed", created_at: "2026-01-05" },
+    ]);
+
+    // The board's saved filter must be applied by the page, so the address does not name it.
+    window.history.pushState({}, "", "/kanban");
+    onTestFinished(() => window.history.pushState({}, "", "/"));
+    renderKanban("/kanban?view=board");
+    await waitFor(() => {
+      expect(api.issues.list).toHaveBeenLastCalledWith(
+        "proj-1",
+        expect.objectContaining({ active_sprint: true, sprint_id: undefined, status_id: "st-1" }),
+      );
+    });
+
+    const sprint = screen.getByRole("combobox", { name: "Filter board by sprint" });
+    expect(sprint).toHaveDisplayValue("Active sprint: Sprint 12");
+    // The sprint is a filter like any other, so it can be saved and cleared.
+    expect(screen.getByRole("button", { name: "Save filter" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Clear filters" })).toBeInTheDocument();
+    fireEvent.change(sprint, { target: { value: "" } });
+    await waitFor(() => {
+      expect(api.issues.list).toHaveBeenLastCalledWith(
+        "proj-1",
+        expect.objectContaining({ active_sprint: undefined, sprint_id: undefined }),
+      );
+    });
   });
 
   it("shows board tabs and allows saving modified filters back to the active board", async () => {
