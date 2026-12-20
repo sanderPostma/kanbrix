@@ -176,29 +176,6 @@ pub async fn preview(
     Ok(Json(result))
 }
 
-fn jira_description(value: &Value) -> Option<String> {
-    if let Some(text) = value.as_str() {
-        return Some(text.to_owned());
-    }
-    if let Some(text) = value.get("text").and_then(Value::as_str) {
-        return Some(text.to_owned());
-    }
-    if value.get("type").and_then(Value::as_str) == Some("hardBreak") {
-        return Some("\n".into());
-    }
-    let parts: Vec<_> = value
-        .get("content")?
-        .as_array()?
-        .iter()
-        .filter_map(jira_description)
-        .collect();
-    let separator = match value.get("type").and_then(Value::as_str) {
-        Some("paragraph" | "heading") => "",
-        _ => "\n",
-    };
-    Some(parts.join(separator))
-}
-
 async fn preview_jira(
     base_url: Option<&str>,
     allowed_origins: &[String],
@@ -410,7 +387,9 @@ async fn preview_jira_with_client(
                 .and_then(Value::as_str)
                 .unwrap_or("Untitled issue")
                 .to_string();
-            let description = fields.get("description").and_then(jira_description);
+            let description = fields
+                .get("description")
+                .and_then(super::jira_adf::adf_to_html);
             let status = fields
                 .pointer("/status/name")
                 .and_then(Value::as_str)
@@ -2906,6 +2885,9 @@ mod sync_tests {
         server.abort();
         assert_eq!(result.issues.len(), 600);
         assert_eq!(result.issues[599].external_id, "SRC-600");
-        assert_eq!(result.issues[599].description.as_deref(), Some("Details"));
+        assert_eq!(
+            result.issues[599].description.as_deref(),
+            Some("<p>Details</p>")
+        );
     }
 }
