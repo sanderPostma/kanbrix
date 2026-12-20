@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod byte_range;
 pub mod cache;
 pub mod error;
 pub mod live;

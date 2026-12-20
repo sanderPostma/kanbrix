@@ -189,196 +189,187 @@
   color: hsl(var(--muted-foreground));
 }
 
-/* Blueprint Release Workflow Instrument */
+/* Interactive release preview */
+@property --release-progress {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 0;
+}
+
 .release-preview {
-  position: relative;
-  overflow: hidden;
-  --preview-ink: #0b1e36;
-  --preview-paper: #f4f8ff;
-  --preview-line: #3b5f8f;
-  --preview-accent: #66b2ff;
-  align-self: center;
+  --signal: #91caff;
+  --release-progress: 0;
+  container-type: inline-size;
   min-width: 0;
-  padding: clamp(1.25rem, 2.8vw, 2rem);
-  border-radius: 16px;
-  border: 1px solid #1f3c63;
-  color: var(--preview-paper);
-  background-color: var(--preview-ink);
-  background-image:
-    radial-gradient(circle at 74% 32%, rgb(56 189 248 / 0.16), transparent 56%),
-    linear-gradient(to right, rgb(102 178 255 / 0.06) 1px, transparent 1px),
-    linear-gradient(to bottom, rgb(102 178 255 / 0.06) 1px, transparent 1px);
-  background-size: auto, 24px 24px, 24px 24px;
-  box-shadow: 0 24px 48px -20px rgb(11 30 54 / 0.55);
+  overflow: hidden;
+  border: 1px solid #264a7a;
+  border-radius: 22px;
+  background: #0c1c38;
+  color: #f6f9ff;
+  box-shadow: 0 24px 52px -26px #06172f99;
 }
 
-.release-three-canvas {
-  position: absolute;
-  inset: 0;
-  z-index: 0;
-  pointer-events: none;
-  opacity: 0.92;
+.release-preview[data-stage="1"] {
+  --signal: #ffe190;
+  --release-progress: 0.5;
 }
 
-.release-preview-content {
-  position: relative;
-  z-index: 1;
+.release-preview[data-stage="2"] {
+  --signal: #70ebc4;
+  --release-progress: 1;
 }
 
-.release-heading,
-.release-heading > span:first-child,
-.release-ticket button {
+.release-heading, .release-ticket, .release-meta, .release-ticket button {
   display: flex;
   align-items: center;
-  gap: 0.5rem;
+  gap: 8px;
 }
 
 .release-heading {
-  justify-content: space-between;
-  padding-bottom: 0.875rem;
-  border-bottom: 1px solid rgb(102 178 255 / 0.22);
-  font-size: 0.875rem;
-  font-weight: 600;
+  padding: 20px 5% 12px;
+  font-size: 0.94rem;
+  font-weight: 650;
 }
-
-.release-key {
-  font-family: var(--font-code);
-  font-size: 0.75rem;
-  padding: 2px 8px;
-  border-radius: 6px;
-  background: rgb(102 178 255 / 0.14);
-  color: #b7d7ff;
+.release-heading svg { color: #91caff; }
+.release-heading span {
+  margin-left: auto;
+  color: #bad1ee;
+  font: 0.75rem var(--font-code, monospace);
 }
 
 .release-track {
-  position: relative;
+  --sky: clamp(128px, 33cqw, 198px);
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  width: 100%;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  position: relative;
   min-width: 0;
-  min-inline-size: 0;
-  margin: 1.75rem 0;
+  margin: 0;
   padding: 0;
   border: 0;
 }
 
-.release-track-line {
+.release-sky {
   position: absolute;
-  top: 0.7rem;
-  left: 16.666%;
-  right: 16.666%;
-  height: 2px;
-  background: var(--preview-line);
+  inset: 0 0 auto;
+  height: var(--sky);
   pointer-events: none;
+  background: radial-gradient(ellipse at 50% 110%, #538ffd 0%, #1c4387 42%, transparent 76%);
 }
-
-.release-track-line i {
-  display: block;
-  height: 100%;
-  background: var(--preview-accent);
+.release-sky > svg { width: 100%; height: 100%; }
+.release-route { stroke: #bbe3ffb3; stroke-width: 2; stroke-dasharray: 4 6; fill: none; }
+.release-trail {
+  stroke: var(--signal);
+  stroke-dasharray: 100;
+  stroke-dashoffset: calc(100 - var(--release-progress) * 100);
 }
+.release-craft {
+  position: absolute;
+  width: clamp(50px, 13cqw, 78px);
+  /* Evaluate the route's quadratic Bézier in its 600 by 180 viewBox. */
+  --t: var(--release-progress);
+  top: calc((117 - 200 * var(--t) + 128 * var(--t) * var(--t)) * 100% / 180);
+  left: calc((100 + 400 * var(--t)) * 100% / 600);
+  transform: translate(-50%, -50%);
+  filter: drop-shadow(0 0 14px #4baaff99);
+}
+.release-craft svg { width: 100%; }
+.release-flame { transform-origin: 40px 58px; }
 
 .release-stop {
+  display: flex;
   position: relative;
-  display: grid;
-  min-height: 44px;
-  justify-items: center;
-  align-content: start;
-  gap: 0.5rem;
-  border-radius: 6px;
-  font-size: 0.75rem;
-  color: #b7d0ef;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: calc(var(--sky) + 10px) 0 14px;
+  color: #bdd0ee;
+  font-size: clamp(0.75rem, 2.8cqw, 0.9rem);
 }
-
-.release-stop[aria-pressed="true"] {
-  color: var(--preview-paper);
-  font-weight: 650;
-}
-
-.release-stop:focus-visible {
-  outline: 2px solid var(--preview-accent);
-  outline-offset: 2px;
-}
-
-.release-stop > span {
+.release-stop strong { font-weight: 550; }
+.release-stop span {
   display: grid;
   place-items: center;
-  width: 1.5rem;
-  height: 1.5rem;
-  border: 2px solid var(--preview-line);
+  width: 18px;
+  height: 18px;
+  border: 2px solid #829ec5;
   border-radius: 50%;
-  background: var(--preview-ink);
+  color: #0c1c38;
 }
-
-.release-stop[data-reached="true"] > span {
-  color: var(--preview-ink);
-  background: var(--preview-accent);
-  border-color: var(--preview-accent);
-}
-
-.release-stop[aria-pressed="true"] > span {
-  box-shadow: 0 0 0 4px rgb(102 178 255 / 0.25);
-}
-
-.release-stop:is(:hover, :focus-visible) > span {
-  border-color: var(--preview-accent);
-}
-
-.release-stop > span i {
-  width: 0.375rem;
-  height: 0.375rem;
-  border-radius: 50%;
-  background: currentColor;
-}
-
-.release-stop[data-reached="true"] > span i {
-  background: var(--preview-ink);
-}
+.release-stop[data-reached="true"] span { background: var(--signal); border-color: var(--signal); }
+.release-stop[aria-pressed="true"] { color: var(--signal); }
+.release-stop[aria-pressed="true"] span:empty { box-shadow: inset 0 0 0 3px #0c1c38; }
+.release-stop:is(:hover, :focus-visible) strong { text-decoration: underline; text-underline-offset: 4px; }
+.release-preview button:focus-visible { outline: 2px solid white; outline-offset: -3px; }
 
 .release-ticket {
-  position: relative;
-  padding: clamp(1rem, 2vw, 1.35rem);
-  border-radius: 10px;
-  background: rgb(244 248 255 / 0.94);
-  -webkit-backdrop-filter: blur(10px);
-  backdrop-filter: blur(10px);
-  color: var(--preview-ink);
-  box-shadow: 0 12px 28px -12px rgb(0 0 0 / 0.45);
+  margin: 4px 4% 5%;
+  padding: 4%;
+  gap: 14px;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  border-radius: 14px;
+  background: #f5f8ff;
+  color: #0c1c38;
 }
-
+.release-meta {
+  color: #48607b;
+  font: 600 0.75rem var(--font-code, monospace);
+}
+.release-meta span {
+  padding: 4px 9px;
+  border-radius: 16px;
+  color: #154583;
+  background: #dceaff;
+  font: 600 0.75rem var(--font-ui, sans-serif);
+}
+.release-preview[data-stage="1"] .release-meta span { color: #764300; background: #ffedc1; }
+.release-preview[data-stage="2"] .release-meta span { color: #075744; background: #c4f6e5; }
 .release-ticket h2 {
-  margin: 0.25rem 0 1rem;
-  font-size: clamp(1.25rem, 2.1vw, 1.65rem);
-  font-weight: 650;
-  letter-spacing: -0.025em;
+  margin: 6px 0 0;
+  font-size: clamp(1.1rem, 4.4cqw, 1.45rem);
+  font-weight: 680;
   line-height: 1.25;
+  letter-spacing: -0.035em;
 }
-
-.release-state {
-  font-family: var(--font-code);
-  font-size: 0.75rem;
-  font-weight: 600;
-  color: #0c66e4;
-}
-
 .release-ticket button {
-  min-height: 40px;
-  padding: 0.45rem 0.9rem;
-  border-radius: 7px;
-  color: var(--preview-paper);
-  background: var(--preview-ink);
+  justify-content: center;
+  min-height: 44px;
+  min-width: 143px;
+  padding: 10px 14px;
+  border-radius: 9px;
+  color: white;
+  background: #145cd4;
   font-size: 0.875rem;
   font-weight: 600;
-  transition: background-color 150ms ease;
+}
+.release-ticket button:hover { background: #1049a7; }
+@container (max-width: 440px) {
+  .release-ticket button { width: 100%; }
+  .release-stop { flex-direction: column; }
 }
 
-.release-ticket button:hover {
-  background: #173a69;
-}
-
-.release-ticket button:focus-visible {
-  outline: 2px solid var(--preview-ink);
-  outline-offset: 2px;
+@media (prefers-reduced-motion: no-preference) {
+  .release-preview { transition: --release-progress 650ms ease-in-out; }
+  .release-craft svg { animation: release-hover 2.8s ease-in-out infinite alternate; }
+  .release-flame { animation: release-thrust 260ms ease-in-out infinite alternate; }
+  .release-meta span { animation: release-enter 280ms ease-out; }
+  .release-stop span, .release-ticket button svg { transition: transform 180ms ease; }
+  .release-stop:hover span { transform: scale(1.2); }
+  .release-ticket button:hover svg { transform: translateX(3px); }
+  .release-burst {
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    border: 5px dotted var(--signal);
+    animation: release-celebrate 650ms 450ms ease-out both;
+  }
+  @keyframes release-celebrate {
+    from { opacity: 0; transform: scale(.65); }
+    25% { opacity: 1; }
+    to { opacity: 0; transform: scale(1.9); }
+  }
+  @keyframes release-hover { to { transform: translateY(-4px) rotate(4deg); } }
+  @keyframes release-thrust { to { transform: scaleY(.65); } }
 }
 
 /* Interactive Sample Board Window */
@@ -1094,15 +1085,6 @@
   }
   .release-preview {
     animation: release-enter 450ms ease-out both;
-  }
-  .release-ticket-body {
-    animation: release-enter 240ms ease-out both;
-  }
-  .release-track-line i {
-    transition: width 340ms var(--motion-ease, ease);
-  }
-  .release-stop > span {
-    transition: background-color 220ms, border-color 220ms, box-shadow 220ms;
   }
   .demo-meter > span {
     transition: transform 360ms var(--motion-ease, ease);
