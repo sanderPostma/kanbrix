@@ -122,7 +122,13 @@ export function SprintPlanning({
   };
 
   const activeSprints = useMemo(() => sprints.filter((s) => s.status === "active"), [sprints]);
-  const plannedSprints = useMemo(() => sprints.filter((s) => s.status === "planned"), [sprints]);
+  const plannedSprints = useMemo(
+    () => sprints
+      .filter((s) => s.status === "planned")
+      .sort((a, b) =>
+        (a.start_date ?? "9999").localeCompare(b.start_date ?? "9999") || a.created_at.localeCompare(b.created_at)),
+    [sprints],
+  );
   const assignableSprints = useMemo(
     () => sprints.filter((s) => s.status === "active" || s.status === "planned"),
     [sprints],
