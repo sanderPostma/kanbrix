@@ -72,3 +72,72 @@ async fn remote_imports_match_by_source_and_leave_ambiguous_legacy_issues_untouc
     );
     cleanup(&pool, &[owner]).await;
 }
+
+#[tokio::test]
+async fn imported_issues_keep_their_source_key_numbers() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let route = format!("/api/v1/workspaces/{}/sync/import", owner.workspace_id);
+    let issue = |key: &str| {
+        json!({"external_id": key, "title": format!("Issue {key}"), "status": "Todo",
+               "issue_type": "task", "priority": "medium"})
+    };
+
+    // Jira returns newest first with gaps in the keys; one row has a foreign key.
+    let first = json_request(
+        &app,
+        &owner.token,
+        Method::POST,
+        &route,
+        json!({
+            "source_id": "jira:keys", "project_name": "Keyed import", "project_key": "KEYD",
+            "issues": [issue("KEYD-7"), issue("OTHER-1"), issue("KEYD-3")],
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    let project = first["project_id"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    let second = json_request(
+        &app,
+        &owner.token,
+        Method::POST,
+        &route,
+        json!({
+            "target_project_id": project, "source_id": "jira:keys",
+            "project_name": "Keyed import", "project_key": "KEYD",
+            "issues": [issue("KEYD-3"), issue("KEYD-5")],
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(second["outcomes"][0]["result"], "updated");
+
+    let numbers: Vec<(String, i32)> = sqlx::query_as(
+        "SELECT external_id, issue_number FROM issues WHERE project_id = $1 ORDER BY issue_number",
+    )
+    .bind(project)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        numbers,
+        vec![
+            ("KEYD-3".to_string(), 3),
+            ("KEYD-5".to_string(), 5),
+            ("KEYD-7".to_string(), 7),
+            ("OTHER-1".to_string(), 8),
+        ]
+    );
+    let counter: i32 = sqlx::query_scalar("SELECT issue_counter FROM projects WHERE id = $1")
+        .bind(project)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(counter, 8);
+    cleanup(&pool, &[owner]).await;
+}
