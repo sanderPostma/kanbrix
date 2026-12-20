@@ -9,6 +9,7 @@ pub mod import_numbers;
 pub mod import_people;
 pub mod integrations;
 pub mod jira_adf;
+pub mod jira_content;
 pub mod my_work;
 pub mod portfolio;
 pub mod search;
@@ -99,6 +100,10 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/{workspace_id}/sync/preview", post(sync::preview))
         .route("/{workspace_id}/sync/import", post(sync::import_project))
+        .route(
+            "/{workspace_id}/sync/jira/comments",
+            post(jira_content::import_comments),
+        )
         .route("/{workspace_id}/sync/seed-demo", post(sync::seed_demo))
         .route(
             "/{workspace_id}/teams",

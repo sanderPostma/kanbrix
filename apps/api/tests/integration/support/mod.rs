@@ -170,6 +170,26 @@ pub async fn fixture(pool: &PgPool, role: &str) -> Fixture {
     }
 }
 
+/// Waits until at least `waiters` other sessions are blocked by the session with
+/// backend pid `holder_pid`, as PostgreSQL itself reports it, so a test can act
+/// at the moment a lock is contended instead of sleeping and hoping.
+pub async fn wait_until_blocked_by(pool: &PgPool, holder_pid: i32, waiters: i64) {
+    for _ in 0..1000 {
+        let blocked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+        )
+        .bind(holder_pid)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if blocked >= waiters {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("{waiters} sessions never became blocked by backend {holder_pid}");
+}
+
 pub async fn add_session(pool: &PgPool, user_id: Uuid, token: &str) {
     sqlx::query("INSERT INTO sessions(user_id,token_hash,expires_at) VALUES($1,$2,$3)")
         .bind(user_id)

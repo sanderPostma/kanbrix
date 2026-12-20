@@ -4,6 +4,7 @@ use crate::common::outbound::pin_public_destination;
 use crate::common::state::AppState;
 use crate::domain::workspaces::import_numbers::IssueNumbers;
 use crate::domain::workspaces::import_people::{self, PersonMatch, SourcePerson};
+use crate::domain::workspaces::jira_content::{jira_get, JiraAuth};
 use axum::{
     extract::{Path, State},
     http::HeaderMap,
@@ -69,6 +70,10 @@ pub struct SyncPreviewResponse {
     pub issues: Vec<SyncIssueItem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub people: Vec<PersonMatch>,
+    /// True when Kanbrix can copy issue content (comments) from the source after
+    /// the import: only a Jira Cloud preview (REST API v3). Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub content_copy: bool,
 }
 
 #[derive(Deserialize)]
@@ -248,10 +253,12 @@ fn jira_request_origin(input: &str) -> Option<String> {
     Some(url.origin().ascii_serialization())
 }
 
-async fn jira_client_for_url(
+/// Checks a Jira base URL and that its origin is approved for the workspace,
+/// without any network access.
+pub(crate) fn approved_jira_url(
     base_url: Option<&str>,
     allowed_origins: &[String],
-) -> Result<(String, reqwest::Client), AppError> {
+) -> Result<reqwest::Url, AppError> {
     let url = base_url
         .map(str::trim)
         .and_then(|value| reqwest::Url::parse(value).ok())
@@ -275,14 +282,32 @@ async fn jira_client_for_url(
             "Jira destination is not approved for this workspace".into(),
         ));
     }
-    let client = pin_public_destination(
-        &url,
+    Ok(url)
+}
+
+/// The base URL as stored in an import's `source_id` and used for requests.
+pub(crate) fn jira_base(url: &reqwest::Url) -> String {
+    url.as_str().trim_end_matches('/').to_owned()
+}
+
+/// Builds the HTTP client for an approved Jira URL, pinned to a public address.
+pub(crate) async fn pinned_jira_client(url: &reqwest::Url) -> Result<reqwest::Client, AppError> {
+    pin_public_destination(
+        url,
         reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .user_agent("Kanbrix-Sync/1.0"),
     )
-    .await?;
-    Ok((url.as_str().trim_end_matches('/').to_owned(), client))
+    .await
+}
+
+pub(crate) async fn jira_client_for_url(
+    base_url: Option<&str>,
+    allowed_origins: &[String],
+) -> Result<(String, reqwest::Client), AppError> {
+    let url = approved_jira_url(base_url, allowed_origins)?;
+    let client = pinned_jira_client(&url).await?;
+    Ok((jira_base(&url), client))
 }
 
 async fn preview_jira_with_client(
@@ -292,27 +317,28 @@ async fn preview_jira_with_client(
     token: &str,
     project_key: &str,
 ) -> Result<SyncPreviewResponse, AppError> {
-    let apply_auth = |builder: reqwest::RequestBuilder| -> reqwest::RequestBuilder {
-        let builder = builder.header("Accept", "application/json");
-        if let Some(mail) = email.map(str::trim).filter(|s| !s.is_empty()) {
-            builder.basic_auth(mail, Some(token))
-        } else {
-            builder.bearer_auth(token)
-        }
-    };
+    let auth = JiraAuth { email, token };
 
     let mut api_ver = "3";
-    let mut proj_resp = apply_auth(client.get(format!("{base}/rest/api/3/project/{project_key}")))
-        .send()
-        .await
-        .map_err(|e| AppError::BadRequest(format!("Could not reach Jira: {e}")))?;
+    let mut proj_resp = jira_get(
+        client,
+        &format!("{base}/rest/api/3/project/{project_key}"),
+        &auth,
+    )
+    .send()
+    .await
+    .map_err(|e| AppError::BadRequest(format!("Could not reach Jira: {e}")))?;
 
     if proj_resp.status() == reqwest::StatusCode::NOT_FOUND {
         api_ver = "2";
-        proj_resp = apply_auth(client.get(format!("{base}/rest/api/2/project/{project_key}")))
-            .send()
-            .await
-            .map_err(|e| AppError::BadRequest(format!("Could not reach Jira: {e}")))?;
+        proj_resp = jira_get(
+            client,
+            &format!("{base}/rest/api/2/project/{project_key}"),
+            &auth,
+        )
+        .send()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("Could not reach Jira: {e}")))?;
     }
 
     if !proj_resp.status().is_success() {
@@ -381,7 +407,8 @@ async fn preview_jira_with_client(
             params.push(("startAt", start_at.to_string()));
         }
 
-        let search_resp = apply_auth(client.get(&search_url).query(&params))
+        let search_resp = jira_get(client, &search_url, &auth)
+            .query(&params)
             .send()
             .await
             .map_err(|e| AppError::BadRequest(format!("Could not query Jira issues: {e}")))?;
@@ -548,6 +575,8 @@ async fn preview_jira_with_client(
             .iter()
             .map(|person| import_people::resolve(person, &[]))
             .collect(),
+        // Comments are copied through the Cloud (v3) API only.
+        content_copy: api_ver == "3",
     })
 }
 
@@ -742,6 +771,7 @@ async fn preview_forgejo(
         statuses: statuses.into_iter().collect(),
         issues,
         people: Vec::new(),
+        content_copy: false,
     })
 }
 
@@ -904,6 +934,7 @@ async fn preview_github_with_client(
         statuses: statuses.into_iter().collect(),
         issues,
         people: Vec::new(),
+        content_copy: false,
     })
 }
 
@@ -1084,6 +1115,7 @@ async fn preview_linear_with_client(
                 statuses: statuses.into_iter().collect(),
                 issues,
                 people: Vec::new(),
+                content_copy: false,
             });
         }
         let cursor = team
@@ -2948,6 +2980,31 @@ mod sync_tests {
         .is_err());
     }
 
+    #[test]
+    fn approved_jira_url_checks_the_url_and_origin_without_network_access() {
+        let approved = ["https://jira.example.test".to_string()];
+        let url = approved_jira_url(Some(" https://JIRA.example.test/ "), &approved).unwrap();
+        assert_eq!(jira_base(&url), "https://jira.example.test");
+        let url = approved_jira_url(Some("https://jira.example.test/jira/"), &approved).unwrap();
+        assert_eq!(jira_base(&url), "https://jira.example.test/jira");
+        assert!(matches!(
+            approved_jira_url(Some("https://other.example.test"), &approved),
+            Err(AppError::Forbidden(_))
+        ));
+        for bad in [
+            None,
+            Some("http://jira.example.test"),
+            Some("https://user:pass@jira.example.test"),
+            Some("https://jira.example.test/?q=1"),
+            Some("not a url"),
+        ] {
+            assert!(matches!(
+                approved_jira_url(bad, &approved),
+                Err(AppError::BadRequest(_))
+            ));
+        }
+    }
+
     #[tokio::test]
     async fn blocks_private_jira_destinations_even_when_allowlisted() {
         let result = jira_client_for_url(
@@ -3054,6 +3111,61 @@ mod sync_tests {
             result.issues[599].description.as_deref(),
             Some("<p>Details</p>")
         );
+    }
+
+    async fn serve_jira(app: Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, server)
+    }
+
+    #[tokio::test]
+    async fn cloud_preview_can_copy_content_and_says_so() {
+        let app = Router::new()
+            .route(
+                "/rest/api/3/project/SRC",
+                get(|| async { Json(json!({"name":"Pilot", "key":"SRC"})) }),
+            )
+            .route(
+                "/rest/api/3/search/jql",
+                get(|| async { Json(json!({"issues": [{"key": "SRC-1", "fields": {}}]})) }),
+            );
+        let (base, server) = serve_jira(app).await;
+        let result =
+            preview_jira_with_client(&reqwest::Client::new(), &base, None, "fixture", "SRC")
+                .await
+                .unwrap();
+        server.abort();
+        assert!(result.content_copy);
+        assert_eq!(serde_json::to_value(&result).unwrap()["content_copy"], true);
+    }
+
+    #[tokio::test]
+    async fn server_preview_cannot_copy_content_and_omits_the_flag() {
+        let app = Router::new()
+            .route(
+                "/rest/api/2/project/SRC",
+                get(|| async { Json(json!({"name":"Pilot", "key":"SRC"})) }),
+            )
+            .route(
+                "/rest/api/2/search",
+                get(|| async {
+                    Json(json!({"total": 1, "issues": [{"key": "SRC-1", "fields": {}}]}))
+                }),
+            );
+        let (base, server) = serve_jira(app).await;
+        let result =
+            preview_jira_with_client(&reqwest::Client::new(), &base, None, "fixture", "SRC")
+                .await
+                .unwrap();
+        server.abort();
+        assert_eq!(result.issues.len(), 1);
+        assert!(!result.content_copy);
+        assert!(serde_json::to_value(&result)
+            .unwrap()
+            .get("content_copy")
+            .is_none());
     }
 
     #[tokio::test]
