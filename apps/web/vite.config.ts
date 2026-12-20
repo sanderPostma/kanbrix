@@ -35,7 +35,6 @@ export default defineConfig(({ mode }) => ({
           if (id.includes('katex')) return 'vendor-katex';
           if (id.includes('react-markdown') || id.includes('remark-') || id.includes('rehype-') || id.includes('micromark') || id.includes('mdast-') || id.includes('unified')) return 'vendor-markdown';
           if (id.includes('recharts') || id.includes('d3-')) return 'vendor-charts';
-          if (id.includes('three')) return 'vendor-three';
           if (id.includes('@dnd-kit')) return 'vendor-dnd';
         },
       },
