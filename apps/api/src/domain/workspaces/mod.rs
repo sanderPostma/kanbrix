@@ -6,6 +6,7 @@ pub mod dto;
 pub mod email;
 pub mod handlers;
 pub mod import_numbers;
+pub mod import_people;
 pub mod integrations;
 pub mod jira_adf;
 pub mod my_work;

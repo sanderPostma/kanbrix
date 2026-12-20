@@ -1,3 +1,15 @@
+export interface SourcePerson {
+  account_id: string;
+  display_name: string;
+  email?: string | null;
+}
+
+export interface PersonMatch extends SourcePerson {
+  matched: "email" | "name" | "none";
+  user_id: string | null;
+  member_name: string | null;
+}
+
 export interface SyncIssueItem {
   external_id: string;
   title: string;
@@ -6,6 +18,9 @@ export interface SyncIssueItem {
   priority: string;
   status: string;
   labels: string[];
+  reporter?: SourcePerson;
+  /** Absent = unknown, null = unassigned in the source. */
+  assignee?: SourcePerson | null;
 }
 
 export interface SyncPreviewData {
@@ -16,6 +31,7 @@ export interface SyncPreviewData {
   description?: string | null;
   statuses: string[];
   issues: SyncIssueItem[];
+  people?: PersonMatch[];
 }
 
 function normalizePriority(raw?: string): string {

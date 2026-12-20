@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
@@ -148,5 +148,76 @@ describe("ExternalSyncPanel", () => {
       { workflow_revision: 7, status_ids: { "QA Review": "column-1" } },
       { workflow_revision: 8, status_ids: { "QA Review": "column-2" } },
     ]);
+  });
+
+  async function importJiraIssue(extra: Record<string, unknown>, people: unknown[]) {
+    vi.mocked(request).mockReset();
+    vi.mocked(request).mockImplementation(async path => {
+      if (path.endsWith("/sync/preview")) return {
+        provider: "jira",
+        project_name: "Platform",
+        project_key: "PLAT",
+        statuses: ["Open"],
+        issues: [{
+          external_id: "PLAT-1", title: "Migrate auth tokens", description: null,
+          issue_type: "feature", priority: "high", status: "Open", labels: [],
+          ...extra,
+        }],
+        people,
+      };
+      if (path === "/projects/p-1/workflow") return { revision: 1, columns: [{ id: "column-1", name: "Todo" }] };
+      return { project_id: "p-1", project_key: "PLAT", imported_count: 1, updated_count: 0, skipped_count: 0 };
+    });
+
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter>
+          <ExternalSyncPanel workspaceId="ws-1" jiraOnly />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    fireEvent.change(screen.getByLabelText("Jira Base URL"), { target: { value: "https://example.atlassian.net" } });
+    fireEvent.change(screen.getByLabelText("Jira API Token"), { target: { value: "secret-token" } });
+    fireEvent.change(screen.getByLabelText("Jira Project Key"), { target: { value: "PLAT" } });
+    fireEvent.click(screen.getByRole("button", { name: /Fetch & Preview Tickets/ }));
+  }
+
+  async function syncFirstIssue() {
+    fireEvent.change(await screen.findByRole("combobox", { name: "Destination project" }), { target: { value: "p-1" } });
+    fireEvent.change(await screen.findByRole("combobox", { name: "Map status Open" }), { target: { value: "column-1" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sync 1 Ticket to Kanbrix" }));
+    let sent: Record<string, unknown> = {};
+    await waitFor(() => {
+      const imports = vi.mocked(request).mock.calls.filter(([path]) => path.endsWith("/sync/import"));
+      expect(imports).toHaveLength(1);
+      [sent] = JSON.parse(String(imports[0][1]?.body)).issues;
+    });
+    return sent;
+  }
+
+  it("warns about unmatched Jira people and sends reporter and assignee back on import", async () => {
+    const reporter = { account_id: "a-1", display_name: "Jane Doe", email: "jane@example.test" };
+    await importJiraIssue(
+      { reporter, assignee: reporter },
+      [{ ...reporter, matched: "none", user_id: null, member_name: null }],
+    );
+
+    expect(await screen.findByText("1 person from Jira could not be matched to a workspace member")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Invite people" })).toHaveAttribute("href", "/members");
+
+    const issue = await syncFirstIssue();
+    expect(issue.reporter).toEqual(reporter);
+    expect(issue.assignee).toEqual(reporter);
+  });
+
+  it("sends an unassigned Jira issue back with assignee null and a missing one without the field", async () => {
+    await importJiraIssue({ assignee: null }, []);
+    const unassigned = await syncFirstIssue();
+    expect(unassigned).toHaveProperty("assignee", null);
+    cleanup();
+
+    await importJiraIssue({}, []);
+    const unknown = await syncFirstIssue();
+    expect(unknown).not.toHaveProperty("assignee");
   });
 });
