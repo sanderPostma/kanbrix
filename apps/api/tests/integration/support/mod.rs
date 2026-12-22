@@ -211,6 +211,72 @@ pub async fn wait_until_blocked_by(pool: &PgPool, holder_pid: i32, waiters: i64)
     panic!("{waiters} sessions never became blocked by backend {holder_pid}");
 }
 
+pub fn keyed_issue(key: &str, title: &str) -> Value {
+    serde_json::json!({"external_id": key, "title": title, "status": "Todo",
+           "issue_type": "task", "priority": "medium"})
+}
+
+/// A project with key `KEY` whose only issue was created in Kanbrix and has number 340.
+pub async fn project_with_issue_340(app: &Router, pool: &PgPool, owner: &Fixture) -> Uuid {
+    let project = json_request(
+        app,
+        &owner.token,
+        Method::POST,
+        &format!("/api/v1/workspaces/{}/projects", owner.workspace_id),
+        serde_json::json!({"name": "Collisions", "project_key": "KEY"}),
+        StatusCode::CREATED,
+    )
+    .await;
+    let project: Uuid = project["id"].as_str().unwrap().parse().unwrap();
+    sqlx::query("UPDATE projects SET issue_counter = 339 WHERE id = $1")
+        .bind(project)
+        .execute(pool)
+        .await
+        .unwrap();
+    let todo: Uuid = sqlx::query_scalar(
+        "SELECT id FROM issue_statuses WHERE project_id = $1 AND category = 'Todo'",
+    )
+    .bind(project)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    json_request(
+        app,
+        &owner.token,
+        Method::POST,
+        &format!("/api/v1/projects/{project}/issues"),
+        serde_json::json!({"title": "Created in Kanbrix", "status_id": todo}),
+        StatusCode::CREATED,
+    )
+    .await;
+    project
+}
+
+pub async fn import_keyed(
+    app: &Router,
+    owner: &Fixture,
+    project: Uuid,
+    keep_source_ids: Option<bool>,
+    issues: Vec<Value>,
+) -> Value {
+    let mut body = serde_json::json!({
+        "target_project_id": project, "source_id": "jira:collisions",
+        "project_name": "Collisions", "project_key": "KEY", "issues": issues,
+    });
+    if let Some(keep) = keep_source_ids {
+        body["keep_source_ids"] = serde_json::json!(keep);
+    }
+    json_request(
+        app,
+        &owner.token,
+        Method::POST,
+        &format!("/api/v1/workspaces/{}/sync/import", owner.workspace_id),
+        body,
+        StatusCode::OK,
+    )
+    .await
+}
+
 /// Posts `payload` to the Git webhook of the fixture's workspace.
 pub async fn webhook(app: &Router, pool: &PgPool, owner: &Fixture, payload: Value) -> Value {
     let token = format!("git-{}", owner.workspace_id);

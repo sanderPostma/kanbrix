@@ -1,4 +1,7 @@
-use super::support::{cleanup, fixture, json_request, test_pool, test_router, Fixture};
+use super::support::{
+    cleanup, fixture, import_keyed, json_request, keyed_issue, project_with_issue_340, test_pool,
+    test_router,
+};
 use axum::http::{Method, StatusCode};
 use serde_json::json;
 use uuid::Uuid;
@@ -899,72 +902,6 @@ async fn keep_source_ids_off_numbers_sequentially() {
     assert_eq!(response["number_collisions"], json!([]));
     assert_eq!(again["number_collisions"], json!([]));
     cleanup(&pool, &[owner]).await;
-}
-
-fn keyed_issue(key: &str, title: &str) -> serde_json::Value {
-    json!({"external_id": key, "title": title, "status": "Todo",
-           "issue_type": "task", "priority": "medium"})
-}
-
-/// A project with key `KEY` whose only issue was created in Kanbrix and has number 340.
-async fn project_with_issue_340(app: &axum::Router, pool: &sqlx::PgPool, owner: &Fixture) -> Uuid {
-    let project = json_request(
-        app,
-        &owner.token,
-        Method::POST,
-        &format!("/api/v1/workspaces/{}/projects", owner.workspace_id),
-        json!({"name": "Collisions", "project_key": "KEY"}),
-        StatusCode::CREATED,
-    )
-    .await;
-    let project: Uuid = project["id"].as_str().unwrap().parse().unwrap();
-    sqlx::query("UPDATE projects SET issue_counter = 339 WHERE id = $1")
-        .bind(project)
-        .execute(pool)
-        .await
-        .unwrap();
-    let todo: Uuid = sqlx::query_scalar(
-        "SELECT id FROM issue_statuses WHERE project_id = $1 AND category = 'Todo'",
-    )
-    .bind(project)
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    json_request(
-        app,
-        &owner.token,
-        Method::POST,
-        &format!("/api/v1/projects/{project}/issues"),
-        json!({"title": "Created in Kanbrix", "status_id": todo}),
-        StatusCode::CREATED,
-    )
-    .await;
-    project
-}
-
-async fn import_keyed(
-    app: &axum::Router,
-    owner: &Fixture,
-    project: Uuid,
-    keep_source_ids: Option<bool>,
-    issues: Vec<serde_json::Value>,
-) -> serde_json::Value {
-    let mut body = json!({
-        "target_project_id": project, "source_id": "jira:collisions",
-        "project_name": "Collisions", "project_key": "KEY", "issues": issues,
-    });
-    if let Some(keep) = keep_source_ids {
-        body["keep_source_ids"] = json!(keep);
-    }
-    json_request(
-        app,
-        &owner.token,
-        Method::POST,
-        &format!("/api/v1/workspaces/{}/sync/import", owner.workspace_id),
-        body,
-        StatusCode::OK,
-    )
-    .await
 }
 
 /// `(external_id or title, issue_number)` of every issue in the project, by number.
