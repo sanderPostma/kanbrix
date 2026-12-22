@@ -12,9 +12,11 @@ use bytes::Bytes;
 use futures_util::{stream::BoxStream, StreamExt, TryStreamExt};
 use std::{
     io,
+    ops::Range,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
 #[derive(Debug, thiserror::Error)]
@@ -45,6 +47,11 @@ pub trait Storage: Send + Sync {
     async fn put(&self, key: &str, bytes: Bytes) -> StorageResult<()>;
     /// Open an object for streaming reads. `Err(NotFound)` if it does not exist.
     async fn get_stream(&self, key: &str) -> StorageResult<ObjectStream>;
+    /// Size of an object in bytes. `Err(NotFound)` if it does not exist.
+    async fn size(&self, key: &str) -> StorageResult<u64>;
+    /// Open part of an object for streaming reads. `range` must be non-empty and start
+    /// within the object; an end past the object is clamped. `size` is that of the part.
+    async fn get_range_stream(&self, key: &str, range: Range<u64>) -> StorageResult<ObjectStream>;
     /// Delete an object. Deleting a missing object is not an error.
     async fn delete(&self, key: &str) -> StorageResult<()>;
     /// Filesystem path for the object when the backend is local, otherwise `None`.
@@ -129,6 +136,23 @@ impl Storage for LocalFilesystem {
         Ok(ObjectStream {
             size,
             stream: ReaderStream::new(file).boxed(),
+        })
+    }
+
+    async fn size(&self, key: &str) -> StorageResult<u64> {
+        let metadata = tokio::fs::metadata(self.path(key)?).await.map_err(map_io)?;
+        Ok(metadata.len())
+    }
+
+    async fn get_range_stream(&self, key: &str, range: Range<u64>) -> StorageResult<ObjectStream> {
+        let path = self.path(key)?;
+        let mut file = tokio::fs::File::open(&path).await.map_err(map_io)?;
+        let end = range.end.min(file.metadata().await?.len());
+        let size = end.saturating_sub(range.start);
+        file.seek(io::SeekFrom::Start(range.start)).await?;
+        Ok(ObjectStream {
+            size: Some(size),
+            stream: ReaderStream::new(file.take(size)).boxed(),
         })
     }
 
@@ -221,6 +245,25 @@ impl Storage for S3Storage {
         Ok(ObjectStream { size, stream })
     }
 
+    async fn size(&self, key: &str) -> StorageResult<u64> {
+        use object_store::ObjectStoreExt;
+        let meta = self.store.head(&Self::path(key)?).await.map_err(map_os)?;
+        Ok(meta.size)
+    }
+
+    async fn get_range_stream(&self, key: &str, range: Range<u64>) -> StorageResult<ObjectStream> {
+        use object_store::ObjectStore;
+        let options = object_store::GetOptions::new().with_range(Some(range));
+        let result = self
+            .store
+            .get_opts(&Self::path(key)?, options)
+            .await
+            .map_err(map_os)?;
+        let size = Some(result.range.end - result.range.start);
+        let stream = result.into_stream().map_err(io::Error::other).boxed();
+        Ok(ObjectStream { size, stream })
+    }
+
     async fn delete(&self, key: &str) -> StorageResult<()> {
         use object_store::ObjectStoreExt;
         match self.store.delete(&Self::path(key)?).await {
@@ -285,10 +328,26 @@ mod tests {
         let chunks: Vec<Bytes> = obj.stream.try_collect().await.unwrap();
         assert_eq!(chunks.concat(), b"hello");
 
+        assert_eq!(store.size("k1").await.unwrap(), 5);
+        for (range, expected) in [(1..3, "el"), (3..99, "lo")] {
+            let part = store.get_range_stream("k1", range).await.unwrap();
+            assert_eq!(part.size, Some(expected.len() as u64));
+            let chunks: Vec<Bytes> = part.stream.try_collect().await.unwrap();
+            assert_eq!(chunks.concat(), expected.as_bytes());
+        }
+
         store.delete("k1").await.unwrap();
         store.delete("k1").await.unwrap();
         assert!(matches!(
             store.get_stream("k1").await,
+            Err(StorageError::NotFound)
+        ));
+        assert!(matches!(
+            store.size("k1").await,
+            Err(StorageError::NotFound)
+        ));
+        assert!(matches!(
+            store.get_range_stream("k1", 0..1).await,
             Err(StorageError::NotFound)
         ));
         let _ = tokio::fs::remove_dir_all(&root).await;

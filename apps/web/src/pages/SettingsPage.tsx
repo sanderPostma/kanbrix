@@ -12,6 +12,7 @@ import type React from "react";
 import { useEffect, useRef, useState } from "react";
 import { useWorkspace } from "../context/WorkspaceContext";
 import { useConfiguration } from "../context/useConfiguration";
+import { boardPath } from "../lib/boardFilters";
 import { api } from "../lib/api";
 import { Button } from "../components/ui/Button";
 import { Input } from "../components/ui/Input";
@@ -708,7 +709,7 @@ export function SettingsPage({ onOpenMcpConnect }: { onOpenMcpConnect: () => voi
               workspaceId={currentWorkspace?.id}
               onSelectBoard={(board) => {
                 setCurrentProject(managingBoardsProj);
-                navigate(`/kanban?board=${encodeURIComponent(board.id)}`);
+                navigate(boardPath(board));
               }}
             />
           )}
