@@ -1451,10 +1451,13 @@ pub async fn import_project(
             .into_iter()
             .collect();
     // Links and commits may still name the old key of an issue that was moved to another project,
-    // so its number is not given out again. Read after the numbers in use, so an issue that is
-    // moved meanwhile is found in one of the two.
+    // so its number is not given out again. Only `moved` rows reserve one: a renumbered key's
+    // number is meant for the Jira issue that has it, and an `assigned` row marks a number that
+    // was given to an issue. A move into or out of this project waits for the import's lock on
+    // it, so the numbers in use and this history do not change between the two reads.
     let old_keys: Vec<String> = sqlx::query_scalar(
-        "SELECT old_key FROM issue_key_redirects WHERE workspace_id = $1 AND starts_with(old_key, $2)",
+        "SELECT old_key FROM issue_key_redirects
+         WHERE workspace_id = $1 AND starts_with(old_key, $2) AND reason = 'moved'",
     )
     .bind(ws)
     .bind(format!("{final_key}-"))
