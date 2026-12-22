@@ -40,6 +40,10 @@ interface IssueActivitySectionProps {
   onNewCommentChange: (value: string) => void;
   onAddComment: () => Promise<void>;
   isSubmittingComment: boolean;
+  isCommentUploadPending: boolean;
+  onCommentUploadPendingChange: (pending: boolean) => void;
+  isCommentEditUploadPending: boolean;
+  onCommentEditUploadPendingChange: (pending: boolean) => void;
   members: WorkspaceMember[];
   docs: ProjectDoc[];
   historyPending: boolean;
@@ -74,6 +78,10 @@ export function IssueActivitySection({
   onNewCommentChange,
   onAddComment,
   isSubmittingComment,
+  isCommentUploadPending,
+  onCommentUploadPendingChange,
+  isCommentEditUploadPending,
+  onCommentEditUploadPendingChange,
   members,
   docs,
   historyPending,
@@ -120,126 +128,131 @@ export function IssueActivitySection({
         </fieldset>
       </div>
 
-      {activityView === "comments" ? (
-        <div className="space-y-3">
-          <div className="space-y-2.5">
-            {comments.map(comment => {
-              const isAuthor = !!userId && userId === comment.author_id;
-              const canEditThisComment = canEditIssues && isAuthor;
-              const canDeleteThisComment = canEditIssues && (isAuthor || memberRole === "Owner" || memberRole === "Admin");
-              const isEditingThis = editingCommentId === comment.id;
-              const wasEdited =
-                Boolean(comment.updated_at && comment.created_at) &&
-                Math.abs(new Date(comment.updated_at).getTime() - new Date(comment.created_at).getTime()) > 1000;
+      {/* Hidden rather than removed: open comment editors keep their text and uploads. */}
+      <div className="space-y-3" hidden={activityView !== "comments"}>
+        <div className="space-y-2.5">
+          {comments.map(comment => {
+            const isAuthor = !!userId && userId === comment.author_id;
+            const canEditThisComment = canEditIssues && isAuthor;
+            const canDeleteThisComment = canEditIssues && (isAuthor || memberRole === "Owner" || memberRole === "Admin");
+            const isEditingThis = editingCommentId === comment.id;
+            const wasEdited =
+              Boolean(comment.updated_at && comment.created_at) &&
+              Math.abs(new Date(comment.updated_at).getTime() - new Date(comment.created_at).getTime()) > 1000;
 
-              return (
-                <article
-                  key={comment.id}
-                  ref={comment.id === linkedCommentId ? linkedCommentRef : undefined}
-                  className={cn(
-                    "flex gap-3 rounded-lg border px-3 py-2.5",
-                    comment.id === linkedCommentId ? "border-primary/60 bg-primary/5" : "border-border/50 bg-secondary/15",
-                  )}
-                >
-                  <Avatar name={comment.author_name} src={comment.author_avatar_url} size="sm" className="mt-0.5 shrink-0" />
-                  <div className="min-w-0 flex-1 space-y-1.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-baseline gap-2">
-                        <span className="text-sm font-semibold text-foreground">{comment.author_name}</span>
-                        <time className="text-xs text-muted-foreground" dateTime={comment.created_at}>
-                          {formatRelativeTime(comment.created_at)}
-                        </time>
-                        {wasEdited && (
-                          <span className="text-[11px] text-muted-foreground">(edited)</span>
-                        )}
-                      </div>
-                      {!isEditingThis && (canEditThisComment || canDeleteThisComment) && (
-                        <div className="flex items-center gap-1">
-                          {canEditThisComment && (
-                            <button
-                              type="button"
-                              aria-label="Edit comment"
-                              onClick={() => onStartEditComment(comment)}
-                              className="rounded p-1 text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
-                            >
-                              <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                            </button>
-                          )}
-                          {canDeleteThisComment && (
-                            <button
-                              type="button"
-                              aria-label="Delete comment"
-                              onClick={() => onRequestDeleteComment(comment.id)}
-                              className="rounded p-1 text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                            </button>
-                          )}
-                        </div>
+            return (
+              <article
+                key={comment.id}
+                ref={comment.id === linkedCommentId ? linkedCommentRef : undefined}
+                className={cn(
+                  "flex gap-3 rounded-lg border px-3 py-2.5",
+                  comment.id === linkedCommentId ? "border-primary/60 bg-primary/5" : "border-border/50 bg-secondary/15",
+                )}
+              >
+                <Avatar name={comment.author_name} src={comment.author_avatar_url} size="sm" className="mt-0.5 shrink-0" />
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-baseline gap-2">
+                      <span className="text-sm font-semibold text-foreground">{comment.author_name}</span>
+                      <time className="text-xs text-muted-foreground" dateTime={comment.created_at}>
+                        {formatRelativeTime(comment.created_at)}
+                      </time>
+                      {wasEdited && (
+                        <span className="text-[11px] text-muted-foreground">(edited)</span>
                       )}
                     </div>
-                    {isEditingThis ? (
-                      <div className="space-y-2 pt-1">
-                        <CompactRichEditor
-                          key={comment.id}
-                          initialContent={comment.body}
-                          onChange={onChangeEditingCommentBody}
-                          label="Edit comment"
-                          placeholder="Edit your comment…"
-                          autoFocus
-                        />
-                        <div className="flex items-center justify-end gap-2">
-                          <Button
+                    {!isEditingThis && (canEditThisComment || canDeleteThisComment) && (
+                      <div className="flex items-center gap-1">
+                        {canEditThisComment && (
+                          <button
                             type="button"
-                            size="sm"
-                            variant="ghost"
-                            disabled={isSavingCommentEdit}
-                            onClick={onCancelEditComment}
+                            aria-label="Edit comment"
+                            onClick={() => onStartEditComment(comment)}
+                            className="rounded p-1 text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
                           >
-                            Cancel
-                          </Button>
-                          <Button
+                            <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        )}
+                        {canDeleteThisComment && (
+                          <button
                             type="button"
-                            size="sm"
-                            disabled={!editingCommentBody.trim() || isSavingCommentEdit}
-                            isLoading={isSavingCommentEdit}
-                            onClick={() => onSaveCommentEdit(comment.id)}
+                            aria-label="Delete comment"
+                            onClick={() => onRequestDeleteComment(comment.id)}
+                            className="rounded p-1 text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
                           >
-                            Save
-                          </Button>
-                        </div>
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        )}
                       </div>
-                    ) : (
-                      <Markdown text={comment.body} />
                     )}
                   </div>
-                </article>
-              );
-            })}
+                  {isEditingThis ? (
+                    <div className="space-y-2 pt-1">
+                      <CompactRichEditor
+                        key={comment.id}
+                        initialContent={comment.body}
+                        onChange={onChangeEditingCommentBody}
+                        label="Edit comment"
+                        placeholder="Edit your comment…"
+                        autoFocus
+                        disabled={isSavingCommentEdit}
+                        onPendingChange={onCommentEditUploadPendingChange}
+                      />
+                      <div className="flex items-center justify-end gap-2">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          disabled={isSavingCommentEdit}
+                          onClick={onCancelEditComment}
+                        >
+                          Cancel
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={!editingCommentBody.trim() || isSavingCommentEdit || isCommentEditUploadPending}
+                          isLoading={isSavingCommentEdit}
+                          onClick={() => onSaveCommentEdit(comment.id)}
+                        >
+                          Save
+                        </Button>
+                      </div>
+                    </div>
+                  ) : (
+                    <Markdown text={comment.body} />
+                  )}
+                </div>
+              </article>
+            );
+          })}
 
-            {comments.length === 0 && (
-              <p className="rounded-lg border border-dashed border-border/70 px-3 py-5 text-center text-sm text-muted-foreground">
-                No comments yet.
-              </p>
-            )}
-          </div>
-
-          {canComment && (
-            <CommentComposer
-              open={commentOpen}
-              onOpenChange={onCommentOpenChange}
-              value={newComment}
-              onChange={onNewCommentChange}
-              onSubmit={onAddComment}
-              submitting={isSubmittingComment}
-              userName={userName ?? "User"}
-              userAvatarUrl={userAvatarUrl}
-              members={members}
-              docs={docs}
-            />
+          {comments.length === 0 && (
+            <p className="rounded-lg border border-dashed border-border/70 px-3 py-5 text-center text-sm text-muted-foreground">
+              No comments yet.
+            </p>
           )}
         </div>
-      ) : (
+
+        {canComment && (
+          <CommentComposer
+            open={commentOpen}
+            onOpenChange={onCommentOpenChange}
+            value={newComment}
+            onChange={onNewCommentChange}
+            onSubmit={onAddComment}
+            submitting={isSubmittingComment}
+            uploadPending={isCommentUploadPending}
+            onUploadPendingChange={onCommentUploadPendingChange}
+            userName={userName ?? "User"}
+            userAvatarUrl={userAvatarUrl}
+            members={members}
+            docs={docs}
+          />
+        )}
+      </div>
+
+      {activityView === "history" && (
         <div className="space-y-2 text-sm" aria-live="polite">
           {historyPending && <p className="text-muted-foreground">Loading issue history…</p>}
           {historyError && (
