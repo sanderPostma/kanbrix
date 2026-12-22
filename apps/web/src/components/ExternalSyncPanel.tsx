@@ -8,6 +8,7 @@ import { useWorkspace } from "../context/WorkspaceContext";
 import { useToast } from "./ui/Toast";
 import { Button } from "./ui/Button";
 import { ImportPeopleWarning } from "./ImportPeopleWarning";
+import { JiraNumbers } from "./JiraNumbers";
 import { Input } from "./ui/Input";
 import { SelectBox } from "./ui/SelectBox";
 import { copyIssueContent, type ContentItem, type JiraCredentials } from "../lib/jiraContentCopy";
@@ -65,6 +66,8 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
   const [keepSourceIds, setKeepSourceIds] = useState(true);
   const [importError, setImportError] = useState("");
   const [busy, setBusy] = useState(false);
+  // True from the start of an import until its comments and files are copied.
+  const [importing, setImporting] = useState(false);
   const [copyProgress, setCopyProgress] = useState<{ done: number; total: number } | null>(null);
   const [importAttachments, setImportAttachments] = useState(true);
   const jiraCredentials = useRef<JiraCredentials | null>(null);
@@ -247,6 +250,7 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
     setLastResult(null);
     setCopyProgress(null);
     setBusy(true);
+    setImporting(true);
     try {
       const res = await request<{
         project_id: string;
@@ -334,7 +338,10 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
         }
       }
     } finally {
-      if (!left.current) setBusy(false);
+      if (!left.current) {
+        setBusy(false);
+        setImporting(false);
+      }
     }
   }
 
@@ -833,6 +840,9 @@ export function ExternalSyncPanel({ workspaceId, jiraOnly = false }: { workspace
               </span>
             )}
           </div>
+          {isJira && destination && (
+            <JiraNumbers key={destination.id} workspaceId={workspaceId} projectId={destination.id} paused={importing} />
+          )}
         </div>
       )}
     </section>

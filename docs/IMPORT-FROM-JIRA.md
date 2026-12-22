@@ -35,7 +35,58 @@ API clients set this with `keep_source_ids`; leaving it out is the same as sendi
 
 `source_key` is the key in Jira, `issue_key` the key the issue has in Kanbrix, and `row` its position among the previewed issues, starting at 1. The response of the import API has the same list without `source_key` and `issue_key`. Unticking the option produces no collisions.
 
-**Numbers never move.** Existing issues keep theirs during an import, because links, commits and pull requests refer to them. This includes issues imported before: they keep the number they have, also when it differs from their Jira key and that number is free. After a collision, a Git event for `KEY-340` goes to the issue that has `KEY-340` in Kanbrix, which is not the imported one, so refer to the imported issue by its new key. If the issue that had `KEY-340` was moved to another project, the event updates no issue.
+**Numbers never move.** Existing issues keep theirs during an import, because links, commits and pull requests refer to them. This includes issues imported before: they keep the number they have, also when it differs from their Jira key and that number is free. After a collision, a Git event for `KEY-340` goes to the issue that has `KEY-340` in Kanbrix, which is not the imported one, so refer to the imported issue by its new key. If the issue that had `KEY-340` was moved to another project, the event updates no issue. To put imported issues on their Jira numbers afterwards, see [Renumber to Jira IDs](#renumber-to-jira-ids).
+
+## Renumber to Jira IDs
+
+Run this once, after the last import and before your team switches to Kanbrix. It puts the issues imported from Jira on the number they have in Jira.
+
+While a team still works in Jira, Kanbrix mirrors it through repeated imports. An issue created in Kanbrix in that time takes a number that Jira hands out later. The Jira issue then gets another number, and the later Jira issues shift. An import never moves existing issues, so this repair is a separate step.
+
+The Jira import shows it. When issues are off their Jira number, a line below the import button says how many, after an import and when you choose a destination project. When all numbers are right, there is nothing to see. It needs the Owner or Admin role and the manage integrations permission.
+
+On the screen you need a fetched Jira preview, so do this right after the last import, while Jira can still be reached. The API below works without Jira.
+
+**Before you start,** choose a quiet moment. Creating issues in the project, and editing the issues that move, waits until the renumbering is done. Afterwards, ask everyone to reload Kanbrix: an open issue window keeps showing the old key.
+
+1. Select **Show** next to the line. Kanbrix lists every issue that would get another number. Nothing is changed yet.
+2. Read the list. **Download list** saves all of it as `KEY-renumbering.json`, also after the renumbering. The screen shows the first 100 issues.
+3. Select **Renumber N issues** to carry out exactly that list, or **Cancel** to change nothing.
+
+**Which issues move:**
+
+- Only an issue whose Jira key has this project's key claims a number. `KEY-523` in project `KEY` claims 523, but `OLD-12` in project `KEY` claims nothing.
+- An issue that claims a number moves to it when it has another number now. The list says *Matches Jira*.
+- An issue that stands on such a number without claiming it makes room. It gets a number that the project has never used, and the list says *Makes room*.
+- When two issues claim the same number, for example because they were imported from two Jira sites, the one already on that number keeps it. Otherwise the one with the lower current number keeps it. The other one stays where it is, unless it stands on a number that another Jira issue needs; then it makes room like any other. The opened list says how many issues are in this situation, and the download names them under `conflicts`. When nothing has to move, only the API shows them.
+- Every other issue stays, including issues that have no recorded Jira source.
+
+A number that an issue gives up is free again, so the next import gives it to the Jira issue it belongs to. The counter for new issues never goes down: they are numbered after the highest number handed out so far.
+
+**Older commits, pull requests and emails.** When a key has changed hands, a reference to it updates the issue that has the key now only if the reference was written after the change:
+
+- A commit is dated by its own timestamp. A pull request is dated by when it was created. In a pull request in Kanbrix, a key that an edit adds is dated by that edit.
+- An event without a date, such as a script that sends only a title and `merged`, updates no issue whose number changed hands.
+- An email has no date, and a reply can carry an old subject. An email whose subject names such a key becomes a new issue, also later on.
+
+The answer of the Git webhook lists the keys it did not trust under `ambiguous_issues`, next to `linked_issues`.
+
+A pull request in Kanbrix that was linked to an issue before the renumbering stays linked to that issue, and still closes it.
+
+Known limits:
+
+- A merge or squash commit of an older pull request gets a new date, and it often repeats the old title. A rebase gives an old commit message a new date too. The push that carries such a commit can then add a comment to the issue that has the key now. A push event never changes a status.
+- A pull request on GitHub or another Git host does not say when its title was edited. A key added to its title after the renumbering is therefore not trusted when the pull request was opened before it.
+- A pull request opened after the renumbering counts as new, also when its branch or commits are older. If its title still names an old key, merging it can close the wrong issue. Merge open work first, or correct the key before you open the pull request. A pull request in Kanbrix keeps the links it got when it was opened, also after you edit its title or description.
+
+**No undo.** Renumbering cannot be undone. Keep the downloaded list if you need a record of what changed.
+
+The API has two calls for the same address, `/api/v1/workspaces/{workspace}/projects/{project}/renumber`:
+
+- `GET` returns the list as a preview: `project_key`, `plan_id`, `moves` (each with `issue_id`, `title`, `external_id`, `from`, `to` and `reason`) and `conflicts`. It writes nothing.
+- `POST` with `{"plan_id": "..."}` carries out the moves of that preview and returns them. If the list of moves would be different by now, `POST` returns 409 and writes nothing. Check the numbers again.
+
+A large project takes time. 80,000 issues took under two minutes in a test. If you run your own proxy in front of Kanbrix, let the renumber call take that long. When a status of 500 or higher comes back, or the connection breaks, the renumbering may still have been carried out. Check the numbers before you try again.
 
 ## Check what transferred
 
