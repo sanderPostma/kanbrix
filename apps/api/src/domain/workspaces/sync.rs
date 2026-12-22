@@ -4,6 +4,7 @@ use crate::common::outbound::pin_public_destination;
 use crate::common::state::AppState;
 use crate::domain::workspaces::import_numbers::IssueNumbers;
 use crate::domain::workspaces::import_people::{self, PersonMatch, SourcePerson};
+use crate::domain::workspaces::jira_attachments::{self, SourceAttachment};
 use crate::domain::workspaces::jira_content::{jira_get, JiraAuth};
 use crate::domain::workspaces::jira_sprints::{self, SprintImport, SprintsSkipped, SyncSprint};
 use axum::{
@@ -51,6 +52,9 @@ pub struct SyncIssueItem {
         skip_serializing_if = "Option::is_none"
     )]
     pub assignee: Option<Option<SourcePerson>>,
+    /// Files attached in the source; only Jira Cloud fills this.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<SourceAttachment>,
 }
 
 /// Keeps an explicit `null` apart from a missing field: with `default`, a
@@ -326,6 +330,41 @@ pub(crate) async fn jira_client_for_url(
     Ok((jira_base(&url), client))
 }
 
+/// Timeouts for downloading attachments, which can be large.
+#[derive(Clone, Copy)]
+pub(crate) struct DownloadTimeouts {
+    pub connect: Duration,
+    /// Longest silence between two chunks.
+    pub idle: Duration,
+    pub total: Duration,
+}
+
+impl Default for DownloadTimeouts {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(10),
+            idle: Duration::from_secs(30),
+            total: Duration::from_secs(600),
+        }
+    }
+}
+
+pub(crate) fn download_client_builder(timeouts: DownloadTimeouts) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(timeouts.connect)
+        .read_timeout(timeouts.idle)
+        .timeout(timeouts.total)
+        .user_agent("Kanbrix-Sync/1.0")
+}
+
+/// Like `pinned_jira_client`, with timeouts that suit large downloads: a short
+/// connect and idle limit, and a generous total.
+pub(crate) async fn pinned_jira_download_client(
+    url: &reqwest::Url,
+) -> Result<reqwest::Client, AppError> {
+    pin_public_destination(url, download_client_builder(DownloadTimeouts::default())).await
+}
+
 async fn preview_jira_with_client(
     client: &reqwest::Client,
     base: &str,
@@ -407,6 +446,10 @@ async fn preview_jira_with_client(
     if let Some(field) = &sprint_field {
         requested_fields.push(',');
         requested_fields.push_str(field);
+    }
+    // Attachments are copied from Jira Cloud only, so only Cloud is asked for them.
+    if api_ver == "3" {
+        requested_fields.push_str(",attachment");
     }
 
     let mut statuses = BTreeSet::new();
@@ -516,6 +559,11 @@ async fn preview_jira_with_client(
                 Some(value) => import_people::jira_person(value).map(Some),
                 None => None,
             };
+            let attachments = if api_ver == "3" {
+                jira_attachments::jira_attachments(fields)
+            } else {
+                Vec::new()
+            };
             let comment_authors = fields
                 .pointer("/comment/comments")
                 .and_then(Value::as_array)
@@ -558,6 +606,7 @@ async fn preview_jira_with_client(
                 reporter,
                 assignee,
                 sprint_ids,
+                attachments,
             });
         }
 
@@ -792,6 +841,7 @@ async fn preview_forgejo(
                 reporter: None,
                 assignee: None,
                 sprint_ids: None,
+                attachments: Vec::new(),
             });
         }
 
@@ -953,6 +1003,7 @@ async fn preview_github_with_client(
                 reporter: None,
                 assignee: None,
                 sprint_ids: None,
+                attachments: Vec::new(),
             });
         }
         if !has_next {
@@ -1137,6 +1188,7 @@ async fn preview_linear_with_client(
                 reporter: None,
                 assignee: None,
                 sprint_ids: None,
+                attachments: Vec::new(),
             });
         }
         let has_next = team
@@ -1664,6 +1716,7 @@ pub async fn seed_demo(
             reporter: None,
             assignee: None,
             sprint_ids: None,
+            attachments: Vec::new(),
         },
         SyncIssueItem {
             external_id: "DEMO-2".into(),
@@ -1676,6 +1729,7 @@ pub async fn seed_demo(
             reporter: None,
             assignee: None,
             sprint_ids: None,
+            attachments: Vec::new(),
         },
         SyncIssueItem {
             external_id: "DEMO-3".into(),
@@ -1688,6 +1742,7 @@ pub async fn seed_demo(
             reporter: None,
             assignee: None,
             sprint_ids: None,
+            attachments: Vec::new(),
         },
         SyncIssueItem {
             external_id: "DEMO-4".into(),
@@ -1700,6 +1755,7 @@ pub async fn seed_demo(
             reporter: None,
             assignee: None,
             sprint_ids: None,
+            attachments: Vec::new(),
         },
         SyncIssueItem {
             external_id: "DEMO-5".into(),
@@ -1712,6 +1768,7 @@ pub async fn seed_demo(
             reporter: None,
             assignee: None,
             sprint_ids: None,
+            attachments: Vec::new(),
         },
         SyncIssueItem {
             external_id: "DEMO-6".into(),
@@ -1724,6 +1781,7 @@ pub async fn seed_demo(
             reporter: None,
             assignee: None,
             sprint_ids: None,
+            attachments: Vec::new(),
         },
         SyncIssueItem {
             external_id: "DEMO-7".into(),
@@ -1736,6 +1794,7 @@ pub async fn seed_demo(
             reporter: None,
             assignee: None,
             sprint_ids: None,
+            attachments: Vec::new(),
         },
         SyncIssueItem {
             external_id: "DEMO-8".into(),
@@ -1748,6 +1807,7 @@ pub async fn seed_demo(
             reporter: None,
             assignee: None,
             sprint_ids: None,
+            attachments: Vec::new(),
         },
         SyncIssueItem {
             external_id: "DEMO-9".into(),
@@ -1760,6 +1820,7 @@ pub async fn seed_demo(
             reporter: None,
             assignee: None,
             sprint_ids: None,
+            attachments: Vec::new(),
         },
         SyncIssueItem {
             external_id: "DEMO-10".into(),
@@ -1772,6 +1833,7 @@ pub async fn seed_demo(
             reporter: None,
             assignee: None,
             sprint_ids: None,
+            attachments: Vec::new(),
         },
     ];
 
@@ -3000,6 +3062,7 @@ mod sync_tests {
             reporter: None,
             assignee: None,
             sprint_ids: None,
+            attachments: Vec::new(),
         }];
         let mut mapping = ImportStatusMapping {
             workflow_revision: 0,
@@ -3327,6 +3390,104 @@ mod sync_tests {
             with(json!({"assignee": person}))["assignee"]["account_id"],
             "a"
         );
+    }
+
+    #[tokio::test]
+    async fn preview_lists_attachments() {
+        async fn page() -> Json<Value> {
+            Json(json!({"issues": [
+                {"key": "SRC-1", "fields": {"summary": "First", "attachment": [
+                    {"id": "10001", "filename": "shot.png", "size": 12345, "mimeType": "image/png",
+                     "content": "https://example.atlassian.net/rest/api/3/attachment/content/10001"},
+                    {"id": "10002", "filename": "notes.txt", "size": 7},
+                    {"filename": "no-id.png", "size": 1}
+                ]}},
+                {"key": "SRC-2", "fields": {"summary": "Second"}}
+            ]}))
+        }
+
+        let app = Router::new()
+            .route(
+                "/rest/api/3/project/SRC",
+                get(|| async { Json(json!({"name":"Pilot", "key":"SRC"})) }),
+            )
+            .route("/rest/api/3/search/jql", get(page));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result =
+            preview_jira_with_client(&reqwest::Client::new(), &base, None, "fixture", "SRC")
+                .await
+                .unwrap();
+        server.abort();
+
+        let attachments = &result.issues[0].attachments;
+        // An entry without an id is counted and listed under a generated id, so
+        // the page can report it.
+        assert_eq!(attachments.len(), 3);
+        assert_eq!(attachments[0].id, "10001");
+        assert_eq!(attachments[0].filename, "shot.png");
+        assert_eq!(attachments[0].size, 12345);
+        assert_eq!(attachments[0].mime_type.as_deref(), Some("image/png"));
+        assert_eq!(attachments[1].id, "10002");
+        assert_eq!(attachments[1].mime_type, None);
+        assert_eq!(attachments[2].id, "missing:2");
+        assert_eq!(attachments[2].filename, "no-id.png");
+        assert!(result.issues[1].attachments.is_empty());
+        let json = serde_json::to_value(&result.issues[1]).unwrap();
+        assert!(json.get("attachments").is_none());
+    }
+
+    /// Serves one issue that has an attachment and records the `fields` the
+    /// preview asked for. `api` is the path version (`3` or `2`).
+    async fn preview_with_an_attachment(api: &str) -> (SyncPreviewResponse, String) {
+        use axum::extract::Query;
+        use std::sync::{Arc, Mutex};
+        let asked: Arc<Mutex<String>> = Arc::default();
+        let record = asked.clone();
+        let search = move |Query(query): Query<HashMap<String, String>>| {
+            let record = record.clone();
+            async move {
+                *record.lock().unwrap() = query.get("fields").cloned().unwrap_or_default();
+                Json(json!({"total": 1, "issues": [{"key": "SRC-1", "fields": {
+                    "attachment": [{"id": "10001", "filename": "shot.png", "size": 5}]
+                }}]}))
+            }
+        };
+        let (project, search_path) = if api == "3" {
+            ("/rest/api/3/project/SRC", "/rest/api/3/search/jql")
+        } else {
+            ("/rest/api/2/project/SRC", "/rest/api/2/search")
+        };
+        let app = Router::new()
+            .route(
+                project,
+                get(|| async { Json(json!({"name":"Pilot", "key":"SRC"})) }),
+            )
+            .route(search_path, get(search));
+        let (base, server) = serve_jira(app).await;
+        let result =
+            preview_jira_with_client(&reqwest::Client::new(), &base, None, "fixture", "SRC")
+                .await
+                .unwrap();
+        server.abort();
+        let fields = asked.lock().unwrap().clone();
+        (result, fields)
+    }
+
+    #[tokio::test]
+    async fn cloud_preview_requests_and_lists_attachments() {
+        let (result, fields) = preview_with_an_attachment("3").await;
+        assert!(fields.split(',').any(|field| field == "attachment"));
+        assert_eq!(result.issues[0].attachments.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn server_preview_neither_requests_nor_lists_attachments() {
+        let (result, fields) = preview_with_an_attachment("2").await;
+        assert!(!fields.split(',').any(|field| field == "attachment"));
+        assert!(!result.content_copy);
+        assert!(result.issues[0].attachments.is_empty());
     }
 
     #[tokio::test]

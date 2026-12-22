@@ -10,6 +10,13 @@ export interface PersonMatch extends SourcePerson {
   member_name: string | null;
 }
 
+export interface SourceAttachment {
+  id: string;
+  filename: string;
+  size: number;
+  mime_type?: string | null;
+}
+
 export interface SyncIssueItem {
   external_id: string;
   title: string;
@@ -23,6 +30,7 @@ export interface SyncIssueItem {
   assignee?: SourcePerson | null;
   /** Source IDs of every sprint the issue was in. */
   sprint_ids?: string[] | null;
+  attachments?: SourceAttachment[];
 }
 
 export interface SyncSprint {
