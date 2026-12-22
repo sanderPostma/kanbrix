@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { lazy, Suspense, useContext, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import ReactMarkdown from "react-markdown";
 import { Mark, Node, isNodeSelection, isTextSelection, mergeAttributes, type Editor, type EditorEvents } from "@tiptap/core";
@@ -19,7 +19,7 @@ import {
 } from "lucide-react";
 import { projectDocPath } from "../lib/docLinks";
 import { isRichText, sanitizeRichText } from "../lib/richText";
-import { mediaFiles } from "../lib/mediaUpload";
+import { MediaUploadContext, mediaFiles } from "../lib/mediaUpload";
 import { cn } from "../lib/utils";
 import { LinkDialog } from "./ui/ActionDialogs";
 import { ProjectSpinner } from "./ui/ProjectSpinner";
@@ -267,7 +267,7 @@ function readFileAsDataUrl(file: File): Promise<string> {
 export default function RichText({
   initialContent, onChange, label, placeholder, compact = false, autoFocus = false,
   disabled = false, mentionMembers, mentionDocs, showMentionShortcuts = false, convertMarkdown = false,
-  hideViewSwitcher = false,
+  hideViewSwitcher = false, onPendingChange,
 }: {
   initialContent: string;
   onChange: (value: string) => void;
@@ -281,11 +281,20 @@ export default function RichText({
   showMentionShortcuts?: boolean;
   convertMarkdown?: boolean;
   hideViewSwitcher?: boolean;
+  /** Told when media is on its way into the text (true) and when none is any more (false). */
+  onPendingChange?: (pending: boolean) => void;
 }) {
   const [linkOpen, setLinkOpen] = useState(false);
   const [htmlSource, setHtmlSource] = useState<string | null>(null);
   const [focused, setFocused] = useState(false);
   const [uploadError, setUploadError] = useState("");
+  const [uploadingCount, setUploadingCount] = useState(0);
+  // Counted in a ref so that the parent hears of an upload as it starts, not after a render.
+  const pendingUploads = useRef(0);
+  const unmounted = useRef(false);
+  const onPendingChangeRef = useRef(onPendingChange);
+  onPendingChangeRef.current = onPendingChange;
+  const uploadMedia = useContext(MediaUploadContext);
   // Paste/drop handlers are registered once with the editor; they call the latest closure.
   const insertMediaRef = useRef<(files: File[]) => void>(() => undefined);
   // Where a drop is being handled; its files read it as they start.
@@ -359,6 +368,23 @@ export default function RichText({
     if (editor && !editor.isDestroyed) editor.setEditable(!disabled, false);
   }, [editor, disabled]);
 
+  useEffect(() => {
+    unmounted.current = false;
+    return () => {
+      unmounted.current = true;
+      if (pendingUploads.current > 0) onPendingChangeRef.current?.(false);
+    };
+  }, []);
+
+  function trackUpload(change: 1 | -1) {
+    const before = pendingUploads.current;
+    pendingUploads.current += change;
+    setUploadingCount(pendingUploads.current);
+    if (!unmounted.current && (before === 0 || pendingUploads.current === 0)) {
+      onPendingChangeRef.current?.(pendingUploads.current > 0);
+    }
+  }
+
   /** `earlier` settles when the files given before this one are in the text or have failed. */
   async function insertMediaFile(file: File, earlier: Promise<void>) {
     if (!editor) return;
@@ -373,10 +399,11 @@ export default function RichText({
   async function insertMediaAt(file: File, place: ReturnType<typeof followPlace>, earlier: Promise<void>) {
     const video = file.type.startsWith("video/");
     const kind = video ? "Video" : "Image";
-    if (file.size > MAX_INLINE_MEDIA_BYTES) {
+    if (!uploadMedia && file.size > MAX_INLINE_MEDIA_BYTES) {
       throw new Error(`${kind} is too large. Maximum inline size is 10 MiB.`);
     }
-    const src = await readFileAsDataUrl(file);
+    // In an issue, media becomes an attachment that the content links to; elsewhere it is inlined.
+    const src = uploadMedia ? await uploadMedia(file) : await readFileAsDataUrl(file);
     await earlier;
     if (!editor || editor.isDestroyed) return;
     insertMedia(editor, place, video ? { type: "video", attrs: { src } } : { type: "image", attrs: { src, alt: file.name } });
@@ -387,9 +414,11 @@ export default function RichText({
     setUploadError("");
     let earlier = Promise.resolve();
     for (const file of files) {
+      trackUpload(1);
       const before = earlier;
       earlier = insertMediaFile(file, before)
         .catch(err => setUploadError(err instanceof Error ? err.message : "Could not add the file."))
+        .finally(() => trackUpload(-1))
         // Also after a failure: the next file waits for all the ones before it.
         .then(() => before);
     }
@@ -654,6 +683,11 @@ export default function RichText({
             </fieldset>
           )}
         </>
+      )}
+      {uploadingCount > 0 && (
+        <p role="status" className="border-t border-border px-3 py-1.5 text-xs text-muted-foreground">
+          Uploading {uploadingCount === 1 ? "attachment" : `${uploadingCount} attachments`}…
+        </p>
       )}
       {uploadError && (
         <p role="alert" className="border-t border-destructive/30 bg-destructive/10 px-3 py-1.5 text-xs text-destructive">

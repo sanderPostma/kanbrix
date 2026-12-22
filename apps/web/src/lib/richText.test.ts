@@ -96,4 +96,13 @@ describe("richText", () => {
     expect(clean).not.toContain("<input");
     expect(clean).not.toContain("<label");
   });
+
+  it("keeps attachment URLs for pasted images and videos", () => {
+    const html =
+      '<p><img src="/api/v1/issues/i1/attachments/a1?inline=true" alt="shot.png"></p>' +
+      '<video controls="true" src="/api/v1/issues/i1/attachments/a2?inline=true"></video>';
+    const clean = sanitizeRichText(html);
+    expect(clean).toContain('src="/api/v1/issues/i1/attachments/a1?inline=true"');
+    expect(clean).toContain('src="/api/v1/issues/i1/attachments/a2?inline=true"');
+  });
 });
