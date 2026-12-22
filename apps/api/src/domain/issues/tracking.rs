@@ -4,7 +4,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::{FromRow, PgPool};
+use sqlx::{FromRow, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::common::{auth::AuthenticatedUser, error::AppError, state::AppState};
@@ -107,6 +107,40 @@ pub async fn set_estimate(
     current(&state.pool, issue_id, user.id).await
 }
 
+/// Locks the issue and its project against archiving for the rest of the transaction.
+/// The project is locked first: an import holds the project and then updates the issue,
+/// so the opposite order would deadlock with it.
+async fn lock_for_timer(
+    tx: &mut Transaction<'_, Postgres>,
+    issue_id: Uuid,
+) -> Result<(), AppError> {
+    let unavailable = || AppError::NotFound("Issue is unavailable".into());
+    // Which project to lock; nothing is locked by this read.
+    let project: Uuid = sqlx::query_scalar("SELECT project_id FROM issues WHERE id = $1")
+        .bind(issue_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(unavailable)?;
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM projects WHERE id = $1 AND archived_at IS NULL FOR SHARE",
+    )
+    .bind(project)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(unavailable)?;
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM issues
+         WHERE id = $1 AND project_id = $2 AND archived_at IS NULL
+         FOR SHARE",
+    )
+    .bind(issue_id)
+    .bind(project)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(unavailable)?;
+    Ok(())
+}
+
 pub async fn start(
     user: AuthenticatedUser,
     State(state): State<AppState>,
@@ -114,15 +148,7 @@ pub async fn start(
 ) -> Result<Json<TicketTime>, AppError> {
     require_access(&state.pool, issue_id, user.id, true).await?;
     let mut tx = state.pool.begin().await?;
-    sqlx::query_scalar::<_, Uuid>(
-        "SELECT issue.id FROM issues issue JOIN projects project ON project.id = issue.project_id
-         WHERE issue.id = $1 AND issue.archived_at IS NULL AND project.archived_at IS NULL
-         FOR SHARE OF issue, project",
-    )
-    .bind(issue_id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(|| AppError::NotFound("Issue is unavailable".into()))?;
+    lock_for_timer(&mut tx, issue_id).await?;
 
     // Close timers on tickets the user can no longer access before reserving a new one.
     sqlx::query(

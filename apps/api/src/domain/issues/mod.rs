@@ -5,6 +5,7 @@ pub mod deadlines;
 pub mod dto;
 pub mod handlers;
 pub mod interactions;
+pub mod key_history;
 pub mod live;
 pub mod relations;
 pub mod report;

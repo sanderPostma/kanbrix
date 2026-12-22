@@ -2,6 +2,8 @@
 mod attachments_test;
 #[path = "integration/auth_registration_test.rs"]
 mod auth_registration_test;
+#[path = "integration/key_history_test.rs"]
+mod key_history_test;
 #[path = "integration/mention_notifications_test.rs"]
 mod mention_notifications_test;
 #[path = "integration/personal_access_tokens_test.rs"]
@@ -10,6 +12,8 @@ mod personal_access_tokens_test;
 mod project_boards_test;
 #[path = "integration/project_features_test.rs"]
 mod project_features_test;
+#[path = "integration/renumber_test.rs"]
+mod renumber_test;
 #[path = "integration/security_endpoints_test.rs"]
 mod security_endpoints_test;
 #[path = "integration/support/mod.rs"]

@@ -10,11 +10,89 @@ Try the migration with one project first. Kanbrix previews the issues and lets y
 4. For a direct Jira connection, choose a destination project. Kanbrix shows its actual workflow columns next to each Jira status. Resolve any unmapped statuses before importing, and match completed statuses to a Done column. Create a destination project first if you want to set up a new workflow.
 5. Run the import, review the created, updated, and skipped counts, then open the board and check a few representative issues. Download the import report if you need to review the outcome with your team.
 
+## Keep Jira IDs
+
+A Jira import shows a **Keep Jira IDs** checkbox, which is ticked by default.
+
+- **Ticked.** A new issue gets the number of its Jira key when the destination project uses the same key and the number is free: Jira `KEY-340` becomes Kanbrix `KEY-340`, whatever order Jira returns the issues in. Issues whose key belongs to another project, or whose number is above 1,000,000,000, are numbered after the highest number that the destination has used so far or that the import asks for.
+- **Unticked.** New issues are numbered in import order, after the highest number the destination has used so far.
+
+API clients set this with `keep_source_ids`; leaving it out is the same as sending `true`.
+
+**When a number is taken**, for example by an issue created in Kanbrix, the new issue gets the next free number after the highest one that the destination has used so far or that the import asks for. The number of an issue that was moved to another project counts as taken too, because links and commits may still name its old key. The import status says how many issues this happened to (*1 issue got another number because its own was already in use.*), and the downloaded import report lists them under `number_collisions`:
+
+```json
+{
+  "source_key": "KEY-340",
+  "issue_key": "KEY-341",
+  "row": 1,
+  "external_id": "KEY-340",
+  "issue_id": "6f1c2a9e-4b7d-4f0a-9c3e-2d8b5a1e7c40",
+  "requested_number": 340,
+  "assigned_number": 341
+}
+```
+
+`source_key` is the key in Jira, `issue_key` the key the issue has in Kanbrix, and `row` its position among the previewed issues, starting at 1. The response of the import API has the same list without `source_key` and `issue_key`. Unticking the option produces no collisions.
+
+**Numbers never move.** Existing issues keep theirs during an import, because links, commits and pull requests refer to them. This includes issues imported before: they keep the number they have, also when it differs from their Jira key and that number is free. After a collision, a Git event for `KEY-340` goes to the issue that has `KEY-340` in Kanbrix, which is not the imported one, so refer to the imported issue by its new key. If the issue that had `KEY-340` was moved to another project, the event updates no issue. To put imported issues on their Jira numbers afterwards, see [Renumber to Jira IDs](#renumber-to-jira-ids).
+
+## Renumber to Jira IDs
+
+Run this once, after the last import and before your team switches to Kanbrix. It puts the issues imported from Jira on the number they have in Jira.
+
+While a team still works in Jira, Kanbrix mirrors it through repeated imports. An issue created in Kanbrix in that time takes a number that Jira hands out later. The Jira issue then gets another number, and the later Jira issues shift. An import never moves existing issues, so this repair is a separate step.
+
+The Jira import shows it. When issues are off their Jira number, a line below the import button says how many, after an import and when you choose a destination project. When all numbers are right, there is nothing to see. It needs the Owner or Admin role and the manage integrations permission.
+
+On the screen you need a fetched Jira preview, so do this right after the last import, while Jira can still be reached. The API below works without Jira.
+
+**Before you start,** choose a quiet moment. Creating issues in the project, and editing the issues that move, waits until the renumbering is done. Afterwards, ask everyone to reload Kanbrix: an open issue window keeps showing the old key.
+
+1. Select **Show** next to the line. Kanbrix lists every issue that would get another number. Nothing is changed yet.
+2. Read the list. **Download list** saves all of it as `KEY-renumbering.json`, also after the renumbering. The screen shows the first 100 issues.
+3. Select **Renumber N issues** to carry out exactly that list, or **Cancel** to change nothing.
+
+**Which issues move:**
+
+- Only an issue whose Jira key has this project's key claims a number. `KEY-523` in project `KEY` claims 523, but `OLD-12` in project `KEY` claims nothing.
+- An issue that claims a number moves to it when it has another number now. The list says *Matches Jira*.
+- An issue that stands on such a number without claiming it makes room. It gets a number that the project has never used, and the list says *Makes room*.
+- When two issues claim the same number, for example because they were imported from two Jira sites, the one already on that number keeps it. Otherwise the one with the lower current number keeps it. The other one stays where it is, unless it stands on a number that another Jira issue needs; then it makes room like any other. The opened list says how many issues are in this situation, and the download names them under `conflicts`. When nothing has to move, only the API shows them.
+- Every other issue stays, including issues that have no recorded Jira source.
+
+A number that an issue gives up is free again, so the next import gives it to the Jira issue it belongs to. The counter for new issues never goes down: they are numbered after the highest number handed out so far.
+
+**Older commits, pull requests and emails.** When a key has changed hands, a reference to it updates the issue that has the key now only if the reference was written after the change:
+
+- A commit is dated by its own timestamp. A pull request is dated by when it was created. In a pull request in Kanbrix, a key that an edit adds is dated by that edit.
+- An event without a date, such as a script that sends only a title and `merged`, updates no issue whose number changed hands.
+- An email has no date, and a reply can carry an old subject. An email whose subject names such a key becomes a new issue, also later on.
+
+The answer of the Git webhook lists the keys it did not trust under `ambiguous_issues`, next to `linked_issues`.
+
+A pull request in Kanbrix that was linked to an issue before the renumbering stays linked to that issue, and still closes it.
+
+Known limits:
+
+- A merge or squash commit of an older pull request gets a new date, and it often repeats the old title. A rebase gives an old commit message a new date too. The push that carries such a commit can then add a comment to the issue that has the key now. A push event never changes a status.
+- A pull request on GitHub or another Git host does not say when its title was edited. A key added to its title after the renumbering is therefore not trusted when the pull request was opened before it.
+- A pull request opened after the renumbering counts as new, also when its branch or commits are older. If its title still names an old key, merging it can close the wrong issue. Merge open work first, or correct the key before you open the pull request. A pull request in Kanbrix keeps the links it got when it was opened, also after you edit its title or description.
+
+**No undo.** Renumbering cannot be undone. Keep the downloaded list if you need a record of what changed.
+
+The API has two calls for the same address, `/api/v1/workspaces/{workspace}/projects/{project}/renumber`:
+
+- `GET` returns the list as a preview: `project_key`, `plan_id`, `moves` (each with `issue_id`, `title`, `external_id`, `from`, `to` and `reason`) and `conflicts`. It writes nothing.
+- `POST` with `{"plan_id": "..."}` carries out the moves of that preview and returns them. If the list of moves would be different by now, `POST` returns 409 and writes nothing. Check the numbers again.
+
+A large project takes time. 80,000 issues took under two minutes in a test. If you run your own proxy in front of Kanbrix, let the renumber call take that long. When a status of 500 or higher comes back, or the connection breaks, the renumbering may still have been carried out. Check the numbers before you try again.
+
 ## Check what transferred
 
 Jira Cloud descriptions keep their formatting: headings, lists, bold, italic, underline, strikethrough, highlight, subscript and superscript, inline code, links, code blocks, tables (including merged cells; a table wider than 1,000 columns or covering more than 20,000 cells keeps its text but not its merged cells), quotes, panels and expand sections. Action items become checklists that you can tick in the editor. Image captions are kept as italic text under the image. Mentions and emoji become text, and status lozenges become inline code. Text colours and panel colours are not kept. Images and files embedded in a description are copied when **Import attachments** is on (see [Attachments](#attachments)). An image that Jira only links to by URL becomes a link to that URL instead of an embedded image. Jira Server and Data Center descriptions (wiki markup) are imported as their source text.
 
-Jira preview fetches up to 10,000 issues. The import sends the previewed issues in one request of at most 32 MiB. Imported issues keep their number when the destination project uses the same key as the source: Jira `KEY-340` becomes Kanbrix `KEY-340`, whatever order Jira returns the issues in. Issues whose key belongs to another project, or whose number is already taken in the destination, get the next number after the highest imported one. For an import you plan to repeat, use the same destination project and keep the original issue keys. Kanbrix uses source IDs to update previous imports in that project.
+Jira preview fetches up to 10,000 issues. The import sends the previewed issues in one request of at most 32 MiB. By default, imported issues keep their Jira number when it is free; see [Keep Jira IDs](#keep-jira-ids). For an import you plan to repeat, use the same destination project and keep the original issue keys. Kanbrix uses source IDs to update previous imports in that project.
 
 ## People
 

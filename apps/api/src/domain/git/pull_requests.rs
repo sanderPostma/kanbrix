@@ -13,7 +13,10 @@ use crate::{
         error::AppError,
         state::AppState,
     },
-    domain::git::engine::{self, GitCommitSummary, GitDiffSummary},
+    domain::{
+        git::engine::{self, GitCommitSummary, GitDiffSummary},
+        issues::key_history,
+    },
 };
 
 #[derive(Debug, sqlx::FromRow)]
@@ -187,27 +190,63 @@ async fn fetch_pr(
     .ok_or_else(|| AppError::NotFound("Pull request not found".into()))
 }
 
+/// The issue keys that `new_text` closes, each with the time it was written: `created_at`,
+/// or `edited_at` for a key that an edit of `old_text` adds. A number has no leading zeros.
+fn dated_keys(
+    old_text: Option<&str>,
+    new_text: &str,
+    created_at: DateTime<Utc>,
+    edited_at: DateTime<Utc>,
+) -> Vec<(String, DateTime<Utc>)> {
+    let closed_keys = |text: &str| {
+        let mut keys = Vec::new();
+        for identifier in engine::extract_closing_issue_identifiers(text) {
+            let Some((prefix, number)) = identifier.split_once('-') else {
+                continue;
+            };
+            let Ok(number) = number.parse::<i32>() else {
+                continue;
+            };
+            let key = format!("{prefix}-{number}");
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        keys
+    };
+    let old_keys = old_text.map(closed_keys);
+    closed_keys(new_text)
+        .into_iter()
+        .map(|key| {
+            let added = old_keys.as_ref().is_some_and(|old| !old.contains(&key));
+            (key, if added { edited_at } else { created_at })
+        })
+        .collect()
+}
+
+/// Links the pull request to the issues of its project that the dated keys name,
+/// leaving out a key that changed hands since it was written.
 async fn sync_linked_issues(
     pool: &sqlx::PgPool,
     project_id: Uuid,
     pr_id: Uuid,
-    text: &str,
+    keys: &[(String, DateTime<Utc>)],
 ) -> Result<(), AppError> {
-    let identifiers = engine::extract_closing_issue_identifiers(text);
-    if identifiers.is_empty() {
+    if keys.is_empty() {
         return Ok(());
     }
-    let project_key: Option<String> =
-        sqlx::query_scalar("SELECT project_key FROM projects WHERE id = $1")
+    let mut conn = pool.acquire().await?;
+    let project: Option<(Uuid, String)> =
+        sqlx::query_as("SELECT workspace_id, project_key FROM projects WHERE id = $1")
             .bind(project_id)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *conn)
             .await
             .map_err(AppError::DatabaseError)?;
-    let Some(project_key) = project_key else {
+    let Some((workspace_id, project_key)) = project else {
         return Ok(());
     };
 
-    for ident in identifiers {
+    for (ident, written_at) in keys {
         let Some((key, num_str)) = ident.split_once('-') else {
             continue;
         };
@@ -221,23 +260,35 @@ async fn sync_linked_issues(
             sqlx::query_scalar("SELECT id FROM issues WHERE project_id = $1 AND issue_number = $2")
                 .bind(project_id)
                 .bind(issue_num)
-                .fetch_optional(pool)
+                .fetch_optional(&mut *conn)
                 .await
                 .map_err(AppError::DatabaseError)?;
-
-        if let Some(issue_id) = issue_id {
-            let _ = sqlx::query(
-                r#"
-                INSERT INTO pull_request_issues (pull_request_id, issue_id, auto_close)
-                VALUES ($1, $2, TRUE)
-                ON CONFLICT (pull_request_id, issue_id) DO NOTHING
-                "#,
-            )
-            .bind(pr_id)
-            .bind(issue_id)
-            .execute(pool)
-            .await;
+        let Some(issue_id) = issue_id else {
+            continue;
+        };
+        if !key_history::is_trusted(
+            &mut conn,
+            workspace_id,
+            &format!("{project_key}-{issue_num}"),
+            issue_id,
+            Some(*written_at),
+        )
+        .await?
+        {
+            continue;
         }
+
+        let _ = sqlx::query(
+            r#"
+            INSERT INTO pull_request_issues (pull_request_id, issue_id, auto_close)
+            VALUES ($1, $2, TRUE)
+            ON CONFLICT (pull_request_id, issue_id) DO NOTHING
+            "#,
+        )
+        .bind(pr_id)
+        .bind(issue_id)
+        .execute(&mut *conn)
+        .await;
     }
     Ok(())
 }
@@ -340,14 +391,14 @@ pub async fn create_pull_request(
     .map_err(AppError::DatabaseError)?;
 
     let body = payload.body.unwrap_or_default().trim().to_string();
-    let pr_id: Uuid = sqlx::query_scalar(
+    let (pr_id, created_at): (Uuid, DateTime<Utc>) = sqlx::query_as(
         r#"
         INSERT INTO pull_requests (
             repository_id, number, title, body, is_draft,
             source_branch, target_branch, head_sha, base_sha, author_id
         )
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-        RETURNING id
+        RETURNING id, created_at
         "#,
     )
     .bind(repo_id)
@@ -365,7 +416,8 @@ pub async fn create_pull_request(
     .map_err(AppError::DatabaseError)?;
 
     let combined = format!("{title}\n{body}");
-    sync_linked_issues(&state.pool, repo.project_id, pr_id, &combined).await?;
+    let keys = dated_keys(None, &combined, created_at, created_at);
+    sync_linked_issues(&state.pool, repo.project_id, pr_id, &keys).await?;
 
     let created = fetch_pr(&state.pool, repo_id, pr_id).await?;
     Ok((StatusCode::CREATED, Json(created)))
@@ -477,11 +529,12 @@ pub async fn update_pull_request(
     };
     let is_draft = payload.is_draft.unwrap_or(existing.is_draft);
 
-    sqlx::query(
+    let edited_at: DateTime<Utc> = sqlx::query_scalar(
         r#"
         UPDATE pull_requests
         SET title = $1, body = $2, state = $3, is_draft = $4, updated_at = NOW()
         WHERE id = $5 AND repository_id = $6
+        RETURNING updated_at
         "#,
     )
     .bind(&title)
@@ -490,12 +543,18 @@ pub async fn update_pull_request(
     .bind(is_draft)
     .bind(pr_id)
     .bind(repo_id)
-    .execute(&state.pool)
+    .fetch_optional(&state.pool)
     .await
-    .map_err(AppError::DatabaseError)?;
+    .map_err(AppError::DatabaseError)?
+    .ok_or_else(|| AppError::NotFound("Pull request not found".into()))?;
 
-    let combined = format!("{title}\n{body}");
-    sync_linked_issues(&state.pool, repo.project_id, pr_id, &combined).await?;
+    let keys = dated_keys(
+        Some(&format!("{}\n{}", existing.title, existing.body)),
+        &format!("{title}\n{body}"),
+        existing.created_at,
+        edited_at,
+    );
+    sync_linked_issues(&state.pool, repo.project_id, pr_id, &keys).await?;
 
     let updated = fetch_pr(&state.pool, repo_id, pr_id).await?;
     Ok(Json(updated))
@@ -1033,4 +1092,26 @@ pub async fn ai_review_pull_request(
     .map_err(AppError::DatabaseError)?;
 
     Ok((StatusCode::CREATED, Json(row)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dated_keys;
+    use chrono::{Duration, Utc};
+
+    #[test]
+    fn a_key_is_as_old_as_the_text_it_first_appeared_in() {
+        let created = Utc::now();
+        let edited = created + Duration::days(1);
+        let text = "Closes KEY-007\nFixes KEY-8, closes key-7";
+
+        assert_eq!(
+            dated_keys(None, text, created, edited),
+            [("KEY-7".into(), created), ("KEY-8".into(), created)]
+        );
+        assert_eq!(
+            dated_keys(Some("Closes key-7"), text, created, edited),
+            [("KEY-7".into(), created), ("KEY-8".into(), edited)]
+        );
+    }
 }

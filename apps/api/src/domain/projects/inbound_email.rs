@@ -1,4 +1,7 @@
-use crate::common::{auth::AuthenticatedUser, error::AppError, state::AppState};
+use crate::{
+    common::{auth::AuthenticatedUser, error::AppError, state::AppState},
+    domain::issues::key_history,
+};
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -174,7 +177,7 @@ pub async fn receive_inbound_email(
     .fetch_optional(&mut *tx)
     .await?;
 
-    let Some((project_id, _workspace_id, project_key, owner_id)) = project else {
+    let Some((project_id, workspace_id, project_key, owner_id)) = project else {
         return Err(AppError::NotFound(
             "Inbound email webhook not found or disabled".into(),
         ));
@@ -215,7 +218,24 @@ pub async fn receive_inbound_email(
             .fetch_optional(&mut *tx)
             .await?;
 
-            if let Some(issue_id) = existing_issue {
+            // An email carries no date, so a key that changed hands is never trusted.
+            let holder = match existing_issue {
+                Some(issue_id)
+                    if key_history::is_trusted(
+                        &mut tx,
+                        workspace_id,
+                        &format!("{project_key}-{issue_num}"),
+                        issue_id,
+                        None,
+                    )
+                    .await? =>
+                {
+                    Some(issue_id)
+                }
+                _ => None,
+            };
+
+            if let Some(issue_id) = holder {
                 let comment_body = format!("📧 **Email reply from {sender}**\n\n{body_excerpt}");
                 sqlx::query("INSERT INTO comments (issue_id, author_id, body) VALUES ($1, $2, $3)")
                     .bind(issue_id)
