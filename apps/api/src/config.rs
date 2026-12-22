@@ -18,6 +18,8 @@ pub struct AppConfig {
     pub auth_rate_limit_per_minute: u32,
     pub trust_proxy: bool,
     pub allow_local_login: bool,
+    /// Open self-registration. When false, only invited people can create a password account.
+    pub allow_registration: bool,
     pub backup_admin_user_id: Option<Uuid>,
     pub password_reset_workspace_id: Option<Uuid>,
     pub system_email_provider: Option<String>,
@@ -25,6 +27,29 @@ pub struct AppConfig {
     pub system_email_from: Option<String>,
     pub system_email_api_url: Option<String>,
     pub system_email_domain: Option<String>,
+}
+
+/// Reads a switch whose value must not be guessed: only an unset one gets the default, and
+/// anything but true or false, in any case, is an error.
+fn strict_bool(
+    name: &str,
+    value: Result<String, env::VarError>,
+    default: bool,
+) -> Result<bool, String> {
+    let raw = match value {
+        Ok(raw) => raw,
+        Err(env::VarError::NotPresent) => return Ok(default),
+        Err(env::VarError::NotUnicode(raw)) => raw.to_string_lossy().into_owned(),
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => {
+            // Only its first line: with a missing quote in a .env file, others may follow.
+            let shown = raw.lines().next().unwrap_or_default();
+            Err(format!("{name} must be true or false, not {shown:?}"))
+        }
+    }
 }
 
 impl AppConfig {
@@ -37,7 +62,16 @@ impl AppConfig {
     }
 
     pub fn from_env() -> Self {
-        dotenvy::dotenv().ok();
+        // Reading a .env file stops at its first broken line; the settings below it stay unset.
+        let env_file_broken = dotenvy::dotenv().is_err_and(|error| !error.not_found());
+        if env_file_broken && env::var_os("AUTH_ALLOW_REGISTRATION").is_none() {
+            // The parse error quotes the line, which may hold a secret, so it is not shown.
+            panic!(
+                "The .env file cannot be read completely, so AUTH_ALLOW_REGISTRATION is unknown. \
+                 Correct the file or its permissions, or set AUTH_ALLOW_REGISTRATION in the \
+                 environment."
+            );
+        }
 
         let app_env = env::var("APP_ENV").unwrap_or_else(|_| "development".to_string());
         let is_production = app_env.eq_ignore_ascii_case("production");
@@ -97,6 +131,12 @@ impl AppConfig {
                 .ok()
                 .and_then(|value| value.trim().parse().ok())
                 .unwrap_or(true),
+            allow_registration: strict_bool(
+                "AUTH_ALLOW_REGISTRATION",
+                env::var("AUTH_ALLOW_REGISTRATION"),
+                true,
+            )
+            .unwrap_or_else(|message| panic!("{message}")),
             backup_admin_user_id: env::var("KANBRIX_BACKUP_ADMIN_USER_ID")
                 .ok()
                 .filter(|value| !value.trim().is_empty())
@@ -136,5 +176,53 @@ impl AppConfig {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strict_bool;
+    use std::env::VarError;
+
+    fn registration(value: Option<&str>) -> Result<bool, String> {
+        let value = value.map(str::to_owned).ok_or(VarError::NotPresent);
+        strict_bool("AUTH_ALLOW_REGISTRATION", value, true)
+    }
+
+    #[test]
+    fn an_unset_switch_has_its_default() {
+        assert_eq!(registration(None), Ok(true));
+        let unset = Err(VarError::NotPresent);
+        assert_eq!(strict_bool("SWITCH", unset, false), Ok(false));
+    }
+
+    #[test]
+    fn true_and_false_are_read_in_any_case() {
+        for value in ["true", "TRUE", "True", " true "] {
+            assert_eq!(registration(Some(value)), Ok(true), "{value:?}");
+        }
+        for value in ["false", "FALSE", "False", " false\n"] {
+            assert_eq!(registration(Some(value)), Ok(false), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn anything_else_is_refused_and_named_in_the_message() {
+        for value in ["", " ", "flase", "no", "0", "off", "\"false\""] {
+            let message = registration(Some(value)).unwrap_err();
+            assert!(
+                message.starts_with("AUTH_ALLOW_REGISTRATION must be true or false"),
+                "{message}"
+            );
+            assert!(message.contains(&format!("{value:?}")), "{message}");
+        }
+    }
+
+    #[test]
+    fn the_message_shows_one_line_of_the_value() {
+        // A missing quote in a .env file can make the lines below part of the value.
+        let message = registration(Some("false\nOTHER_KEY=secret")).unwrap_err();
+        assert!(message.contains("\"false\""), "{message}");
+        assert!(!message.contains("secret"), "{message}");
     }
 }

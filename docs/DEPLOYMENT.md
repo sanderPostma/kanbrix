@@ -87,7 +87,7 @@ sudo caddy validate --config /etc/caddy/Caddyfile
 sudo systemctl reload caddy
 ```
 
-6. Visit your HTTPS domain and register an account. Registration is available through the public web UI. For an internal-only installation, restrict access at the network or proxy before sharing the address. Create an issue, open the same board in a second signed-in window, and move the issue. Check that both windows update. Upload and download a small attachment to verify file storage.
+6. Visit your HTTPS domain and register an account. Registration is available through the public web UI. Once your own account exists, set `AUTH_ALLOW_REGISTRATION=false` in `.env.production` and run `kb up -d` to make sign-up invitation-only: people can then only create an account from a workspace invitation link. The value must be `true` or `false`; with anything else, also when it is empty, the API does not start and its log names the setting. For an internal-only installation, also restrict access at the network or proxy before sharing the address. Create an issue, open the same board in a second signed-in window, and move the issue. Check that both windows update. Upload and download a small attachment to verify file storage.
 
 ### 2C. Optional: one-command start with bundled Caddy TLS
 

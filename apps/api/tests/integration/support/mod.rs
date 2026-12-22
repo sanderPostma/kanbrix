@@ -40,8 +40,18 @@ pub fn test_router(pool: PgPool) -> Router {
 }
 
 pub fn test_router_with_backup_admin(pool: PgPool, backup_admin_user_id: Option<Uuid>) -> Router {
+    let mut config = test_config();
+    config.backup_admin_user_id = backup_admin_user_id;
+    test_router_with_config(pool, config)
+}
+
+pub fn test_router_with_config(pool: PgPool, config: AppConfig) -> Router {
+    create_router(AppState::new(pool, config))
+}
+
+pub fn test_config() -> AppConfig {
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL is set by CI");
-    let config = AppConfig {
+    AppConfig {
         app_env: "test".into(),
         server_host: "127.0.0.1".into(),
         server_port: 0,
@@ -57,15 +67,15 @@ pub fn test_router_with_backup_admin(pool: PgPool, backup_admin_user_id: Option<
         auth_rate_limit_per_minute: 10_000,
         trust_proxy: false,
         allow_local_login: true,
-        backup_admin_user_id,
+        allow_registration: true,
+        backup_admin_user_id: None,
         password_reset_workspace_id: None,
         system_email_provider: None,
         system_email_api_key: None,
         system_email_from: None,
         system_email_api_url: None,
         system_email_domain: None,
-    };
-    create_router(AppState::new(pool, config))
+    }
 }
 
 pub async fn json_request(
