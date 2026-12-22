@@ -1,5 +1,5 @@
 use super::support::{
-    cleanup, fixture, json_request, test_pool, test_router, wait_until_blocked_by, Fixture,
+    cleanup, fixture, json_request, test_pool, test_router, wait_until_blocked_by, webhook, Fixture,
 };
 use axum::{
     http::{Method, StatusCode},
@@ -455,4 +455,370 @@ async fn a_move_to_a_project_that_cannot_take_the_issue_is_not_found() {
         assert!(body.to_string().contains("Target project not found"));
     }
     cleanup(&pool, &[owner, stranger]).await;
+}
+
+/// A project `KEY` whose issue `KEY-340` got the number after another issue, the
+/// fixture's, gave it up at [`changed_at`].
+async fn renumbered_holder(app: &Router, pool: &PgPool, owner: &Fixture) -> (Project, Uuid) {
+    let project = create_project(app, pool, owner, "KEY").await;
+    sqlx::query("UPDATE projects SET issue_counter = 339 WHERE id = $1")
+        .bind(project.id)
+        .execute(pool)
+        .await
+        .unwrap();
+    let holder = create_issue(app, owner, project).await;
+    add_row(pool, owner, "KEY-340", Some(owner.issue_id), "renumbered").await;
+    (project, holder)
+}
+
+const BEFORE: &str = "2026-02-01T10:00:00Z";
+const AFTER: &str = "2026-04-01T10:00:00Z";
+
+/// The status, `updated_at` and comments of an issue.
+#[derive(Debug, PartialEq, sqlx::FromRow)]
+struct Activity {
+    status: String,
+    updated_at: DateTime<Utc>,
+    comments: Vec<String>,
+}
+
+async fn activity_of(pool: &PgPool, issue: Uuid) -> Activity {
+    sqlx::query_as(
+        "SELECT s.name AS status, i.updated_at,
+                ARRAY(SELECT body FROM comments WHERE issue_id = i.id ORDER BY created_at) AS comments
+         FROM issues i JOIN issue_statuses s ON s.id = i.status_id
+         WHERE i.id = $1",
+    )
+    .bind(issue)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// A GitHub merge event for a pull request created at `created_at`.
+fn merge_event(title: &str, created_at: Value) -> Value {
+    json!({"action": "closed", "pull_request": {
+        "title": title, "merged": true, "created_at": created_at,
+    }})
+}
+
+/// Checks that `payload` leaves the holder of `KEY-340` alone and reports the key.
+async fn assert_ambiguous(payloads: &[Value]) {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let (_, holder) = renumbered_holder(&app, &pool, &owner).await;
+    let before = activity_of(&pool, holder).await;
+
+    for payload in payloads {
+        let answer = webhook(&app, &pool, &owner, payload.clone()).await;
+
+        assert_eq!(
+            answer,
+            json!({"linked_issues": [], "ambiguous_issues": ["KEY-340"]}),
+            "{payload}"
+        );
+        assert_eq!(activity_of(&pool, holder).await, before, "{payload}");
+    }
+    cleanup(&pool, &[owner]).await;
+}
+
+/// Checks that `payload` marks the holder of `KEY-340` done with one comment.
+async fn assert_updates_the_holder(payload: Value) {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let (_, holder) = renumbered_holder(&app, &pool, &owner).await;
+
+    let answer = webhook(&app, &pool, &owner, payload).await;
+
+    assert_eq!(
+        answer,
+        json!({"linked_issues": ["KEY-340"], "ambiguous_issues": []})
+    );
+    let after = activity_of(&pool, holder).await;
+    assert_eq!(after.status, "Done");
+    assert_eq!(after.comments.len(), 1);
+    cleanup(&pool, &[owner]).await;
+}
+
+#[tokio::test]
+async fn a_merge_of_an_older_pull_request_changes_no_issue() {
+    assert_ambiguous(&[merge_event(
+        "KEY-340: fix KEY-340, not KEY-999",
+        json!(BEFORE),
+    )])
+    .await;
+}
+
+#[tokio::test]
+async fn a_merge_of_a_newer_pull_request_updates_the_holder() {
+    assert_updates_the_holder(merge_event("KEY-340: fix", json!(AFTER))).await;
+}
+
+#[tokio::test]
+async fn a_merge_without_a_date_changes_no_issue() {
+    let title = "KEY-340: fix";
+    assert_ambiguous(&[
+        json!({"action": "closed", "pull_request": {"title": title, "merged": true}}),
+        merge_event(title, Value::Null),
+        merge_event(title, json!("")),
+        merge_event(title, json!(1_900_000_000)),
+        merge_event(title, json!("2026-04-01T10:00:00")),
+        merge_event(title, json!("2026-04-01 10:00:00 +0200")),
+        merge_event(title, json!("+10000-04-01 10:00:00 UTC")),
+        merge_event(title, json!("-10000-04-01 10:00:00 UTC")),
+        json!({"action": "closed", "merged": true, "commits": [{"message": title}]}),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn a_gitlab_date_is_understood() {
+    assert_updates_the_holder(json!({"object_attributes": {
+        "title": "KEY-340: fix", "state": "merged", "action": "merge",
+        "created_at": "2026-04-01 10:00:00 UTC",
+    }}))
+    .await;
+}
+
+#[tokio::test]
+async fn a_top_level_date_is_understood() {
+    assert_updates_the_holder(json!({
+        "title": "KEY-340: fix", "merged": true, "created_at": AFTER,
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn one_newer_commit_is_enough() {
+    assert_updates_the_holder(json!({
+        "action": "closed",
+        "pull_request": {"title": "KEY-340: fix", "merged": true, "created_at": BEFORE},
+        "commits": [
+            {"message": "KEY-340 start", "timestamp": BEFORE},
+            {"message": "KEY-340 finish", "timestamp": AFTER},
+        ],
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn an_ambiguous_key_does_not_stop_a_trusted_one() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let (project, ambiguous) = renumbered_holder(&app, &pool, &owner).await;
+    let trusted = create_issue(&app, &owner, project).await;
+    let before = activity_of(&pool, ambiguous).await;
+
+    let event = merge_event("KEY-340 and KEY-341", json!(BEFORE));
+    let answer = webhook(&app, &pool, &owner, event).await;
+
+    assert_eq!(
+        answer,
+        json!({"linked_issues": ["KEY-341"], "ambiguous_issues": ["KEY-340"]})
+    );
+    assert_eq!(activity_of(&pool, ambiguous).await, before);
+    let after = activity_of(&pool, trusted).await;
+    assert_eq!(after.status, "Done");
+    assert_eq!(after.comments.len(), 1);
+    cleanup(&pool, &[owner]).await;
+}
+
+#[tokio::test]
+async fn a_padded_number_is_the_same_key() {
+    assert_ambiguous(&[merge_event("KEY-0340 and KEY-340", json!(BEFORE))]).await;
+}
+
+/// A repository of `project`.
+async fn create_repository(pool: &PgPool, owner: &Fixture, project: Project) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO repositories (workspace_id, project_id, name, slug)
+         VALUES ($1, $2, 'Code', 'code') RETURNING id",
+    )
+    .bind(owner.workspace_id)
+    .bind(project.id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// An open pull request written before [`changed_at`], with no linked issue.
+async fn old_pull_request(pool: &PgPool, repository: Uuid, body: &str) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO pull_requests
+             (repository_id, number, title, body, source_branch, target_branch, created_at)
+         VALUES ($1, 1, 'Work', $2, 'work', 'main', $3) RETURNING id",
+    )
+    .bind(repository)
+    .bind(body)
+    .bind(changed_at() - Duration::days(1))
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn edit_pull_request(
+    app: &Router,
+    owner: &Fixture,
+    repository: Uuid,
+    pull_request: Uuid,
+    change: Value,
+) {
+    json_request(
+        app,
+        &owner.token,
+        Method::PATCH,
+        &format!("/api/v1/repositories/{repository}/pulls/{pull_request}"),
+        change,
+        StatusCode::OK,
+    )
+    .await;
+}
+
+async fn linked_to(pool: &PgPool, pull_request: Uuid) -> Vec<Uuid> {
+    sqlx::query_scalar("SELECT issue_id FROM pull_request_issues WHERE pull_request_id = $1")
+        .bind(pull_request)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_older_pull_request_does_not_link_the_new_holder() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let (project, _) = renumbered_holder(&app, &pool, &owner).await;
+    let repository = create_repository(&pool, &owner, project).await;
+    let pull_request = old_pull_request(&pool, repository, "Closes KEY-340").await;
+
+    let change = json!({"body": "Closes KEY-340\n\nReady for review."});
+    edit_pull_request(&app, &owner, repository, pull_request, change).await;
+
+    assert_eq!(linked_to(&pool, pull_request).await, Vec::<Uuid>::new());
+    cleanup(&pool, &[owner]).await;
+}
+
+#[tokio::test]
+async fn a_key_added_by_an_edit_links_the_holder() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let (project, holder) = renumbered_holder(&app, &pool, &owner).await;
+    let repository = create_repository(&pool, &owner, project).await;
+    let pull_request = old_pull_request(&pool, repository, "Work in progress").await;
+
+    let change = json!({"body": "Closes key-340"});
+    edit_pull_request(&app, &owner, repository, pull_request, change).await;
+
+    assert_eq!(linked_to(&pool, pull_request).await, [holder]);
+    cleanup(&pool, &[owner]).await;
+}
+
+#[tokio::test]
+async fn a_link_made_before_the_change_stays() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let (project, _) = renumbered_holder(&app, &pool, &owner).await;
+    let repository = create_repository(&pool, &owner, project).await;
+    let pull_request = old_pull_request(&pool, repository, "Closes KEY-340").await;
+    sqlx::query("INSERT INTO pull_request_issues (pull_request_id, issue_id) VALUES ($1, $2)")
+        .bind(pull_request)
+        .bind(owner.issue_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let change = json!({"title": "Edited"});
+    edit_pull_request(&app, &owner, repository, pull_request, change).await;
+
+    assert_eq!(linked_to(&pool, pull_request).await, [owner.issue_id]);
+    cleanup(&pool, &[owner]).await;
+}
+
+#[tokio::test]
+async fn a_new_pull_request_is_dated_by_its_creation() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let (project, holder) = renumbered_holder(&app, &pool, &owner).await;
+    let repository = create_repository(&pool, &owner, project).await;
+    let create = |source: &'static str| {
+        let (app, token) = (&app, &owner.token);
+        async move {
+            let created = json_request(
+                app,
+                token,
+                Method::POST,
+                &format!("/api/v1/repositories/{repository}/pulls"),
+                json!({"title": "Closes KEY-0340", "source_branch": source, "target_branch": "main"}),
+                StatusCode::CREATED,
+            )
+            .await;
+            created["id"].as_str().unwrap().parse::<Uuid>().unwrap()
+        }
+    };
+
+    let after_the_change = create("first").await;
+    assert_eq!(linked_to(&pool, after_the_change).await, [holder]);
+
+    sqlx::query(
+        "UPDATE issue_key_redirects SET created_at = NOW() + INTERVAL '1 hour'
+         WHERE workspace_id = $1 AND old_key = 'KEY-340'",
+    )
+    .bind(owner.workspace_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before_the_change = create("second").await;
+    assert_eq!(
+        linked_to(&pool, before_the_change).await,
+        Vec::<Uuid>::new()
+    );
+    cleanup(&pool, &[owner]).await;
+}
+
+#[tokio::test]
+async fn an_email_with_a_key_that_changed_hands_becomes_a_new_issue() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let (project, holder) = renumbered_holder(&app, &pool, &owner).await;
+    let token = format!("mail-{}", project.id);
+    sqlx::query(
+        "UPDATE projects SET inbound_email_enabled = TRUE, inbound_email_token = $2 WHERE id = $1",
+    )
+    .bind(project.id)
+    .bind(&token)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let path = format!("/api/v1/public/inbound-email/{token}");
+    let send = |subject: &'static str| {
+        json_request(
+            &app,
+            &owner.token,
+            Method::POST,
+            &path,
+            json!({"subject": subject, "text": "Hello"}),
+            StatusCode::CREATED,
+        )
+    };
+
+    let answer = send("Re: [KEY-0340] Login").await;
+
+    assert_eq!(answer["action"], "issue_created");
+    assert_eq!(answer["identifier"], "KEY-341");
+    assert_eq!(
+        activity_of(&pool, holder).await.comments,
+        Vec::<String>::new()
+    );
+
+    let answer = send("Re: [KEY-341] Login").await;
+
+    assert_eq!(answer["action"], "comment_added");
+    cleanup(&pool, &[owner]).await;
 }

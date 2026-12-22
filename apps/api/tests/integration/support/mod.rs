@@ -211,6 +211,32 @@ pub async fn wait_until_blocked_by(pool: &PgPool, holder_pid: i32, waiters: i64)
     panic!("{waiters} sessions never became blocked by backend {holder_pid}");
 }
 
+/// Posts `payload` to the Git webhook of the fixture's workspace.
+pub async fn webhook(app: &Router, pool: &PgPool, owner: &Fixture, payload: Value) -> Value {
+    let token = format!("git-{}", owner.workspace_id);
+    sqlx::query(
+        "INSERT INTO integration_settings(workspace_id, token_hash) VALUES($1, $2)
+         ON CONFLICT (workspace_id) DO NOTHING",
+    )
+    .bind(owner.workspace_id)
+    .bind(kanbrix_api::common::auth::hash_token(&token))
+    .execute(pool)
+    .await
+    .unwrap();
+    json_request(
+        app,
+        &token,
+        Method::POST,
+        &format!(
+            "/api/v1/workspaces/{}/integrations/git-webhook",
+            owner.workspace_id
+        ),
+        payload,
+        StatusCode::OK,
+    )
+    .await
+}
+
 pub async fn add_session(pool: &PgPool, user_id: Uuid, token: &str) {
     sqlx::query("INSERT INTO sessions(user_id,token_hash,expires_at) VALUES($1,$2,$3)")
         .bind(user_id)

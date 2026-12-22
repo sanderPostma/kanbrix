@@ -2,6 +2,7 @@ use crate::common::auth::{verify_workspace_membership, AuthenticatedUser};
 use crate::common::error::AppError;
 use crate::common::outbound::pin_public_destination;
 use crate::common::state::AppState;
+use crate::domain::issues::key_history;
 use crate::domain::workspaces::import_numbers::{key_issue_number, IssueNumbers};
 use crate::domain::workspaces::import_people::{self, PersonMatch, SourcePerson};
 use crate::domain::workspaces::jira_attachments::{self, SourceAttachment};
@@ -12,6 +13,7 @@ use axum::{
     http::HeaderMap,
     Json,
 };
+use chrono::{DateTime, Datelike, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -2818,6 +2820,19 @@ async fn seed_demo_full_showcase(
     Ok(())
 }
 
+/// The date of a webhook payload field, as RFC 3339 or as `2026-12-22 10:00:00 UTC`. A year
+/// outside 1 to 9999 is no date.
+fn payload_date(value: Option<&Value>) -> Option<DateTime<Utc>> {
+    let text = value?.as_str()?;
+    DateTime::parse_from_rfc3339(text)
+        .map(|date| date.with_timezone(&Utc))
+        .or_else(|_| {
+            NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S UTC").map(|date| date.and_utc())
+        })
+        .ok()
+        .filter(|date| (1..=9999).contains(&date.year()))
+}
+
 fn extract_issue_refs(text: &str) -> Vec<(String, i32)> {
     let mut refs = Vec::new();
     let bytes = text.as_bytes();
@@ -2953,21 +2968,37 @@ pub async fn git_webhook(
         .and_then(Value::as_str)
         .unwrap_or(if merged { "merged" } else { "updated" });
 
-    let mut search_text = pr_title.to_string();
+    let pr_created_at = payload_date(
+        payload
+            .pointer("/pull_request/created_at")
+            .or_else(|| payload.pointer("/object_attributes/created_at"))
+            .or_else(|| payload.get("created_at")),
+    );
+    let mut texts = vec![(pr_title, pr_created_at)];
     if let Some(commits) = payload.get("commits").and_then(Value::as_array) {
         for c in commits {
             if let Some(msg) = c.get("message").and_then(Value::as_str) {
-                search_text.push(' ');
-                search_text.push_str(msg);
+                texts.push((msg, payload_date(c.get("timestamp"))));
             }
         }
     }
 
-    let refs = extract_issue_refs(&search_text);
+    // Each key once, with the latest date it is mentioned with: it is trusted if any
+    // mention is, and no date sorts before every date.
+    let mut refs: Vec<(String, i32, Option<DateTime<Utc>>)> = Vec::new();
+    for (text, written_at) in texts {
+        for (key, number) in extract_issue_refs(text) {
+            match refs.iter_mut().find(|r| r.0 == key && r.1 == number) {
+                Some((_, _, latest)) => *latest = (*latest).max(written_at),
+                None => refs.push((key, number, written_at)),
+            }
+        }
+    }
     let mut linked = Vec::new();
+    let mut ambiguous = Vec::new();
 
     let mut tx = state.pool.begin().await?;
-    for (proj_key, issue_num) in refs {
+    for (proj_key, issue_num, written_at) in refs {
         let found = sqlx::query_as::<_, (Uuid, Uuid, Uuid)>(
             r#"
             SELECT i.id, i.project_id, i.reporter_id
@@ -2986,6 +3017,11 @@ pub async fn git_webhook(
         let Some((issue_id, project_id, reporter_id)) = found else {
             continue;
         };
+        let key = format!("{proj_key}-{issue_num}");
+        if !key_history::is_trusted(&mut tx, ws, &key, issue_id, written_at).await? {
+            ambiguous.push(key);
+            continue;
+        }
 
         let comment_body = if pr_url.is_empty() {
             format!("Git activity ({action}): {pr_title}")
@@ -3027,11 +3063,13 @@ pub async fn git_webhook(
             }
         }
 
-        linked.push(format!("{proj_key}-{issue_num}"));
+        linked.push(key);
     }
 
     tx.commit().await?;
-    Ok(Json(json!({ "linked_issues": linked })))
+    Ok(Json(
+        json!({ "linked_issues": linked, "ambiguous_issues": ambiguous }),
+    ))
 }
 
 #[cfg(test)]
