@@ -47,7 +47,7 @@
     "lowlight": "^3.3.0",
     "lucide-react": "^0.378.0",
     "mermaid": "^12.4.0",
-    "motion": "^14.14.0",
+    "motion": "^15.0.3",
     "openapi-fetch": "^0.17.0",
     "openapi-react-query": "^0.5.4",
     "qrcode.react": "^4.2.0",
