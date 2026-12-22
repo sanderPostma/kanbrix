@@ -1,6 +1,6 @@
 use super::support::{
     cleanup, fixture, import_keyed, json_request, keyed_issue, project_with_issue_340, test_pool,
-    test_router,
+    test_router, wait_until_blocked_by,
 };
 use axum::http::{Method, StatusCode};
 use serde_json::json;
@@ -1164,5 +1164,401 @@ async fn the_number_of_an_issue_moved_to_another_project_is_not_reused() {
         numbers_of(&pool, project).await,
         [("KEY-12".to_string(), 12), ("KEY-340".to_string(), 341)]
     );
+    cleanup(&pool, &[owner]).await;
+}
+
+#[tokio::test]
+async fn skipped_rows_create_no_labels() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let route = format!("/api/v1/workspaces/{}/sync/import", owner.workspace_id);
+    let send = |project: Option<Uuid>, source: Option<&str>, issues: serde_json::Value| {
+        json_request(
+            &app,
+            &owner.token,
+            Method::POST,
+            &route,
+            json!({
+                "target_project_id": project, "source_id": source,
+                "project_name": "Label import", "project_key": "LBL", "issues": issues,
+            }),
+            StatusCode::OK,
+        )
+    };
+    let row = |key: &str, title: &str, labels: &[&str]| {
+        json!({
+            "external_id": key, "title": title, "status": "Todo",
+            "issue_type": "task", "priority": "medium", "labels": labels,
+        })
+    };
+
+    // A legacy issue without a source: a later import from a named source must leave it alone.
+    let legacy = send(None, None, json!([row("LBL-2", "Legacy", &[])])).await;
+    let project = project_of(&legacy);
+    let response = send(
+        Some(project),
+        Some("jira:labels"),
+        json!([
+            row("LBL-1", "   ", &["Empty title label"]),
+            row("LBL-2", "Would overwrite", &["Unknown source label"]),
+            row("LBL-3", "Kept", &["Kept", "  kept  ", ""]),
+        ]),
+    )
+    .await;
+    assert_eq!(response["outcomes"][0]["result"], "skipped");
+    assert_eq!(response["outcomes"][1]["result"], "skipped");
+    assert_eq!(response["outcomes"][2]["result"], "created");
+    assert_eq!(response["unknown_source_count"], 1);
+
+    let names: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM labels WHERE workspace_id = $1 ORDER BY name")
+            .bind(owner.workspace_id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(names, ["Kept"]);
+
+    cleanup(&pool, &[owner]).await;
+}
+
+#[tokio::test]
+async fn a_forbidden_transition_is_reported_before_a_later_rows_label_fails() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let route = format!("/api/v1/workspaces/{}/sync/import", owner.workspace_id);
+    let row = |key: &str, status: &str, labels: &[String]| {
+        json!({
+            "external_id": key, "title": format!("Issue {key}"), "status": status,
+            "issue_type": "task", "priority": "medium", "labels": labels,
+        })
+    };
+    let first = json_request(
+        &app,
+        &owner.token,
+        Method::POST,
+        &route,
+        json!({
+            "target_project_id": null, "source_id": "jira:flow",
+            "project_name": "Flow", "project_key": "FLW", "issues": [row("FLW-1", "Todo", &[])],
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    let project = project_of(&first);
+
+    // The workflow only allows In Progress -> Done, so moving the Todo issue to Done is refused.
+    let status = |name: &str| {
+        let pool = pool.clone();
+        let name = name.to_string();
+        async move {
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT id FROM issue_statuses WHERE project_id = $1 AND name = $2",
+            )
+            .bind(project)
+            .bind(name)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let rules = json!([[status("In Progress").await, status("Done").await]]);
+    sqlx::query("UPDATE projects SET transitions = $1 WHERE id = $2")
+        .bind(rules)
+        .bind(project)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Row 1 is refused by the workflow. Row 2 has a label the column cannot hold.
+    let long_label = "l".repeat(65);
+    let body = json_request(
+        &app,
+        &owner.token,
+        Method::POST,
+        &route,
+        json!({
+            "target_project_id": project, "source_id": "jira:flow",
+            "project_name": "Flow", "project_key": "FLW",
+            "issues": [row("FLW-1", "Done", &[]), row("FLW-2", "Todo", &[long_label])],
+        }),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(body["error"]["code"], "INVALID_TRANSITION");
+
+    let titles: Vec<String> = sqlx::query_scalar(
+        "SELECT external_id FROM issues WHERE project_id = $1 ORDER BY issue_number",
+    )
+    .bind(project)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(titles, ["FLW-1"]);
+
+    // An external ID the database cannot store (it holds a NUL character) belongs to a later
+    // row: the refused transition of row 1 is still what the request reports.
+    let with_nul = json_request(
+        &app,
+        &owner.token,
+        Method::POST,
+        &route,
+        json!({
+            "target_project_id": project, "source_id": "jira:flow",
+            "project_name": "Flow", "project_key": "FLW",
+            "issues": [row("FLW-1", "Done", &[]), row("FLW-2\u{0}", "Todo", &[])],
+        }),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(with_nul["error"]["code"], "INVALID_TRANSITION");
+    cleanup(&pool, &[owner]).await;
+}
+
+/// An external ID with a NUL character cannot be stored. It fails when its own row is reached,
+/// and the rows before it are rolled back with it.
+#[tokio::test]
+async fn an_external_id_with_a_nul_character_fails_at_its_own_row_and_stores_nothing() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let route = format!("/api/v1/workspaces/{}/sync/import", owner.workspace_id);
+    let row = |key: &str| {
+        json!({
+            "external_id": key, "title": format!("Issue {key}"), "status": "Todo",
+            "issue_type": "task", "priority": "medium",
+        })
+    };
+    let body = json_request(
+        &app,
+        &owner.token,
+        Method::POST,
+        &route,
+        json!({
+            "target_project_id": null, "source_id": "jira:nul",
+            "project_name": "Nul", "project_key": "NUL",
+            "issues": [row("NUL-1"), row("NUL-2\u{0}")],
+        }),
+        StatusCode::INTERNAL_SERVER_ERROR,
+    )
+    .await;
+    assert_eq!(body["error"]["code"], "DATABASE_ERROR");
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM issues i JOIN projects p ON p.id = i.project_id
+         WHERE p.workspace_id = $1 AND p.project_key = 'NUL'",
+    )
+    .bind(owner.workspace_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, 0);
+    cleanup(&pool, &[owner]).await;
+}
+
+/// The import must not read, match and later update an issue that another connection is moving
+/// to another project. The move is open and uncommitted while the import starts.
+#[tokio::test]
+async fn an_issue_moved_out_while_the_import_waits_is_created_again_in_its_own_project() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let first = import(
+        &app,
+        &owner.token,
+        owner.workspace_id,
+        None,
+        vec![
+            jira_issue("PPL-1", None, None),
+            jira_issue("PPL-2", None, None),
+        ],
+    )
+    .await;
+    let project = project_of(&first);
+    let moved: Uuid =
+        sqlx::query_scalar("SELECT id FROM issues WHERE project_id = $1 AND external_id = 'PPL-2'")
+            .bind(project)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let (other_project, other_status): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT p.id, s.id FROM projects p JOIN issue_statuses s ON s.project_id = p.id
+         WHERE p.workspace_id = $1 AND p.project_key = 'TST'",
+    )
+    .bind(owner.workspace_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let mut mover = pool.begin().await.unwrap();
+    let mover_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *mover)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE issues SET project_id = $2, status_id = $3, issue_number = 999 WHERE id = $1",
+    )
+    .bind(moved)
+    .bind(other_project)
+    .bind(other_status)
+    .execute(&mut *mover)
+    .await
+    .unwrap();
+
+    let importer = tokio::spawn({
+        let (app, token, ws) = (app.clone(), owner.token.clone(), owner.workspace_id);
+        async move {
+            import(
+                &app,
+                &token,
+                ws,
+                Some(project),
+                vec![
+                    jira_issue("PPL-1", None, None),
+                    jira_issue("PPL-2", None, None),
+                ],
+            )
+            .await
+        }
+    });
+    // Wait until a backend is blocked by the open move, instead of sleeping a guessed time.
+    wait_until_blocked_by(&pool, mover_pid, 1).await;
+    mover.commit().await.unwrap();
+
+    let response = importer.await.unwrap();
+    assert_eq!(response["outcomes"][0]["result"], "updated");
+    assert_eq!(response["outcomes"][1]["result"], "created");
+    let homes: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT i.project_id, i.title FROM issues i JOIN projects p ON p.id = i.project_id
+         WHERE p.workspace_id = $1 AND i.external_id = 'PPL-2' ORDER BY i.issue_number",
+    )
+    .bind(owner.workspace_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(homes.len(), 2, "the moved issue and a new one: {homes:?}");
+    assert!(homes.iter().any(|(p, _)| *p == other_project));
+    assert!(homes.iter().any(|(p, _)| *p == project));
+    cleanup(&pool, &[owner]).await;
+}
+
+/// Sends one row per `(source, key)` to `project` in one request that must not wait for a lock.
+async fn import_without_waiting(
+    app: &axum::Router,
+    owner: &super::support::Fixture,
+    project: Option<Uuid>,
+    source: Option<&str>,
+    keys: &[&str],
+) -> serde_json::Value {
+    let issues: Vec<serde_json::Value> = keys
+        .iter()
+        .map(|key| {
+            json!({
+                "external_id": key, "title": format!("Issue {key}"), "status": "Todo",
+                "issue_type": "task", "priority": "medium",
+            })
+        })
+        .collect();
+    let route = format!("/api/v1/workspaces/{}/sync/import", owner.workspace_id);
+    let request = json_request(
+        app,
+        &owner.token,
+        Method::POST,
+        &route,
+        json!({
+            "target_project_id": project, "source_id": source,
+            "project_name": "Locks", "project_key": "LCK", "issues": issues,
+        }),
+        StatusCode::OK,
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(10), request)
+        .await
+        .expect("the import waited for a lock on an issue it does not write")
+}
+
+/// Holds `FOR UPDATE` on the issues with these external IDs until the returned transaction ends.
+async fn hold_issues(
+    pool: &sqlx::PgPool,
+    project: Uuid,
+    keys: &[&str],
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut holder = pool.begin().await.unwrap();
+    let held: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM issues WHERE project_id = $1 AND external_id = ANY($2) FOR UPDATE",
+    )
+    .bind(project)
+    .bind(keys)
+    .fetch_all(&mut *holder)
+    .await
+    .unwrap();
+    assert_eq!(held.len(), keys.len());
+    holder
+}
+
+/// A row that matches an issue of unknown source is skipped, and an issue of another source is
+/// not a match. Neither is written, so neither is waited for.
+#[tokio::test]
+async fn a_remote_import_does_not_wait_for_a_legacy_issue_or_one_of_another_source() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let first =
+        import_without_waiting(&app, &owner, None, Some("github:1"), &["#1", "#2", "#3"]).await;
+    let project = project_of(&first);
+    // "#2" becomes a legacy issue (unknown source) and "#3" belongs to another source.
+    sqlx::query(
+        "UPDATE issues SET external_source = NULL WHERE project_id = $1 AND external_id = '#2'",
+    )
+    .bind(project)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE issues SET external_source = 'github:2' WHERE project_id = $1 AND external_id = '#3'",
+    )
+    .bind(project)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let holder = hold_issues(&pool, project, &["#2", "#3"]).await;
+    let again = import_without_waiting(
+        &app,
+        &owner,
+        Some(project),
+        Some("github:1"),
+        &["#1", "#2", "#3"],
+    )
+    .await;
+    holder.rollback().await.unwrap();
+    let results: Vec<&str> = again["outcomes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|outcome| outcome["result"].as_str().unwrap())
+        .collect();
+    assert_eq!(results, ["updated", "skipped", "created"]);
+    assert_eq!(again["unknown_source_count"], 1);
+    cleanup(&pool, &[owner]).await;
+}
+
+/// A file import matches only issues without a source: an issue of a known source is not waited
+/// for.
+#[tokio::test]
+async fn a_file_import_does_not_wait_for_an_issue_that_has_a_source() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+    let first = import_without_waiting(&app, &owner, None, Some("github:1"), &["#1"]).await;
+    let project = project_of(&first);
+    let legacy = import_without_waiting(&app, &owner, Some(project), None, &["#2"]).await;
+    assert_eq!(legacy["outcomes"][0]["result"], "created");
+
+    let holder = hold_issues(&pool, project, &["#1"]).await;
+    let again = import_without_waiting(&app, &owner, Some(project), None, &["#1", "#2"]).await;
+    holder.rollback().await.unwrap();
+    // "#1" has a source, so the file row creates its own issue; "#2" has none and is updated.
+    assert_eq!(again["outcomes"][0]["result"], "created");
+    assert_eq!(again["outcomes"][1]["result"], "updated");
     cleanup(&pool, &[owner]).await;
 }

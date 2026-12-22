@@ -106,12 +106,26 @@ Invites a new member by email (Owner or Admin role required).
 
 ### External Importers & Full Sample Project (v1.3.0)
 - `POST /api/v1/workspaces/{workspace_id}/sync/preview` — Previews issues and metadata from **Jira**, **GitHub**, **Linear**, or **Forgejo / Gitea** (including Codeberg) before importing.
-- `POST /api/v1/workspaces/{workspace_id}/sync/import` — Imports projects, issues, labels, and milestones from Jira, GitHub, Linear, or Forgejo/Gitea.
+- `POST /api/v1/workspaces/{workspace_id}/sync/import` — Imports projects, issues, labels, and milestones from Jira, GitHub, Linear, or Forgejo/Gitea. Returns 409 while an import run is importing into the target project.
 - `POST /api/v1/workspaces/{workspace_id}/sync/seed-demo` — Seeds a comprehensive sample project (`Kanbrix Forge+ Demo`) spanning enriched issues, sprints, Bug Triage board, saved filters, SLA policies, Public Roadmap, Docs with Mermaid diagrams, milestones, releases + SHA-256 binary asset, components, intake form, team, live bare Git repo with branches/tag, Pull Request with reviews & inline comment, CI runner + workflow runs + secret, OCI/npm/generic packages, and ForgeFed outbox.
+
+### Import runs
+A large Jira import in steps. Every route needs the Owner or Admin role and the manage integrations permission.
+
+- `GET /api/v1/workspaces/{workspace_id}/sync/runs` — Lists the newest runs, up to 50; `?open=true` lists only those that are neither finished nor cancelled.
+- `POST /api/v1/workspaces/{workspace_id}/sync/runs` — Creates a run; body `{"provider": "jira", "base_url": "...", "email": "...", "token": "...", "target": "KEY"}`.
+- `GET /api/v1/workspaces/{workspace_id}/sync/runs/{run_id}` — Returns a run with its status and counts.
+- `POST /api/v1/workspaces/{workspace_id}/sync/runs/{run_id}/step` — Does the next piece of work; body `{"email": "...", "token": "..."}`. Repeat until the status is `ready` (then start) or `finished`, waiting `wait_seconds` between calls.
+- `GET /api/v1/workspaces/{workspace_id}/sync/runs/{run_id}/people` — Lists the people of the run that no member matches by email (`after`, `limit`).
+- `POST /api/v1/workspaces/{workspace_id}/sync/runs/{run_id}/start` — Starts a `ready` run; body `target_project_id`, `status_mapping` (`workflow_revision`, `status_ids`), `keep_source_ids`, `import_attachments`, `import_sprints`. Returns 202 while the numbers are still being planned: send it again.
+- `PATCH /api/v1/workspaces/{workspace_id}/sync/runs/{run_id}/mapping` — Changes columns in the mapping of an importing run; body `{"status_ids": {...}}`.
+- `GET /api/v1/workspaces/{workspace_id}/sync/runs/{run_id}/report?section=outcomes` — Returns one page of a report section: `outcomes`, `number_collisions`, `content_failures`, `restricted_comments`, `restricted_files`, `removed_files`, `removed_comments` or `empty_comments` (`after`, `limit`).
+- `POST /api/v1/workspaces/{workspace_id}/sync/runs/{run_id}/cancel` — Stops an unfinished run; what was imported stays.
+- `POST /api/v1/workspaces/{workspace_id}/sync/runs/{run_id}/retry` — Takes up again what failed in a finished run; then step and start it as before.
 
 ### Renumber to Jira IDs
 - `GET /api/v1/workspaces/{workspace_id}/projects/{project}/renumber` — Previews the imported issues that would get their Jira number (`project_key`, `plan_id`, `moves`, `conflicts`). Writes nothing. Owner or Admin with the manage integrations permission.
-- `POST /api/v1/workspaces/{workspace_id}/projects/{project}/renumber` — Carries out the moves of a preview; body `{"plan_id": "..."}`. Returns 409 and writes nothing if the list of moves would be different by now.
+- `POST /api/v1/workspaces/{workspace_id}/projects/{project}/renumber` — Carries out the moves of a preview; body `{"plan_id": "..."}`. Returns 409 and writes nothing if the list of moves would be different by now. Returns 400 (`An import into this project has not finished. Finish or stop it, then renumber.`) and writes nothing while an import run into the project is importing.
 
 ---
 

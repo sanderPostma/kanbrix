@@ -3,16 +3,19 @@
 
 use crate::common::auth::AuthenticatedUser;
 use crate::common::error::AppError;
+use crate::common::quiet::Writes;
 use crate::common::state::AppState;
 use crate::common::storage;
 use crate::domain::issues::attachments::{
-    guess_content_type, is_active_content, store_attachment, MAX_BYTES,
+    commit_outcome_unknown, guess_content_type, is_active_content, remove_bytes, store_attachment,
+    Attachment, MAX_BYTES, REMOVE_LIMIT,
 };
+use crate::domain::workspaces::import_runs::store::FileGuard;
 use crate::domain::workspaces::jira_adf;
 use crate::domain::workspaces::jira_content::{
-    ensure_imported_from, jira_get, jira_get_accepting, load_issue_source, lock_active_issue,
-    read_capped, require_integration_admin, retry_after, transport_error, CommentCounts, JiraAuth,
-    JiraFetchError,
+    check_status, ensure_imported_from, jira_get, jira_get_accepting, load_issue_source,
+    lock_active_issue, read_capped, require_integration_admin, retry_after, transport_error,
+    CommentCounts, JiraAuth, JiraFetchError,
 };
 use crate::domain::workspaces::sync::{approved_jira_url, jira_base, pinned_jira_download_client};
 use axum::{
@@ -25,6 +28,7 @@ use serde_json::Value;
 use sqlx::{PgPool, Postgres, Transaction};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::time::Duration;
 use uuid::Uuid;
 
 /// A file attached to a Jira issue, listed in the import preview so it can be copied.
@@ -307,8 +311,50 @@ pub(crate) async fn fetch_issue_attachments(
     auth: &JiraAuth<'_>,
     issue_key: &str,
 ) -> Result<Vec<SourceAttachment>, JiraFetchError> {
-    if issue_key.is_empty()
-        || !issue_key
+    let issue = fetch_listing(client, base, auth, issue_key).await?;
+    if issue.get("key").and_then(Value::as_str) != Some(issue_key) {
+        return Err(JiraFetchError::IssueMoved);
+    }
+    Ok(issue
+        .get("fields")
+        .map(jira_attachments)
+        .unwrap_or_default())
+}
+
+/// The same list by Jira's numeric id, which stays when the key changes; the
+/// caller asks on its own which project the issue is in. `None`: the answer
+/// holds no list.
+pub(crate) async fn fetch_attachments_by_id(
+    client: &reqwest::Client,
+    base: &str,
+    auth: &JiraAuth<'_>,
+    issue_id: &str,
+) -> Result<Option<Vec<SourceAttachment>>, JiraFetchError> {
+    let issue = fetch_listing(client, base, auth, issue_id).await?;
+    if issue.get("id").and_then(Value::as_str) != Some(issue_id) {
+        return Err(JiraFetchError::Http(200, "invalid issue response".into()));
+    }
+    Ok(issue.get("fields").and_then(listed_attachments))
+}
+
+/// `fields.attachment` as `jira_attachments` reads it, or `None` when the fields
+/// hold no list at all.
+pub(crate) fn listed_attachments(fields: &Value) -> Option<Vec<SourceAttachment>> {
+    fields
+        .get("attachment")
+        .is_some_and(Value::is_array)
+        .then(|| jira_attachments(fields))
+}
+
+/// The answer to the request for the files of an issue, by key or id.
+async fn fetch_listing(
+    client: &reqwest::Client,
+    base: &str,
+    auth: &JiraAuth<'_>,
+    issue: &str,
+) -> Result<Value, JiraFetchError> {
+    if issue.is_empty()
+        || !issue
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
@@ -318,42 +364,25 @@ pub(crate) async fn fetch_issue_attachments(
         ));
     }
     let base = base.trim_end_matches('/');
-    let url = format!("{base}/rest/api/3/issue/{issue_key}?fields=attachment");
+    let url = format!("{base}/rest/api/3/issue/{issue}?fields=attachment");
     let response = jira_get(client, &url, auth)
         .send()
         .await
         .map_err(transport_error)?;
+    let response = check_status(
+        response,
+        "The account may not be allowed to see this issue.",
+        "Jira could not find this issue.",
+    )?;
     let status = response.status();
-    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        return Err(JiraFetchError::RateLimited {
-            retry_after_secs: retry_after(&response),
-        });
-    }
-    if !status.is_success() {
-        // Jira's response text is never read or passed on; the hint is ours.
-        let hint = match status.as_u16() {
-            401 => "Check the email and API token.",
-            403 => "The account may not be allowed to see this issue.",
-            404 => "Jira could not find this issue.",
-            _ => "",
-        };
-        return Err(JiraFetchError::Http(status.as_u16(), hint.to_string()));
-    }
     let Some(bytes) = read_capped(response, MAX_LIST_BYTES).await? else {
         return Err(JiraFetchError::Http(
             status.as_u16(),
             "the attachment list is too large".into(),
         ));
     };
-    let issue: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| JiraFetchError::Http(status.as_u16(), "invalid issue response".into()))?;
-    if issue.get("key").and_then(Value::as_str) != Some(issue_key) {
-        return Err(JiraFetchError::IssueMoved);
-    }
-    Ok(issue
-        .get("fields")
-        .map(jira_attachments)
-        .unwrap_or_default())
+    serde_json::from_slice(&bytes)
+        .map_err(|_| JiraFetchError::Http(status.as_u16(), "invalid issue response".into()))
 }
 
 /// What `copy_attachments_of_issue` copies.
@@ -402,7 +431,6 @@ where
     .await?;
     let restriction = Restriction::new(job.listed, &copies, job.comment_files);
     let mut known: HashSet<String> = copies.into_iter().map(|(id, _)| id).collect();
-    let too_large = format!("File is larger than {} MiB", max_bytes / (1024 * 1024));
     let (mut imported, mut skipped) = (0, 0);
     let mut failed = Vec::new();
     let mut left_out = Vec::new();
@@ -416,66 +444,39 @@ where
         }
     }
     for attachment in attachments {
-        if let Some(problem) = listing_problem(&attachment.id) {
-            failed.push(AttachmentFailure {
-                filename: attachment.filename.clone(),
-                reason: problem.into(),
-            });
-            continue;
-        }
-        if known.contains(&attachment.id) {
-            skipped += 1;
-            continue;
-        }
-        if restriction.leaves_out(&attachment.filename) {
-            left_out.push(attachment.filename.clone());
-            continue;
-        }
         let mut fail = |reason: String| {
             failed.push(AttachmentFailure {
                 filename: attachment.filename.clone(),
                 reason,
             })
         };
-        if !valid_attachment_id(&attachment.id) {
-            fail("Jira gave an invalid attachment id".into());
-            continue;
-        }
-        if attachment.size > max_bytes as i64 {
-            fail(too_large.clone());
-            continue;
+        match before_download(
+            attachment,
+            &restriction,
+            known.contains(&attachment.id),
+            max_bytes,
+        ) {
+            Before::Known => {
+                skipped += 1;
+                continue;
+            }
+            Before::LeftOut => {
+                left_out.push(attachment.filename.clone());
+                continue;
+            }
+            Before::Refused(reason) => {
+                fail(reason);
+                continue;
+            }
+            Before::Download => {}
         }
         let (data, response_type) = match download(attachment.id.clone()).await {
             Ok(file) => file,
             Err(JiraFetchError::RateLimited { retry_after_secs }) => {
                 return Err(AppError::RateLimited { retry_after_secs });
             }
-            Err(JiraFetchError::Http(413, _)) => {
-                fail(too_large.clone());
-                continue;
-            }
-            Err(JiraFetchError::Http(206, _)) => {
-                fail(PARTIAL_TEXT.into());
-                continue;
-            }
-            Err(JiraFetchError::Http(404, _)) => {
-                fail("Not found in Jira (HTTP 404)".into());
-                continue;
-            }
-            Err(JiraFetchError::Http(status, _)) => {
-                fail(format!("Jira refused the download (HTTP {status})"));
-                continue;
-            }
-            Err(JiraFetchError::Timeout) => {
-                fail("Download from Jira timed out".into());
-                continue;
-            }
-            Err(JiraFetchError::Network(_)) => {
-                fail("Could not reach Jira".into());
-                continue;
-            }
-            Err(_) => {
-                fail("Could not read the file".into());
+            Err(error) => {
+                fail(download_failure(&error, max_bytes));
                 continue;
             }
         };
@@ -483,20 +484,16 @@ where
             fail(PARTIAL_TEXT.into());
             continue;
         }
-        let content_type = stored_content_type(
-            &attachment.filename,
-            response_type.as_deref(),
-            attachment.mime_type.as_deref(),
-        );
-        let stored = store_attachment(
+        let stored = store_downloaded(
             pool,
+            job.workspace_id,
             issue_id,
             importer,
-            &stored_filename(&attachment.filename),
-            &content_type,
+            attachment,
             data,
-            Some(&attachment.id),
-            Some(job.workspace_id),
+            response_type.as_deref(),
+            Writes::Normal,
+            None,
         )
         .await;
         match stored {
@@ -508,17 +505,117 @@ where
             Err(e @ AppError::NotFound(_)) => return Err(e),
             Err(e) => {
                 tracing::warn!("Jira attachment {} was not stored: {e}", attachment.id);
-                fail("Could not store the file".into());
+                fail(STORE_FAILED.into());
             }
         }
     }
-    relink_placeholders(pool, job.workspace_id, issue_id, job.listed).await?;
+    relink_placeholders(
+        pool,
+        job.workspace_id,
+        issue_id,
+        job.listed,
+        Writes::Normal,
+        None,
+    )
+    .await?;
     Ok(ImportAttachmentsResponse {
         imported,
         skipped,
         failed,
         left_out,
     })
+}
+
+/// Why a file is not copied when its id cannot go into the download address.
+pub(crate) const INVALID_ID: &str = "Jira gave an invalid attachment id";
+
+/// Why a file is not copied when it could not be stored.
+pub(crate) const STORE_FAILED: &str = "Could not store the file";
+
+/// Why a file is not copied when it is over the limit.
+pub(crate) fn too_large_text(max_bytes: usize) -> String {
+    format!("File is larger than {} MiB", max_bytes / (1024 * 1024))
+}
+
+/// What is decided about a file before anything is downloaded.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Before {
+    /// The issue has the file already.
+    Known,
+    /// The file may be embedded in a restricted comment: it is not copied.
+    LeftOut,
+    /// The file cannot be copied, for this reason.
+    Refused(String),
+    /// Nothing speaks against it: download it.
+    Download,
+}
+
+/// The decision for one file of the issue's list, in the order of the checks: Jira's list gave it no
+/// usable id, already there, left out for restricted comments, invalid id, too large. The comments
+/// request and an import run decide in the same way, so that they give the same result.
+pub(crate) fn before_download(
+    file: &SourceAttachment,
+    restriction: &Restriction<'_>,
+    known: bool,
+    max_bytes: usize,
+) -> Before {
+    if let Some(problem) = listing_problem(&file.id) {
+        Before::Refused(problem.into())
+    } else if known {
+        Before::Known
+    } else if restriction.leaves_out(&file.id, &file.filename) {
+        Before::LeftOut
+    } else if !valid_attachment_id(&file.id) {
+        Before::Refused(INVALID_ID.into())
+    } else if file.size > max_bytes as i64 {
+        Before::Refused(too_large_text(max_bytes))
+    } else {
+        Before::Download
+    }
+}
+
+/// What a person reads when a download failed. A rate limit is not a failure of the file: it has
+/// no text.
+pub(crate) fn download_failure(error: &JiraFetchError, max_bytes: usize) -> String {
+    match error {
+        JiraFetchError::Http(413, _) => too_large_text(max_bytes),
+        JiraFetchError::Http(206, _) => PARTIAL_TEXT.into(),
+        JiraFetchError::Http(404, _) => "Not found in Jira (HTTP 404)".into(),
+        JiraFetchError::Http(status, _) => format!("Jira refused the download (HTTP {status})"),
+        JiraFetchError::Timeout => "Download from Jira timed out".into(),
+        JiraFetchError::Network(_) => "Could not reach Jira".into(),
+        _ => "Could not read the file".into(),
+    }
+}
+
+/// Stores what Jira served for a file of the list, under the name, type and id of the list. The
+/// issue is checked and locked when the row is written (see `store_attachment`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn store_downloaded(
+    pool: &PgPool,
+    workspace_id: Uuid,
+    issue_id: Uuid,
+    importer: Uuid,
+    file: &SourceAttachment,
+    data: Bytes,
+    served_type: Option<&str>,
+    writes: Writes,
+    guard: Option<FileGuard>,
+) -> Result<Attachment, AppError> {
+    let content_type = stored_content_type(&file.filename, served_type, file.mime_type.as_deref());
+    store_attachment(
+        pool,
+        issue_id,
+        importer,
+        &stored_filename(&file.filename),
+        &content_type,
+        data,
+        Some(&file.id),
+        Some(workspace_id),
+        writes,
+        guard,
+    )
+    .await
 }
 
 /// Which files of an issue may be embedded in a restricted comment and so are not
@@ -536,43 +633,80 @@ where
 /// names of an id that is listed with different data match nothing: they do not
 /// say which file they belong to.
 ///
+/// There can be two lists of one issue, read at different times. They are judged
+/// as one, by Jira's id: a name is unknown only when neither has it, and shared
+/// only when two ids have it. A file that was renamed in between counts under
+/// both names.
+///
 /// Not covered: when that text was changed to the exact name of another file of
 /// the issue, it names that other file and the embedded one is copied. The text
 /// is all Jira gives.
-struct Restriction<'a> {
+pub(crate) struct Restriction<'a> {
     comment_files: &'a CommentFiles,
+    /// The names of each listed file, by its id: as listed and as Jira's text uses them.
+    names: HashMap<String, Vec<String>>,
     /// The names that more than one file of the issue has.
     shared: HashSet<String>,
     /// A restricted comment embeds a file that nobody can tell.
     unknown: bool,
 }
 
+/// A file's name and, when Jira renamed it, the name it was added under.
+fn names_of(filename: &str) -> impl Iterator<Item = String> {
+    let original = original_filename(filename);
+    let renamed = (original != filename).then(|| filename.to_owned());
+    std::iter::once(original).chain(renamed)
+}
+
 impl<'a> Restriction<'a> {
     /// `copies` are the issue's copied files as (Jira id, stored name).
-    fn new(
+    pub(crate) fn new(
         listed: &[SourceAttachment],
         copies: &[(String, String)],
         comment_files: &'a CommentFiles,
     ) -> Self {
-        let listed_ids: HashSet<&str> = listed.iter().map(|file| file.id.as_str()).collect();
-        let unlisted = copies
-            .iter()
-            .filter(|(id, _)| !listed_ids.contains(id.as_str()))
-            .map(|(_, filename)| filename);
-        let (mut seen, mut shared) = (HashSet::new(), HashSet::new());
-        for filename in listed.iter().map(|file| &file.filename).chain(unlisted) {
-            let original = original_filename(filename);
-            let renamed = (original != *filename).then(|| filename.clone());
-            for name in std::iter::once(original).chain(renamed) {
-                if !seen.insert(name.clone()) {
-                    shared.insert(name);
+        Self::of_lists(&[listed], copies, comment_files)
+    }
+
+    /// The same by every list there is of the issue's files.
+    pub(crate) fn of_lists(
+        lists: &[&[SourceAttachment]],
+        copies: &[(String, String)],
+        comment_files: &'a CommentFiles,
+    ) -> Self {
+        let mut names: HashMap<String, Vec<String>> = HashMap::new();
+        let mut shared = HashSet::new();
+        for list in lists {
+            let mut in_this_list = HashSet::new();
+            for file in *list {
+                let known = names.entry(file.id.clone()).or_default();
+                for name in names_of(&file.filename) {
+                    // Two entries of one list are two files.
+                    if !in_this_list.insert(name.clone()) {
+                        shared.insert(name.clone());
+                    }
+                    if !known.contains(&name) {
+                        known.push(name);
+                    }
                 }
             }
         }
-        let known: HashSet<String> = listed
+        // The files that can share a name, each once: the listed ones and the
+        // copies that no list has any more.
+        let unlisted = copies
             .iter()
-            .filter(|file| !file.id.starts_with(REPEATED_ID_PREFIX))
-            .flat_map(|file| [file.filename.clone(), original_filename(&file.filename)])
+            .filter(|(id, _)| !names.contains_key(id))
+            .map(|(_, filename)| names_of(filename).collect::<Vec<_>>());
+        let mut seen = HashSet::new();
+        for name in names.values().cloned().chain(unlisted).flatten() {
+            if !seen.insert(name.clone()) {
+                shared.insert(name);
+            }
+        }
+        let known: HashSet<&String> = names
+            .iter()
+            .filter(|(id, _)| !id.starts_with(REPEATED_ID_PREFIX))
+            .flat_map(|(_, names)| names)
             .collect();
         let unknown = comment_files.restricted_unnamed
             || comment_files
@@ -582,14 +716,24 @@ impl<'a> Restriction<'a> {
                 .any(|name| !known.contains(name));
         Self {
             comment_files,
+            names,
             shared,
             unknown,
         }
     }
 
-    fn leaves_out(&self, filename: &str) -> bool {
-        let original = original_filename(filename);
-        let named = |name: &&String| **name == filename || **name == original;
+    /// The file with this Jira id and stored name; the stored name counts when no
+    /// list has the id.
+    pub(crate) fn leaves_out(&self, id: &str, filename: &str) -> bool {
+        let stored;
+        let names = match self.names.get(id) {
+            Some(names) => names,
+            None => {
+                stored = names_of(filename).collect::<Vec<_>>();
+                &stored
+            }
+        };
+        let named = |name: &&String| names.contains(name);
         let shared = |name: &String| self.shared.contains(name);
         if self
             .comment_files
@@ -618,34 +762,42 @@ impl<'a> Restriction<'a> {
     }
 }
 
-/// Removes the issue's copied files that `Restriction` leaves out now, names
-/// them in `counts.removed_files` and returns the storage keys of their objects,
-/// to be deleted once the transaction is committed. Files uploaded in Kanbrix
-/// (no `external_id`) are never touched. A copy whose id is not on Jira's list is
+/// The copies that `revoke_restricted_copies` removed.
+#[derive(Default)]
+pub(crate) struct Revoked {
+    /// The storage keys of their objects, to be deleted once the transaction is committed.
+    pub keys: Vec<String>,
+    /// Their ids in Jira.
+    pub source_ids: Vec<String>,
+}
+
+/// Removes the issue's copied files that `Restriction` leaves out now and names
+/// them in `counts.removed_files`. Files uploaded in Kanbrix
+/// (no `external_id`) are never touched. A copy whose id is on no list is
 /// judged by its stored name.
 ///
-/// `listed` is Jira's list of the issue's files. Without it no name is known to
-/// belong to one file only, so when a restricted comment embeds a file every
-/// copy goes; a later run copies the public ones again.
+/// `lists` are Jira's lists of the issue's files. Without one, when a restricted
+/// comment embeds a file every copy goes; a later run copies the public ones
+/// again.
 ///
 /// The caller holds the lock of `lock_active_issue`, so no file is copied to
 /// the issue meanwhile.
 pub(crate) async fn revoke_restricted_copies(
     tx: &mut Transaction<'_, Postgres>,
     issue_id: Uuid,
-    listed: Option<&[SourceAttachment]>,
+    lists: &[&[SourceAttachment]],
     counts: &mut CommentCounts,
-) -> Result<Vec<String>, AppError> {
+) -> Result<Revoked, AppError> {
     let comment_files = CommentFiles {
         restricted: counts.restricted_files.clone(),
         also_public: counts.restricted_files_also_public.clone(),
         restricted_unnamed: counts.restricted_unnamed,
-        public: match listed {
-            Some(_) => counts.public_files.clone(),
-            None => Vec::new(),
+        public: if lists.is_empty() {
+            Vec::new()
+        } else {
+            counts.public_files.clone()
         },
     };
-    let listed = listed.unwrap_or_default();
     let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
         "SELECT id, external_id, filename FROM attachments
          WHERE issue_id = $1 AND external_id IS NOT NULL",
@@ -657,44 +809,56 @@ pub(crate) async fn revoke_restricted_copies(
         .into_iter()
         .map(|(id, external_id, filename)| (id, (external_id, filename)))
         .unzip();
-    let restriction = Restriction::new(listed, &copies, &comment_files);
+    let restriction = Restriction::of_lists(lists, &copies, &comment_files);
     let restricted: Vec<Uuid> = ids
         .into_iter()
         .zip(&copies)
-        .filter(|(_, (external_id, filename))| {
-            // Jira's name of the file, when it still lists it.
-            let name = listed
-                .iter()
-                .find(|file| file.id == *external_id)
-                .map_or(filename, |file| &file.filename);
-            restriction.leaves_out(name)
-        })
+        .filter(|(_, (external_id, filename))| restriction.leaves_out(external_id, filename))
         .map(|(id, _)| id)
         .collect();
-    let removed: Vec<(String, String)> = sqlx::query_as(
+    let removed: Vec<(String, String, String)> = sqlx::query_as(
         "DELETE FROM attachments WHERE issue_id = $1 AND id = ANY($2)
-         RETURNING filename, storage_key",
+         RETURNING filename, storage_key, external_id",
     )
     .bind(issue_id)
     .bind(&restricted)
     .fetch_all(&mut **tx)
     .await?;
-    let (mut names, keys): (Vec<String>, Vec<String>) = removed.into_iter().unzip();
+    let mut names = Vec::with_capacity(removed.len());
+    let mut revoked = Revoked {
+        keys: Vec::with_capacity(removed.len()),
+        source_ids: Vec::with_capacity(removed.len()),
+    };
+    for (name, key, source_id) in removed {
+        names.push(name);
+        revoked.keys.push(key);
+        revoked.source_ids.push(source_id);
+    }
     names.sort();
     counts.removed_files = names;
-    Ok(keys)
+    Ok(revoked)
 }
 
 /// Commits the transaction that removed copies and then deletes their stored
 /// objects. Both run in a task of their own: a request that is dropped, because
 /// the client disconnects, must not leave objects behind. Nothing is deleted
-/// when the commit fails.
+/// when the commit fails; when its answer is lost, the log names the keys, so
+/// that the objects of a commit that did take effect can be found.
 pub(crate) async fn commit_and_delete_copies(
     tx: Transaction<'static, Postgres>,
     keys: Vec<String>,
 ) -> Result<(), AppError> {
     tokio::spawn(async move {
-        tx.commit().await?;
+        if let Err(error) = tx.commit().await {
+            let error = AppError::from(error);
+            if !keys.is_empty() && commit_outcome_unknown(&error) {
+                tracing::error!(
+                    "It is not known whether removing Jira attachments was committed; their \
+                     objects stay in storage: {keys:?}"
+                );
+            }
+            return Err(error);
+        }
         delete_stored_copies(&keys).await;
         Ok::<_, AppError>(())
     })
@@ -707,17 +871,18 @@ async fn delete_stored_copies(keys: &[String]) {
     if keys.is_empty() {
         return;
     }
-    let store = match storage::from_env() {
-        Ok(store) => store,
+    match storage::from_env() {
+        Ok(store) => delete_objects(store.as_ref(), keys, REMOVE_LIMIT).await,
         Err(error) => {
             tracing::warn!("Removed Jira attachments stay in storage {keys:?}: {error}");
-            return;
         }
-    };
+    }
+}
+
+/// Deletes each object, waiting at most `limit` for it.
+async fn delete_objects(store: &dyn storage::Storage, keys: &[String], limit: Duration) {
     for key in keys {
-        if let Err(error) = store.delete(key).await {
-            tracing::warn!("Removed Jira attachment stays in storage {key}: {error}");
-        }
+        remove_bytes(store, key, limit).await;
     }
 }
 
@@ -764,20 +929,42 @@ fn stored_content_type(filename: &str, served: Option<&str>, listed: Option<&str
 /// Rewrites the description and imported comments of the issue so placeholders of
 /// attachments that exist on the issue become links. `attachments` is the issue's
 /// list in the order Jira gave it.
-async fn relink_placeholders(
+pub(crate) async fn relink_placeholders(
     pool: &PgPool,
     workspace_id: Uuid,
     issue_id: Uuid,
     attachments: &[SourceAttachment],
+    writes: Writes,
+    guard: Option<FileGuard>,
 ) -> Result<(), AppError> {
     let ids: Vec<&str> = attachments.iter().map(|a| a.id.as_str()).collect();
+    // Nothing stored, nothing to link: the issue is not even locked.
+    let any: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM attachments WHERE issue_id = $1 AND external_id = ANY($2))",
+    )
+    .bind(issue_id)
+    .bind(&ids)
+    .fetch_one(pool)
+    .await?;
+    if !any {
+        return Ok(());
+    }
+    let mut tx = match guard {
+        Some(guard) => guard.begin(pool).await?,
+        None => writes.begin(pool).await?,
+    };
+    lock_active_issue(&mut tx, workspace_id, issue_id).await?;
+    // The files that are stored are read with the issue locked: a file that another copy stored
+    // while this one waited for the lock is linked as well, and the last copy to finish sees every
+    // file there is. Read before the lock, a copy could link on a picture that is no longer true,
+    // and put a file in the place of another of the same name.
     let rows: Vec<(String, Uuid, String)> = sqlx::query_as(
         "SELECT external_id, id, content_type FROM attachments
          WHERE issue_id = $1 AND external_id = ANY($2)",
     )
     .bind(issue_id)
     .bind(&ids)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
     let stored: HashMap<&str, (Uuid, &str)> = rows
         .iter()
@@ -798,9 +985,6 @@ async fn relink_placeholders(
                 }),
         })
         .collect();
-
-    let mut tx = pool.begin().await?;
-    lock_active_issue(&mut tx, workspace_id, issue_id).await?;
     let description: Option<String> =
         sqlx::query_scalar("SELECT description FROM issues WHERE id = $1")
             .bind(issue_id)
@@ -1080,6 +1264,49 @@ fn download_buffer_capacity(content_length: Option<u64>, max_bytes: usize) -> us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A storage whose removals never end.
+    #[derive(Default)]
+    struct Deaf(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl storage::Storage for Deaf {
+        async fn put(&self, _: &str, _: Bytes) -> storage::StorageResult<()> {
+            Err(storage::StorageError::NotFound)
+        }
+        async fn get_stream(&self, _: &str) -> storage::StorageResult<storage::ObjectStream> {
+            Err(storage::StorageError::NotFound)
+        }
+        async fn size(&self, _: &str) -> storage::StorageResult<u64> {
+            Err(storage::StorageError::NotFound)
+        }
+        async fn get_range_stream(
+            &self,
+            _: &str,
+            _: std::ops::Range<u64>,
+        ) -> storage::StorageResult<storage::ObjectStream> {
+            Err(storage::StorageError::NotFound)
+        }
+        async fn delete(&self, key: &str) -> storage::StorageResult<()> {
+            self.0.lock().unwrap().push(key.into());
+            std::future::pending().await
+        }
+        fn local_path(&self, _: &str) -> Option<std::path::PathBuf> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn a_removal_of_an_object_that_never_ends_is_given_up_and_the_next_one_tried() {
+        let store = Deaf::default();
+        let keys = ["a".to_string(), "b".to_string()];
+        let limit = std::time::Duration::from_millis(20);
+        let deleting = delete_objects(&store, &keys, limit);
+        tokio::time::timeout(std::time::Duration::from_secs(5), deleting)
+            .await
+            .expect("a removal was not given up");
+        assert_eq!(*store.0.lock().unwrap(), ["a", "b"]);
+    }
     use crate::domain::workspaces::sync::{download_client_builder, DownloadTimeouts};
     use axum::{
         extract::{Path, Query},
@@ -1101,6 +1328,88 @@ mod tests {
         email: None,
         token: "fixture",
     };
+
+    fn listed(id: &str, name: &str, size: i64) -> SourceAttachment {
+        SourceAttachment {
+            id: id.into(),
+            filename: name.into(),
+            size,
+            mime_type: None,
+        }
+    }
+
+    #[test]
+    fn a_file_is_decided_in_the_order_no_id_already_there_restricted_invalid_too_large() {
+        let list = [
+            listed("1", "a.png", 5),
+            listed("bad id", "b.png", 5),
+            listed("3", "c.png", 2048),
+        ];
+        let none = CommentFiles::default();
+        let restricted = CommentFiles {
+            restricted: vec!["a.png".into(), "b.png".into(), "c.png".into()],
+            ..CommentFiles::default()
+        };
+        let before = |file: usize, comments: &CommentFiles, known: bool| {
+            let restriction = Restriction::new(&list, &[], comments);
+            before_download(&list[file], &restriction, known, 1024)
+        };
+        assert_eq!(before(0, &restricted, true), Before::Known);
+        assert_eq!(before(0, &restricted, false), Before::LeftOut);
+        assert_eq!(before(0, &none, false), Before::Download);
+        assert_eq!(
+            before(1, &none, false),
+            Before::Refused("Jira gave an invalid attachment id".into())
+        );
+        assert_eq!(
+            before(2, &none, false),
+            Before::Refused("File is larger than 0 MiB".into())
+        );
+        // Restricted wins over the other two, as it always did.
+        assert_eq!(before(1, &restricted, false), Before::LeftOut);
+        assert_eq!(before(2, &restricted, false), Before::LeftOut);
+        // An entry Jira's list gave no usable id is refused before anything else.
+        let no_id = listed("missing:3", "a.png", 5);
+        let with_it = [list[0].clone(), no_id.clone()];
+        for (comments, known) in [(&none, false), (&restricted, false), (&restricted, true)] {
+            assert_eq!(
+                before_download(
+                    &no_id,
+                    &Restriction::new(&with_it, &[], comments),
+                    known,
+                    1024
+                ),
+                Before::Refused("Jira gave no id for this file".into())
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_download_is_told_to_people_in_the_words_the_comments_request_always_used() {
+        let say = |error| download_failure(&error, 100 * 1024 * 1024);
+        assert_eq!(
+            say(JiraFetchError::Http(413, String::new())),
+            "File is larger than 100 MiB"
+        );
+        assert_eq!(
+            say(JiraFetchError::Http(404, String::new())),
+            "Not found in Jira (HTTP 404)"
+        );
+        assert_eq!(
+            say(JiraFetchError::Http(403, "LEAK".into())),
+            "Jira refused the download (HTTP 403)"
+        );
+        assert_eq!(
+            say(JiraFetchError::Http(502, String::new())),
+            "Jira refused the download (HTTP 502)"
+        );
+        assert_eq!(say(JiraFetchError::Timeout), "Download from Jira timed out");
+        assert_eq!(
+            say(JiraFetchError::Network("LEAK".into())),
+            "Could not reach Jira"
+        );
+        assert_eq!(say(JiraFetchError::IssueMoved), "Could not read the file");
+    }
 
     #[tokio::test]
     async fn download_attachment_requests_without_redirect() {
@@ -1618,7 +1927,7 @@ mod tests {
         listed: &[SourceAttachment],
         comment_files: &CommentFiles,
     ) -> bool {
-        Restriction::new(listed, &[], comment_files).leaves_out(&file.filename)
+        Restriction::new(listed, &[], comment_files).leaves_out(&file.id, &file.filename)
     }
 
     fn source(name: &str) -> SourceAttachment {

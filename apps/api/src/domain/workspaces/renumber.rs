@@ -6,6 +6,7 @@ use crate::common::error::AppError;
 use crate::common::state::AppState;
 use crate::domain::issues::key_history::KeyChange;
 use crate::domain::workspaces::configuration::permit;
+use crate::domain::workspaces::import_runs::start::importing_run;
 use crate::domain::workspaces::renumber_plan::{plan, ExistingIssue, Move, Plan};
 use axum::{
     extract::{Path, State},
@@ -98,6 +99,19 @@ pub async fn apply(
     Ok(Json(response))
 }
 
+/// Refuses while a run is importing into the project: it planned the numbers of its new issues at
+/// its start and creates them later. Call it after the project row is locked, which a start needs
+/// too before it plans, so no run can begin to import until the renumbering is over.
+async fn refuse_unfinished_import(conn: &mut PgConnection, project: Uuid) -> Result<(), AppError> {
+    if importing_run(conn, project, None).await?.is_some() {
+        return Err(AppError::BadRequest(
+            "An import into this project has not finished. Finish or stop it, then renumber."
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 async fn authorize(state: &AppState, ws: Uuid, user: Uuid) -> Result<(), AppError> {
     let role = verify_workspace_membership(&state.pool, ws, user).await?;
     if !role.can_manage_workspace() {
@@ -141,7 +155,8 @@ struct Checked {
 /// Plans the renumbering of the project as `conn` sees it. With `lock`, the project is
 /// locked first, which keeps issues from being created, imported or moved until the
 /// transaction ends. The lock is no stronger than that: a change of an issue's status
-/// still takes the key-share lock its history row needs.
+/// still takes the key-share lock its history row needs. A locked check is refused while a
+/// run is importing into the project, before anything else is read.
 async fn check(
     conn: &mut PgConnection,
     ws: Uuid,
@@ -161,6 +176,9 @@ async fn check(
         .fetch_optional(&mut *conn)
         .await?
         .ok_or_else(|| AppError::NotFound("Project not found".into()))?;
+    if lock {
+        refuse_unfinished_import(&mut *conn, project).await?;
+    }
 
     let rows: Vec<StoredIssue> = sqlx::query_as(
         "SELECT id, issue_number, title, external_id, external_source

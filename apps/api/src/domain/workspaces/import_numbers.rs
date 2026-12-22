@@ -1,4 +1,7 @@
+use crate::common::error::AppError;
+use sqlx::PgConnection;
 use std::collections::HashSet;
+use uuid::Uuid;
 
 /// Highest source key number that is kept; larger ones are numbered like unusable keys so
 /// `highest + 1` can never overflow.
@@ -19,7 +22,7 @@ pub(crate) fn key_issue_number(project_key: &str, external_id: &str) -> Option<i
 }
 
 /// The number an issue gets, and the number of its source key when that one was already in use.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Assigned {
     pub(crate) number: i32,
     pub(crate) taken: Option<i32>,
@@ -73,6 +76,112 @@ impl IssueNumbers {
 
     pub(crate) fn counter(&self) -> i32 {
         self.counter
+    }
+}
+
+/// The numbers an import must not give out in the project: those of its issues, and those of the
+/// old keys of issues that were moved to another project. Call it after the project row is locked:
+/// a move into or out of the project waits for that lock, so the numbers in use and the history do
+/// not change between the two reads.
+pub(crate) async fn numbers_in_use(
+    conn: &mut PgConnection,
+    workspace_id: Uuid,
+    project_id: Uuid,
+    project_key: &str,
+) -> Result<HashSet<i32>, AppError> {
+    let mut taken: HashSet<i32> =
+        sqlx::query_scalar::<_, i32>("SELECT issue_number FROM issues WHERE project_id = $1")
+            .bind(project_id)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(AppError::DatabaseError)?
+            .into_iter()
+            .collect();
+    // Links and commits may still name the old key of an issue that was moved to another project,
+    // so its number is not given out again. Only `moved` rows reserve one: a renumbered key's
+    // number is meant for the Jira issue that has it, and an `assigned` row marks a number that
+    // was given to an issue.
+    let old_keys: Vec<String> = sqlx::query_scalar(
+        "SELECT old_key FROM issue_key_redirects
+         WHERE workspace_id = $1 AND starts_with(old_key, $2) AND reason = 'moved'",
+    )
+    .bind(workspace_id)
+    .bind(format!("{project_key}-"))
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(AppError::DatabaseError)?;
+    taken.extend(
+        old_keys
+            .iter()
+            .filter_map(|key| key_issue_number(project_key, key)),
+    );
+    Ok(taken)
+}
+
+/// One row of an import request as the number plan sees it.
+pub(crate) struct PlanItem<'a> {
+    /// Trimmed external ID of the row, `None` when it has none.
+    pub external_id: Option<&'a str>,
+    /// Whether the row creates an issue. Rows that create nothing (empty title, match of an
+    /// existing issue, unknown-source match, repeated external ID) still reserve their key number.
+    pub creates: bool,
+}
+
+/// The numbers of an import, decided before the first insert.
+pub(crate) struct NumberPlan {
+    /// Per item, the number of the issue it creates; `None` for a row that creates nothing.
+    pub assigned: Vec<Option<Assigned>>,
+    /// Value of the project's issue counter after the import.
+    pub counter: i32,
+}
+
+/// Decides every issue number of an import before the first insert. No existing issue moves.
+///
+/// `taken` holds the numbers the project has in use, `items` has one entry per source row, in row
+/// order. With `keep_source_ids` a new issue gets the number of its source key when that one is
+/// free (see `IssueNumbers`); without it numbers continue from the counter.
+pub(crate) fn plan_import(
+    project_key: &str,
+    keep_source_ids: bool,
+    taken: HashSet<i32>,
+    counter: i32,
+    items: &[PlanItem<'_>],
+) -> NumberPlan {
+    if !keep_source_ids {
+        // Sequential numbering continues from the counter, never below a number already in use.
+        let mut sequential = taken.iter().copied().fold(counter, i32::max);
+        let assigned = items
+            .iter()
+            .map(|item| {
+                item.creates.then(|| {
+                    sequential += 1;
+                    Assigned {
+                        number: sequential,
+                        taken: None,
+                    }
+                })
+            })
+            .collect();
+        return NumberPlan {
+            assigned,
+            counter: sequential,
+        };
+    }
+
+    // Rows that create nothing still reserve their key number.
+    let mut numbers = IssueNumbers::new(
+        project_key,
+        taken,
+        counter,
+        items.iter().filter_map(|item| item.external_id),
+    );
+    let assigned = items
+        .iter()
+        .map(|item| item.creates.then(|| numbers.assign(item.external_id)))
+        .collect();
+    NumberPlan {
+        assigned,
+        counter: numbers.counter(),
     }
 }
 
@@ -194,5 +303,116 @@ mod issue_number_tests {
             numbers.assign(Some("KEY-1000000001")),
             assigned(1_000_000_002)
         );
+    }
+}
+
+#[cfg(test)]
+mod plan_import_tests {
+    use super::{plan_import, Assigned, PlanItem};
+    use std::collections::HashSet;
+    use std::time::{Duration, Instant};
+
+    fn item(external_id: Option<&str>, creates: bool) -> PlanItem<'_> {
+        PlanItem {
+            external_id,
+            creates,
+        }
+    }
+
+    fn assigned(number: i32) -> Option<Assigned> {
+        Some(Assigned {
+            number,
+            taken: None,
+        })
+    }
+
+    fn collided(number: i32, requested: i32) -> Option<Assigned> {
+        Some(Assigned {
+            number,
+            taken: Some(requested),
+        })
+    }
+
+    #[test]
+    fn plan_without_source_ids_is_sequential() {
+        let items = [
+            item(Some("KEY-1"), true),
+            item(None, true),
+            item(Some("KEY-1"), false),
+            item(Some("KEY-40"), true),
+        ];
+        // The counter is behind issue 7: numbering continues after the highest number in use.
+        // Numbering in order is no collision, whatever the keys say.
+        let plan = plan_import("KEY", false, [2, 7].into(), 3, &items);
+        assert_eq!(
+            plan.assigned,
+            vec![assigned(8), assigned(9), None, assigned(10)]
+        );
+        assert_eq!(plan.counter, 10);
+
+        let empty = plan_import("KEY", false, HashSet::new(), 0, &[]);
+        assert!(empty.assigned.is_empty());
+        assert_eq!(empty.counter, 0);
+    }
+
+    #[test]
+    fn plan_ignores_rows_that_create_nothing() {
+        // Rows that create nothing still reserve their key number, so a created row without a
+        // free key number is numbered after them, but they get no number themselves.
+        let items = [
+            item(Some("KEY-50"), false),
+            item(Some("KEY-2"), true),
+            item(Some("ENG-1"), true),
+            item(Some("KEY-2"), false),
+        ];
+        let plan = plan_import("KEY", true, HashSet::new(), 0, &items);
+        assert_eq!(plan.assigned, vec![None, assigned(2), assigned(51), None]);
+        assert_eq!(plan.counter, 51);
+
+        let plan = plan_import("KEY", true, [5].into(), 5, &[item(Some("KEY-5"), false)]);
+        assert_eq!(plan.assigned, vec![None]);
+        assert_eq!(plan.counter, 5);
+    }
+
+    #[test]
+    fn a_new_issue_whose_number_is_in_use_gets_another_one_and_says_which_it_wanted() {
+        let plan = plan_import("KEY", true, [2].into(), 2, &[item(Some("KEY-2"), true)]);
+        assert_eq!(plan.assigned, vec![collided(3, 2)]);
+        assert_eq!(plan.counter, 3);
+    }
+
+    #[test]
+    fn plan_import_handles_eighty_thousand_items_without_quadratic_work() {
+        let taken: HashSet<i32> = (1..=50_000).collect();
+        // Every key once, in an order that is not the order of the numbers.
+        let ids: Vec<String> = (0..80_000)
+            .map(|n| format!("KEY-{}", n * 7 % 80_000 + 20_001))
+            .collect();
+        let items: Vec<PlanItem<'_>> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| item(Some(id), i % 10 != 0))
+            .collect();
+
+        let started = Instant::now();
+        let plan = plan_import("KEY", true, taken.clone(), 50_000, &items);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "planning took {elapsed:?}"
+        );
+
+        assert_eq!(plan.assigned.len(), 80_000);
+        assert_eq!(
+            plan.assigned.iter().flatten().count(),
+            items.iter().filter(|i| i.creates).count()
+        );
+        assert!(plan.assigned.iter().flatten().any(|a| a.taken.is_some()));
+        // Every number is used once.
+        let mut used = taken;
+        for assigned in plan.assigned.iter().flatten() {
+            assert!(used.insert(assigned.number));
+        }
+        assert_eq!(plan.counter, *used.iter().max().unwrap());
     }
 }

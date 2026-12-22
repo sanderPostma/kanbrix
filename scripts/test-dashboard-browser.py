@@ -101,11 +101,62 @@ def check_jira_mapping(page, api, base):
         {"external_id": "JIRA-992", "title": "Prioritize follow-up", "issue_type": "Task",
          "priority": "Medium", "status": "Needs triage", "labels": []},
     ]
-    preview_url = "**" + base + "/sync/preview"
-    page.route(preview_url, lambda route: route.fulfill(json={
-        "provider": "jira", "project_name": "Source project", "project_key": "JIRA",
-        "statuses": [ticket["status"] for ticket in tickets], "issues": tickets,
-    }))
+    run = {
+        "id": str(uuid4()), "provider": "jira", "status": "ready",
+        "source": {"id": None, "base_url": "https://example.atlassian.net",
+                   "project_key": "JIRA", "project_name": "Source project"},
+        "content_copy": False, "created_by_name": "Ada", "created_at": "2026-01-01T00:00:00Z",
+        "started_by_name": None, "finished_at": None, "total": 2, "total_is_estimate": False, "scanned": 2,
+        "issues": {"pending": 2, "created": 0, "updated": 0, "skipped": 0, "failed": 0},
+        "unknown_source_count": 0,
+        "comments": {"pending_issues": 0, "total_issues": 0, "restricted": 0, "removed": 0, "failed_issues": 0},
+        "files": {"pending": 0, "copied": 0, "failed": 0, "failed_issues": 0, "left_out": 0, "removed": 0},
+        "mapping": None, "statuses": [{"name": ticket["status"], "count": 1} for ticket in tickets],
+        "attachments": {"count": 0, "bytes": 0}, "sample": tickets, "destination": None, "options": None,
+        "number_collision_count": 0,
+        "sprints": {"known": True, "active": 0, "planned": 0, "completed": 0, "unknown_issues": 0,
+                    "empty_issues": 0, "state": "none", "reason": None, "imported": 0},
+    }
+    revision = updated_workflow["revision"]
+    starts = []
+    runs_path = base + "/sync/runs"
+    runs_url = re.compile(re.escape(runs_path) + r"(?=[/?]|$)")
+
+    def answer_runs(route):
+        method = route.request.method
+        tail = route.request.url.split(runs_path)[1].split("?")[0]
+        if tail == "":
+            if method == "POST":
+                route.fulfill(status=201, json=run)
+            else:
+                route.fulfill(json={"runs": []})
+        elif tail == f"/{run['id']}":
+            route.fulfill(json=run)
+        elif tail == f"/{run['id']}/people":
+            route.fulfill(json={"unmatched_count": 0, "by_name_count": 0, "people": [], "next": None})
+        elif tail == f"/{run['id']}/start":
+            body = route.request.post_data_json
+            starts.append(body)
+            if body["status_mapping"]["workflow_revision"] != revision:
+                route.fulfill(status=409, json={"error": {
+                    "code": "CONFLICT", "message": "The destination workflow changed.",
+                }})
+                return
+            run.update({
+                "status": "importing", "mapping": body["status_mapping"]["status_ids"],
+                "destination": {"project_id": body["target_project_id"], "project_key": "JIRAP"},
+                "options": {key: body[key] for key in ("keep_source_ids", "import_attachments", "import_sprints")},
+            })
+            route.fulfill(json=run)
+        elif tail == f"/{run['id']}/step":
+            run.update({"status": "finished", "finished_at": "2026-01-01T00:01:00Z",
+                        "issues": {"pending": 0, "created": 2, "updated": 0, "skipped": 0, "failed": 0}})
+            route.fulfill(json={"status": "finished", "phase": "issues", "units": 1,
+                                "wait_seconds": 0, "wait_reason": None})
+        else:
+            route.fulfill(status=404, json={"error": {"code": "NOT_FOUND", "message": f"Not mocked: {tail}"}})
+
+    page.route(runs_url, answer_runs)
     try:
         page.goto("/settings?view=integrations&panel=import&provider=jira")
         expect(page.get_by_role("heading", name="Import from Jira", exact=True)).to_be_visible()
@@ -117,8 +168,8 @@ def check_jira_mapping(page, api, base):
 
         mapping = page.get_by_role("combobox", name="Map status Ready for QA")
         expect(mapping.locator("option", has_text="QA handoff")).to_have_attribute("value", qa["id"])
-        run = page.get_by_role("button", name="Sync 2 Tickets to Kanbrix")
-        expect(run).to_be_disabled()
+        start = page.get_by_role("button", name="Sync 2 Tickets to Kanbrix")
+        expect(start).to_be_disabled()
         mapping.select_option(qa["id"])
         expect(page.get_by_role("combobox", name="Map status Needs triage")).to_have_value(queue["id"])
 
@@ -136,23 +187,42 @@ def check_jira_mapping(page, api, base):
         }
         rejected = api.post(path, data=import_payload)
         assert rejected.status == 409, rejected.text()
-        import_payload["status_mapping"] = {
-            "workflow_revision": workflow["revision"],
-            "status_ids": {"Ready for QA": qa["id"], "Needs triage": queue["id"]},
-        }
+        chosen = {"Ready for QA": qa["id"], "Needs triage": queue["id"]}
+        import_payload["status_mapping"] = {"workflow_revision": workflow["revision"], "status_ids": chosen}
         rejected = api.post(path, data=import_payload)
         assert rejected.status == 409, rejected.text()
         assert api.get(issues_path).json() == []
 
-        with page.expect_response(lambda r: r.url.endswith(path) and r.request.method == "POST") as result:
-            run.click()
-        assert result.value.ok, result.value.text()
+        # The workflow changes while the review is open: the start is refused and the choices stay.
+        next(column for column in updated_workflow["columns"] if column["category"] == "Done")["name"] = "Shipped"
+        published = api.put(workflow_path, data=updated_workflow)
+        assert published.ok, published.text()
+        revision = api.get(workflow_path).json()["revision"]
+        with page.expect_response(lambda r: r.url.endswith(workflow_path)):
+            start.click()
+        refusal = "Could not start the import. The destination workflow changed."
+        expect(page.get_by_role("alert").filter(has_text=refusal).first).to_be_visible()
+        expect(mapping).to_have_value(qa["id"])
+        expect(mapping.locator("option", has_text="Shipped")).to_have_count(1)
+
+        start.click()
+        expect(page.get_by_text("Synced 2 tickets into JIRAP")).to_be_visible()
+        assert [body["status_mapping"] for body in starts] == [
+            {"workflow_revision": updated_workflow["revision"], "status_ids": chosen},
+            {"workflow_revision": revision, "status_ids": chosen},
+        ], starts
+        assert starts[-1]["target_project_id"] == destination["id"]
+
+        # The server takes the mapping that the page sent.
+        import_payload["status_mapping"] = starts[-1]["status_mapping"]
+        imported = api.post(path, data=import_payload)
+        assert imported.ok, imported.text()
         issues = api.get(issues_path).json()
         assert {issue["title"]: issue["status_id"] for issue in issues} == {
             "Accessibility QA": qa["id"], "Prioritize follow-up": queue["id"],
         }
     finally:
-        page.unroute(preview_url)
+        page.unroute(runs_url)
 
 
 def check_grouped_board_pagination(page, api, base):
@@ -344,12 +414,13 @@ with sync_playwright() as playwright:
     with page.expect_websocket(lambda socket: socket.url.endswith(f"/projects/{project['id']}/live")):
         page.goto("/kanban")
     expect(page.get_by_text("Prepare notes", exact=True)).to_be_visible()
+    # The board reloads at most every five seconds, so a change may take longer than that to show.
     updated = api.patch(issue_api, data={"title": "Changed from the API"})
     assert updated.ok, updated.text()
-    expect(page.get_by_text("Changed from the API", exact=True)).to_be_visible(timeout=5000)
+    expect(page.get_by_text("Changed from the API", exact=True)).to_be_visible(timeout=10000)
     restored = api.patch(issue_api, data={"title": "Prepare notes"})
     assert restored.ok, restored.text()
-    expect(page.get_by_text("Prepare notes", exact=True)).to_be_visible(timeout=5000)
+    expect(page.get_by_text("Prepare notes", exact=True)).to_be_visible(timeout=10000)
     card = page.get_by_text("PILOT-2", exact=True)
     card.click()
     board_issue = page.get_by_role("dialog", name="PILOT-2", exact=True)

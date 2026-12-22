@@ -1,22 +1,3 @@
-export interface SourcePerson {
-  account_id: string;
-  display_name: string;
-  email?: string | null;
-}
-
-export interface PersonMatch extends SourcePerson {
-  matched: "email" | "name" | "none";
-  user_id: string | null;
-  member_name: string | null;
-}
-
-export interface SourceAttachment {
-  id: string;
-  filename: string;
-  size: number;
-  mime_type?: string | null;
-}
-
 export interface SyncIssueItem {
   external_id: string;
   title: string;
@@ -25,21 +6,6 @@ export interface SyncIssueItem {
   priority: string;
   status: string;
   labels: string[];
-  reporter?: SourcePerson;
-  /** Absent = unknown, null = unassigned in the source. */
-  assignee?: SourcePerson | null;
-  /** Source IDs of every sprint the issue was in. */
-  sprint_ids?: string[] | null;
-  attachments?: SourceAttachment[];
-}
-
-export interface SyncSprint {
-  external_id: string;
-  name: string;
-  goal?: string | null;
-  status: "planned" | "active" | "completed";
-  start_date?: string | null;
-  end_date?: string | null;
 }
 
 export interface SyncPreviewData {
@@ -50,11 +16,6 @@ export interface SyncPreviewData {
   description?: string | null;
   statuses: string[];
   issues: SyncIssueItem[];
-  people?: PersonMatch[];
-  /** True when comments can be copied after the import (Jira Cloud only). Absent = false. */
-  content_copy?: boolean;
-  /** `null` when Jira would not say which field holds the sprints. */
-  sprints?: SyncSprint[] | null;
 }
 
 function normalizePriority(raw?: string): string {

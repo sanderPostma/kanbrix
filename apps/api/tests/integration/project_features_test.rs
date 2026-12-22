@@ -1,4 +1,4 @@
-use super::support::{cleanup, fixture, json_request, test_pool, test_router};
+use super::support::{cleanup, fixture, json_request, test_pool, test_router, ScratchStorage};
 use axum::http::{Method, StatusCode};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -504,6 +504,10 @@ async fn forge_plus_phases_3_to_6_prs_actions_packages_and_federation() {
 
 #[tokio::test]
 async fn seed_demo_populates_full_kanbrix_and_forge_plus_showcase() {
+    // The demo stores files, and the place of the storage is one setting of the whole process:
+    // without a scratch directory of its own this test would write them into the directory of
+    // another test that counts its files.
+    let _storage = ScratchStorage::new().await;
     let pool = test_pool().await;
     let owner = fixture(&pool, "Owner").await;
     let app = test_router(pool.clone());

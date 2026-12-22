@@ -4,7 +4,7 @@ use super::support::{
 };
 use axum::http::{Method, StatusCode};
 use chrono::{DateTime, Utc};
-use kanbrix_api::domain::workspaces::import_people::{Member, SourcePerson};
+use kanbrix_api::domain::workspaces::import_people::{Member, MemberIndex, SourcePerson};
 use kanbrix_api::domain::workspaces::jira_content::{upsert_comments, CommentCounts, JiraComment};
 use serde_json::json;
 use sqlx::PgPool;
@@ -60,7 +60,8 @@ async fn run(
     comments: &[JiraComment],
 ) -> CommentCounts {
     let mut tx = pool.begin().await.unwrap();
-    let counts = upsert_comments(&mut tx, fx.issue_id, fx.user_id, members, comments)
+    let index = MemberIndex::new(members);
+    let counts = upsert_comments(&mut tx, fx.issue_id, fx.user_id, &index, comments)
         .await
         .unwrap();
     tx.commit().await.unwrap();

@@ -1,5 +1,7 @@
 import { Link } from "react-router-dom";
-import type { PersonMatch } from "../lib/syncParsers";
+import type { PersonMatch } from "../lib/importRuns";
+import { formatCount } from "../lib/importText";
+import { Button } from "./ui/Button";
 
 function Group({ title, children }: { title: string; children: React.ReactNode }) {
   return (
@@ -10,22 +12,41 @@ function Group({ title, children }: { title: string; children: React.ReactNode }
   );
 }
 
-export function ImportPeopleWarning({ people }: { people: PersonMatch[] }) {
+type Props = {
+  /** The people loaded so far: the ones that are not matched by email. */
+  people: PersonMatch[];
+  /** How many there are in all, whatever is loaded. */
+  unmatchedCount: number;
+  byNameCount: number;
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
+  onCheckAgain?: () => void;
+};
+
+export function ImportPeopleWarning({
+  people,
+  unmatchedCount,
+  byNameCount,
+  hasMore,
+  loadingMore,
+  onLoadMore,
+  onCheckAgain,
+}: Props) {
   const withEmail = people.filter(p => p.matched === "none" && p.email);
   const emailHidden = people.filter(p => p.matched === "none" && !p.email);
   const byName = people.filter(p => p.matched === "name");
-  const unmatched = withEmail.length + emailHidden.length;
-  if (!unmatched && !byName.length) return null;
+  if (!unmatchedCount && !byNameCount) return null;
 
   return (
     <div
       role="status"
       className="space-y-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-sm text-amber-700 dark:text-amber-300"
     >
-      {unmatched > 0 && (
+      {unmatchedCount > 0 && (
         <>
           <p className="font-semibold">
-            {unmatched} {unmatched === 1 ? "person" : "people"} from Jira could not be matched to a workspace member
+            {formatCount(unmatchedCount)} {unmatchedCount === 1 ? "person" : "people"} from Jira could not be matched to a workspace member
           </p>
           <p className="text-xs">
             Reporters and comment authors fall back to you, with a note naming the original person. Assignees are left unassigned. Two members with the same name count as no match.
@@ -51,20 +72,32 @@ export function ImportPeopleWarning({ people }: { people: PersonMatch[] }) {
           ))}
         </Group>
       )}
-      {unmatched > 0 && (
+      {hasMore && (
+        <Button type="button" size="xs" variant="outline" disabled={loadingMore} onClick={onLoadMore}>
+          Show more people
+        </Button>
+      )}
+      {unmatchedCount > 0 && (
         <div className="space-y-1">
           <p className="text-xs">
-            After they have joined, run Fetch &amp; Preview again so they are matched.
+            People who have joined before you start the import are matched.
           </p>
-          <Link
-            to="/members"
-            target="_blank"
-            rel="noopener noreferrer"
-            aria-describedby="import-people-invite-hint"
-            className="inline-block text-sm font-medium text-primary underline underline-offset-2"
-          >
-            Invite people
-          </Link>
+          <div className="flex flex-wrap items-center gap-3">
+            <Link
+              to="/members"
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-describedby="import-people-invite-hint"
+              className="inline-block text-sm font-medium text-primary underline underline-offset-2"
+            >
+              Invite people
+            </Link>
+            {onCheckAgain && (
+              <button type="button" onClick={onCheckAgain} className="text-sm font-medium text-primary underline underline-offset-2">
+                Check again
+              </button>
+            )}
+          </div>
           <span id="import-people-invite-hint" className="sr-only">Opens in a new tab</span>
         </div>
       )}
