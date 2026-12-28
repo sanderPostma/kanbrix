@@ -2,7 +2,8 @@ use crate::common::auth::{verify_workspace_membership, AuthenticatedUser};
 use crate::common::error::AppError;
 use crate::common::outbound::pin_public_destination;
 use crate::common::state::AppState;
-use crate::domain::workspaces::import_numbers::IssueNumbers;
+use crate::domain::issues::key_history;
+use crate::domain::workspaces::import_numbers::{key_issue_number, IssueNumbers};
 use crate::domain::workspaces::import_people::{self, PersonMatch, SourcePerson};
 use crate::domain::workspaces::jira_attachments::{self, SourceAttachment};
 use crate::domain::workspaces::jira_content::{jira_get, JiraAuth};
@@ -12,6 +13,7 @@ use axum::{
     http::HeaderMap,
     Json,
 };
+use chrono::{DateTime, Datelike, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -104,12 +106,31 @@ pub struct SyncImportRequest {
     pub issues: Vec<SyncIssueItem>,
     #[serde(default)]
     pub sprints: Option<Vec<SyncSprint>>,
+    /// Keep source issue numbers (Jira `KEY-340` becomes issue 340). When false, issues are
+    /// numbered sequentially in import order.
+    #[serde(default = "default_true")]
+    pub keep_source_ids: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
 pub struct ImportStatusMapping {
     workflow_revision: i64,
     status_ids: HashMap<String, Uuid>,
+}
+
+/// A new issue that could not get the number of its source key because it was in use.
+#[derive(Serialize)]
+pub struct NumberCollision {
+    /// Position in the request, counted like `outcomes`.
+    pub row: usize,
+    pub external_id: String,
+    pub issue_id: Uuid,
+    pub requested_number: i32,
+    pub assigned_number: i32,
 }
 
 #[derive(Serialize)]
@@ -124,6 +145,8 @@ pub struct SyncImportResponse {
     pub sprint_count: usize,
     /// Why the sprints were left out; `null` when they were not.
     pub sprints_skipped: Option<SprintsSkipped>,
+    /// In import order.
+    pub number_collisions: Vec<NumberCollision>,
 }
 
 fn normalize_key(raw: &str) -> String {
@@ -1421,7 +1444,7 @@ pub async fn import_project(
         .map(|(id, name)| (name.to_ascii_lowercase(), id))
         .collect();
 
-    let taken_numbers: HashSet<i32> =
+    let mut taken_numbers: HashSet<i32> =
         sqlx::query_scalar::<_, i32>("SELECT issue_number FROM issues WHERE project_id = $1")
             .bind(project_id)
             .fetch_all(&mut *tx)
@@ -1429,18 +1452,42 @@ pub async fn import_project(
             .map_err(AppError::DatabaseError)?
             .into_iter()
             .collect();
-    let mut issue_numbers = IssueNumbers::new(
-        &final_key,
-        taken_numbers,
-        issue_counter,
-        req.issues.iter().map(|item| item.external_id.as_str()),
+    // Links and commits may still name the old key of an issue that was moved to another project,
+    // so its number is not given out again. Only `moved` rows reserve one: a renumbered key's
+    // number is meant for the Jira issue that has it, and an `assigned` row marks a number that
+    // was given to an issue. A move into or out of this project waits for the import's lock on
+    // it, so the numbers in use and this history do not change between the two reads.
+    let old_keys: Vec<String> = sqlx::query_scalar(
+        "SELECT old_key FROM issue_key_redirects
+         WHERE workspace_id = $1 AND starts_with(old_key, $2) AND reason = 'moved'",
+    )
+    .bind(ws)
+    .bind(format!("{final_key}-"))
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(AppError::DatabaseError)?;
+    taken_numbers.extend(
+        old_keys
+            .iter()
+            .filter_map(|key| key_issue_number(&final_key, key)),
     );
+    // Sequential numbering continues from the counter, never below a number already in use.
+    let mut sequential_counter = taken_numbers.iter().copied().fold(issue_counter, i32::max);
+    let mut issue_numbers = req.keep_source_ids.then(|| {
+        IssueNumbers::new(
+            &final_key,
+            taken_numbers,
+            issue_counter,
+            req.issues.iter().map(|item| item.external_id.as_str()),
+        )
+    });
 
     let mut imported_count = 0usize;
     let mut updated_count = 0usize;
     let mut unknown_source_count = 0usize;
     let mut issue_sprints: Vec<(Uuid, &[String])> = Vec::new();
     let mut outcomes = Vec::with_capacity(req.issues.len());
+    let mut number_collisions = Vec::new();
     for (idx, item) in req.issues.iter().enumerate() {
         let title = item.title.trim();
         if title.is_empty() {
@@ -1546,9 +1593,18 @@ pub async fn import_project(
             .map_err(AppError::DatabaseError)?;
             eid
         } else {
-            let issue_number = issue_numbers.assign(ext_opt);
+            let (issue_number, taken_number) = match issue_numbers.as_mut() {
+                Some(numbers) => {
+                    let assigned = numbers.assign(ext_opt);
+                    (assigned.number, assigned.taken)
+                }
+                None => {
+                    sequential_counter += 1;
+                    (sequential_counter, None)
+                }
+            };
             let position = ((idx as f64) + 1.0) * 1000.0;
-            sqlx::query_scalar::<_, Uuid>(
+            let id = sqlx::query_scalar::<_, Uuid>(
                 r#"
                 INSERT INTO issues (project_id, issue_number, title, description, type, priority, status_id, position, reporter_id, external_id, external_source, assignee_id)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
@@ -1569,7 +1625,17 @@ pub async fn import_project(
             .bind(assignee_id)
             .fetch_one(&mut *tx)
             .await
-            .map_err(AppError::DatabaseError)?
+            .map_err(AppError::DatabaseError)?;
+            if let Some(requested_number) = taken_number {
+                number_collisions.push(NumberCollision {
+                    row: idx + 1,
+                    external_id: item.external_id.clone(),
+                    issue_id: id,
+                    requested_number,
+                    assigned_number: issue_number,
+                });
+            }
+            id
         };
 
         if assignee_known {
@@ -1647,8 +1713,11 @@ pub async fn import_project(
         _ => SprintImport::default(),
     };
 
+    let final_counter = issue_numbers
+        .as_ref()
+        .map_or(sequential_counter, IssueNumbers::counter);
     sqlx::query("UPDATE projects SET issue_counter = $1 WHERE id = $2")
-        .bind(issue_numbers.counter())
+        .bind(final_counter)
         .bind(project_id)
         .execute(&mut *tx)
         .await
@@ -1666,6 +1735,7 @@ pub async fn import_project(
         unknown_source_count,
         sprint_count: sprint_import.imported,
         sprints_skipped: sprint_import.skipped,
+        number_collisions,
     }))
 }
 
@@ -1853,6 +1923,7 @@ pub async fn seed_demo(
             status_mapping: None,
             issues: demo_issues,
             sprints: None,
+            keep_source_ids: true,
         }),
     )
     .await?;
@@ -2749,6 +2820,19 @@ async fn seed_demo_full_showcase(
     Ok(())
 }
 
+/// The date of a webhook payload field, as RFC 3339 or as `2026-12-22 10:00:00 UTC`. A year
+/// outside 1 to 9999 is no date.
+fn payload_date(value: Option<&Value>) -> Option<DateTime<Utc>> {
+    let text = value?.as_str()?;
+    DateTime::parse_from_rfc3339(text)
+        .map(|date| date.with_timezone(&Utc))
+        .or_else(|_| {
+            NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S UTC").map(|date| date.and_utc())
+        })
+        .ok()
+        .filter(|date| (1..=9999).contains(&date.year()))
+}
+
 fn extract_issue_refs(text: &str) -> Vec<(String, i32)> {
     let mut refs = Vec::new();
     let bytes = text.as_bytes();
@@ -2884,21 +2968,37 @@ pub async fn git_webhook(
         .and_then(Value::as_str)
         .unwrap_or(if merged { "merged" } else { "updated" });
 
-    let mut search_text = pr_title.to_string();
+    let pr_created_at = payload_date(
+        payload
+            .pointer("/pull_request/created_at")
+            .or_else(|| payload.pointer("/object_attributes/created_at"))
+            .or_else(|| payload.get("created_at")),
+    );
+    let mut texts = vec![(pr_title, pr_created_at)];
     if let Some(commits) = payload.get("commits").and_then(Value::as_array) {
         for c in commits {
             if let Some(msg) = c.get("message").and_then(Value::as_str) {
-                search_text.push(' ');
-                search_text.push_str(msg);
+                texts.push((msg, payload_date(c.get("timestamp"))));
             }
         }
     }
 
-    let refs = extract_issue_refs(&search_text);
+    // Each key once, with the latest date it is mentioned with: it is trusted if any
+    // mention is, and no date sorts before every date.
+    let mut refs: Vec<(String, i32, Option<DateTime<Utc>>)> = Vec::new();
+    for (text, written_at) in texts {
+        for (key, number) in extract_issue_refs(text) {
+            match refs.iter_mut().find(|r| r.0 == key && r.1 == number) {
+                Some((_, _, latest)) => *latest = (*latest).max(written_at),
+                None => refs.push((key, number, written_at)),
+            }
+        }
+    }
     let mut linked = Vec::new();
+    let mut ambiguous = Vec::new();
 
     let mut tx = state.pool.begin().await?;
-    for (proj_key, issue_num) in refs {
+    for (proj_key, issue_num, written_at) in refs {
         let found = sqlx::query_as::<_, (Uuid, Uuid, Uuid)>(
             r#"
             SELECT i.id, i.project_id, i.reporter_id
@@ -2917,6 +3017,11 @@ pub async fn git_webhook(
         let Some((issue_id, project_id, reporter_id)) = found else {
             continue;
         };
+        let key = format!("{proj_key}-{issue_num}");
+        if !key_history::is_trusted(&mut tx, ws, &key, issue_id, written_at).await? {
+            ambiguous.push(key);
+            continue;
+        }
 
         let comment_body = if pr_url.is_empty() {
             format!("Git activity ({action}): {pr_title}")
@@ -2958,11 +3063,13 @@ pub async fn git_webhook(
             }
         }
 
-        linked.push(format!("{proj_key}-{issue_num}"));
+        linked.push(key);
     }
 
     tx.commit().await?;
-    Ok(Json(json!({ "linked_issues": linked })))
+    Ok(Json(
+        json!({ "linked_issues": linked, "ambiguous_issues": ambiguous }),
+    ))
 }
 
 #[cfg(test)]

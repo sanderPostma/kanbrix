@@ -109,6 +109,10 @@ Invites a new member by email (Owner or Admin role required).
 - `POST /api/v1/workspaces/{workspace_id}/sync/import` — Imports projects, issues, labels, and milestones from Jira, GitHub, Linear, or Forgejo/Gitea.
 - `POST /api/v1/workspaces/{workspace_id}/sync/seed-demo` — Seeds a comprehensive sample project (`Kanbrix Forge+ Demo`) spanning enriched issues, sprints, Bug Triage board, saved filters, SLA policies, Public Roadmap, Docs with Mermaid diagrams, milestones, releases + SHA-256 binary asset, components, intake form, team, live bare Git repo with branches/tag, Pull Request with reviews & inline comment, CI runner + workflow runs + secret, OCI/npm/generic packages, and ForgeFed outbox.
 
+### Renumber to Jira IDs
+- `GET /api/v1/workspaces/{workspace_id}/projects/{project}/renumber` — Previews the imported issues that would get their Jira number (`project_key`, `plan_id`, `moves`, `conflicts`). Writes nothing. Owner or Admin with the manage integrations permission.
+- `POST /api/v1/workspaces/{workspace_id}/projects/{project}/renumber` — Carries out the moves of a preview; body `{"plan_id": "..."}`. Returns 409 and writes nothing if the list of moves would be different by now.
+
 ---
 
 ## Projects

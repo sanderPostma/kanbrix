@@ -821,7 +821,7 @@ export function ProjectsPage() {
                       </Button>
                     </div>
                     <p className="text-[11px] text-muted-foreground">
-                      Tip: Subjects containing <code className="font-mono">{emailProject.project_key}-123</code> append as comments on that ticket; all other subjects create a new ticket.
+                      Tip: Subjects containing <code className="font-mono">{emailProject.project_key}-123</code> append as comments on that ticket, unless the key changed hands by renumbering or by moving an issue. All other subjects create a new ticket.
                     </p>
                   </div>
 

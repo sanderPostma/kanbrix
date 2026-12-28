@@ -23,6 +23,8 @@ vi.mock("../lib/api", async importOriginal => ({
   api: { issues: { list: vi.fn().mockResolvedValue([]) } },
 }));
 
+const nothingToRenumber = { project_key: "KEY", plan_id: "none", moves: [], conflicts: [] };
+
 function readBlob(blob: Blob) {
   return new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
@@ -77,6 +79,7 @@ describe("ExternalSyncPanel", () => {
     let revision = 7;
     let column = { id: "column-1", name: "Release verification" };
     vi.mocked(request).mockImplementation(async path => {
+      if (path.endsWith("/renumber")) return nothingToRenumber;
       if (path.endsWith("/sync/preview")) return {
         provider: "jira",
         project_name: "Platform",
@@ -163,6 +166,7 @@ describe("ExternalSyncPanel", () => {
   async function importJiraIssue(extra: Record<string, unknown>, people: unknown[]) {
     vi.mocked(request).mockReset();
     vi.mocked(request).mockImplementation(async path => {
+      if (path.endsWith("/renumber")) return nothingToRenumber;
       if (path.endsWith("/sync/preview")) return {
         provider: "jira",
         project_name: "Platform",
@@ -251,6 +255,7 @@ describe("ExternalSyncPanel", () => {
     });
     vi.mocked(request).mockReset();
     vi.mocked(request).mockImplementation(async (path, options) => {
+      if (path.endsWith("/renumber")) return nothingToRenumber;
       if (path.endsWith("/sync/preview")) return {
         provider: "jira", project_name: "Platform", project_key: "PLAT", statuses: ["Open"], content_copy: true,
         issues: [issue(1), issue(2), issue(3), issue(4)], people: [{ ...people, matched: "none", user_id: null, member_name: null }],
@@ -313,6 +318,7 @@ describe("ExternalSyncPanel", () => {
   it("refreshes cached data after copying comments even when nothing failed", async () => {
     vi.mocked(request).mockReset();
     vi.mocked(request).mockImplementation(async path => {
+      if (path.endsWith("/renumber")) return nothingToRenumber;
       if (path.endsWith("/sync/preview")) return {
         provider: "jira", project_name: "Platform", project_key: "PLAT", statuses: ["Open"], content_copy: true,
         issues: [{
@@ -594,6 +600,7 @@ describe("ExternalSyncPanel", () => {
     const count = (preview.issues as unknown[] | undefined)?.length ?? 3;
     vi.mocked(request).mockReset();
     vi.mocked(request).mockImplementation(async (path, options) => {
+      if (path.endsWith("/renumber")) return nothingToRenumber;
       if (path.endsWith("/sync/preview")) return {
         provider: "jira", project_name: "Platform", project_key: "PLAT", statuses: ["Open"],
         issues: [issue(1), issue(2), issue(3)], ...preview,
@@ -753,6 +760,7 @@ describe("ExternalSyncPanel", () => {
   async function previewJira(extra: object, result: object = {}) {
     vi.mocked(request).mockReset();
     vi.mocked(request).mockImplementation(async path => {
+      if (path.endsWith("/renumber")) return nothingToRenumber;
       if (path.endsWith("/sync/preview")) return {
         provider: "jira", project_name: "Platform", project_key: "KEY", statuses: ["Todo"],
         issues: [{ external_id: "KEY-1", title: "First", issue_type: "task", priority: "high",
@@ -830,6 +838,300 @@ describe("ExternalSyncPanel", () => {
     expect(screen.queryByRole("checkbox", { name: /Import sprints/ })).not.toBeInTheDocument();
   });
 
+  describe("Keep Jira IDs", () => {
+    async function previewAndMap(importResponse: Record<string, unknown> = {}) {
+      vi.mocked(request).mockReset();
+      vi.mocked(request).mockImplementation(async path => {
+        if (path.endsWith("/renumber")) return nothingToRenumber;
+        if (path.endsWith("/sync/preview")) return {
+          provider: "jira",
+          project_name: "Platform",
+          project_key: "KEY",
+          statuses: ["To Do"],
+          issues: [{
+            external_id: "KEY-340", title: "Migrate auth tokens", description: null,
+            issue_type: "feature", priority: "high", status: "To Do", labels: [],
+          }],
+        };
+        if (path === "/projects/p-1/workflow") return { revision: 1, columns: [{ id: "column-1", name: "To Do" }] };
+        return {
+          project_id: "p-1", project_key: "KEY",
+          imported_count: 1, updated_count: 0, skipped_count: 0,
+          outcomes: [],
+          ...importResponse,
+        };
+      });
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <MemoryRouter>
+            <ExternalSyncPanel workspaceId="ws-1" jiraOnly />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+      fireEvent.change(screen.getByLabelText("Jira Base URL"), { target: { value: "https://example.atlassian.net" } });
+      fireEvent.change(screen.getByLabelText("Jira API Token"), { target: { value: "secret-token" } });
+      fireEvent.change(screen.getByLabelText("Jira Project Key"), { target: { value: "KEY" } });
+      fireEvent.click(screen.getByRole("button", { name: /Fetch & Preview Tickets/ }));
+      await screen.findByText("1 Jira ticket in preview");
+      fireEvent.change(screen.getByRole("combobox", { name: "Destination project" }), { target: { value: "p-1" } });
+      await screen.findByRole("combobox", { name: "Map status To Do" });
+      await waitFor(() => expect(screen.getByRole("button", { name: "Sync 1 Ticket to Kanbrix" })).toBeEnabled());
+    }
+
+    function importBodies() {
+      return vi.mocked(request).mock.calls
+        .filter(([path]) => path.endsWith("/sync/import"))
+        .map(([, options]) => JSON.parse(String(options?.body)));
+    }
+
+    it("sends keep_source_ids true by default for Jira", async () => {
+      await previewAndMap();
+      const checkbox = screen.getByRole("checkbox", { name: "Keep Jira IDs" });
+      expect(checkbox).toBeChecked();
+      expect(screen.getByText("Imported issues get their Jira number when it is free. Existing issues never move; when a number is taken, the imported issue gets the next free one.")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Sync 1 Ticket to Kanbrix" }));
+      await screen.findByRole("status");
+      expect(importBodies()).toHaveLength(1);
+      expect(importBodies()[0].keep_source_ids).toBe(true);
+    });
+
+    it("sends keep_source_ids false when unticked", async () => {
+      await previewAndMap();
+      fireEvent.click(screen.getByRole("checkbox", { name: "Keep Jira IDs" }));
+      expect(screen.getByRole("checkbox", { name: "Keep Jira IDs" })).not.toBeChecked();
+      fireEvent.click(screen.getByRole("button", { name: "Sync 1 Ticket to Kanbrix" }));
+      await screen.findByRole("status");
+      expect(importBodies()[0].keep_source_ids).toBe(false);
+    });
+
+    const collision = (row: number, requested: number, assigned: number) => ({
+      row, external_id: `KEY-${requested}`, issue_id: `issue-${row}`,
+      requested_number: requested, assigned_number: assigned,
+    });
+
+    async function importAndReadReport(importResponse: Record<string, unknown>) {
+      const blobs: Blob[] = [];
+      const originalUrl = { create: URL.createObjectURL, revoke: URL.revokeObjectURL };
+      URL.createObjectURL = (blob: Blob) => { blobs.push(blob); return "blob:report"; };
+      URL.revokeObjectURL = () => {};
+      const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+      onTestFinished(() => {
+        URL.createObjectURL = originalUrl.create;
+        URL.revokeObjectURL = originalUrl.revoke;
+        click.mockRestore();
+      });
+      await previewAndMap(importResponse);
+      fireEvent.click(screen.getByRole("button", { name: "Sync 1 Ticket to Kanbrix" }));
+      const status = await screen.findByRole("status");
+      fireEvent.click(screen.getByRole("button", { name: "Download import report" }));
+      return { status, report: JSON.parse(await readBlob(blobs[blobs.length - 1])) };
+    }
+
+    it("says that one issue got another number", async () => {
+      const { status } = await importAndReadReport({ number_collisions: [collision(1, 340, 341)] });
+      expect(status).toHaveTextContent("1 issue got another number because its own was already in use.");
+    });
+
+    it("says how many issues got another number", async () => {
+      const { status } = await importAndReadReport({
+        number_collisions: [collision(1, 340, 342), collision(2, 341, 343)],
+      });
+      expect(status).toHaveTextContent("2 issues got another number because theirs were already in use.");
+    });
+
+    it("lists the source key and the new key of each collision in the report", async () => {
+      const { report } = await importAndReadReport({ number_collisions: [collision(1, 340, 341)] });
+      expect(report.number_collisions).toEqual([
+        { source_key: "KEY-340", issue_key: "KEY-341", ...collision(1, 340, 341) },
+      ]);
+    });
+
+    it("adds nothing about a repair to the collision sentence", async () => {
+      const { status } = await importAndReadReport({ number_collisions: [collision(1, 340, 341)] });
+      expect(status).toHaveTextContent("1 issue got another number because its own was already in use.");
+      expect(status).not.toHaveTextContent("repair");
+    });
+
+    it("says that an issue got another number for another provider, with nothing about a repair", async () => {
+      vi.mocked(request).mockReset();
+      vi.mocked(request).mockImplementation(async path => {
+        if (path.endsWith("/sync/preview")) return {
+          provider: "github",
+          project_name: "Octo",
+          project_key: "OCTO",
+          statuses: ["Todo"],
+          issues: [{
+            external_id: "octo/repo#340", title: "Migrate auth tokens", description: null,
+            issue_type: "feature", priority: "high", status: "Todo", labels: [],
+          }],
+        };
+        return {
+          project_id: "p-1", project_key: "OCTO",
+          imported_count: 1, updated_count: 0, skipped_count: 0,
+          outcomes: [], number_collisions: [collision(1, 340, 341)],
+        };
+      });
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <MemoryRouter>
+            <ExternalSyncPanel workspaceId="ws-1" />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "GitHub Issues" }));
+      fireEvent.change(screen.getByLabelText("GitHub Personal Access Token"), { target: { value: "secret-token" } });
+      fireEvent.change(screen.getByLabelText("Repository (owner/repo)"), { target: { value: "octo/repo" } });
+      fireEvent.click(screen.getByRole("button", { name: /Fetch & Preview Tickets/ }));
+      await screen.findByText("Preview: 1 tickets ready to sync");
+      fireEvent.click(screen.getByRole("button", { name: "Sync 1 Ticket to Kanbrix" }));
+
+      const status = await screen.findByRole("status");
+      expect(status).toHaveTextContent("1 issue got another number because its own was already in use.");
+      expect(status).not.toHaveTextContent("repair");
+    });
+
+    it.each([
+      ["no collision", { number_collisions: [] }],
+      ["a server that does not send the field", {}],
+    ])("says nothing about numbers and reports an empty list for %s", async (_, response) => {
+      const { status, report } = await importAndReadReport(response);
+      expect(status).toHaveTextContent("1 created");
+      expect(status).not.toHaveTextContent("another number");
+      expect(report.number_collisions).toEqual([]);
+    });
+  });
+
+  describe("Jira numbers", () => {
+    const offNumber = {
+      project_key: "KEY", plan_id: "abc123", conflicts: [],
+      moves: [{ issue_id: "issue-1", title: "First", external_id: "KEY-1", from: 2, to: 1, reason: "jira_id" }],
+    };
+    const line = "1 issue does not have its Jira number.";
+
+    function mockJira(provider: string, checks: unknown[], content: Promise<void> = Promise.resolve()) {
+      let next = 0;
+      vi.mocked(request).mockReset();
+      vi.mocked(request).mockImplementation(async (path, options) => {
+        if (path.endsWith("/renumber")) return options?.method ? offNumber : checks[Math.min(next++, checks.length - 1)];
+        if (path.endsWith("/sync/preview")) return {
+          provider, project_name: "Platform", project_key: "KEY", statuses: ["Todo"], content_copy: true,
+          issues: [{ external_id: "KEY-1", title: "First", issue_type: "task", priority: "high", status: "Todo", labels: [] }],
+        };
+        if (path === "/projects/p-1/workflow") return { revision: 1, columns: [{ id: "c-1", name: "Todo" }] };
+        if (path.endsWith("/sync/import")) return {
+          project_id: "p-1", project_key: "KEY", imported_count: 1, updated_count: 0, skipped_count: 0,
+          outcomes: [{ row: 1, external_id: "KEY-1", issue_id: "issue-1", result: "created" }],
+        };
+        await content;
+        return { imported: 1, updated: 0 };
+      });
+    }
+
+    const checks = () => vi.mocked(request).mock.calls.filter(([path]) => path.endsWith("/renumber"));
+
+    async function preview(jiraOnly = true) {
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <MemoryRouter><ExternalSyncPanel workspaceId="ws-1" jiraOnly={jiraOnly} /></MemoryRouter>
+        </QueryClientProvider>,
+      );
+      if (jiraOnly) return fetchJira();
+      fireEvent.click(screen.getByRole("button", { name: "GitHub Issues" }));
+      fireEvent.change(screen.getByLabelText("GitHub Personal Access Token"), { target: { value: "secret-token" } });
+      fireEvent.change(screen.getByLabelText("Repository (owner/repo)"), { target: { value: "KEY" } });
+      fireEvent.click(screen.getByRole("button", { name: /Fetch & Preview Tickets/ }));
+      await screen.findByRole("combobox", { name: "Destination project" });
+    }
+
+    async function fetchJira() {
+      fireEvent.change(screen.getByLabelText("Jira Base URL"), { target: { value: "https://example.atlassian.net" } });
+      fireEvent.change(screen.getByLabelText("Jira API Token"), { target: { value: "secret-token" } });
+      fireEvent.change(screen.getByLabelText("Jira Project Key"), { target: { value: "KEY" } });
+      fireEvent.click(screen.getByRole("button", { name: /Fetch & Preview Tickets/ }));
+      await screen.findByRole("combobox", { name: "Destination project" });
+    }
+
+    const chooseDestination = () => fireEvent.change(
+      screen.getByRole("combobox", { name: "Destination project" }), { target: { value: "p-1" } });
+
+    it("shows the issues that are off their Jira number for the destination, not before it is chosen", async () => {
+      mockJira("jira", [offNumber]);
+      await preview();
+      expect(checks()).toHaveLength(0);
+
+      chooseDestination();
+
+      expect(await screen.findByText(line)).toBeInTheDocument();
+      expect(checks().map(([path]) => path)).toEqual(["/workspaces/ws-1/projects/p-1/renumber"]);
+    });
+
+    it("does not check for another provider", async () => {
+      mockJira("github", [offNumber]);
+      await preview(false);
+
+      chooseDestination();
+      fireEvent.click(screen.getByRole("button", { name: "Sync 1 Ticket to Kanbrix" }));
+      await screen.findByText(/1 created/);
+
+      expect(checks()).toHaveLength(0);
+      expect(screen.queryByText(line)).not.toBeInTheDocument();
+    });
+
+    it("keeps the result of a renumbering during an export", async () => {
+      mockJira("jira", [offNumber]);
+      const create = vi.fn(() => "blob:export");
+      const originalUrl = { create: URL.createObjectURL, revoke: URL.revokeObjectURL };
+      URL.createObjectURL = create;
+      URL.revokeObjectURL = () => {};
+      const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+      onTestFinished(() => {
+        URL.createObjectURL = originalUrl.create;
+        URL.revokeObjectURL = originalUrl.revoke;
+        click.mockRestore();
+      });
+      // The panel with the export buttons, unlike the Jira-only one.
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <MemoryRouter><ExternalSyncPanel workspaceId="ws-1" /></MemoryRouter>
+        </QueryClientProvider>,
+      );
+      await fetchJira();
+      chooseDestination();
+      fireEvent.click(await screen.findByRole("button", { name: "Show" }));
+      fireEvent.click(screen.getByRole("button", { name: "Renumber 1 issue" }));
+      await screen.findByText("1 issue was renumbered.");
+
+      fireEvent.click(screen.getByRole("button", { name: "Export JSON" }));
+      await waitFor(() => expect(create).toHaveBeenCalled());
+
+      expect(screen.getByText("1 issue was renumbered.")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Download list" })).toBeInTheDocument();
+    });
+
+    it("checks again once the import and the copying are done, without showing the old numbers", async () => {
+      let release!: () => void;
+      const content = new Promise<void>(resolve => { release = resolve; });
+      mockJira("jira", [offNumber, new Promise(() => {})], content);
+      await preview();
+      chooseDestination();
+      await screen.findByText(line);
+
+      fireEvent.click(await screen.findByRole("button", { name: "Sync 1 Ticket to Kanbrix" }));
+      await screen.findByText("Copying comments: 0 / 1 issues");
+      expect(screen.queryByText(line)).not.toBeInTheDocument();
+      expect(checks()).toHaveLength(1);
+
+      release();
+
+      await screen.findByText(/1 created/);
+      await waitFor(() => expect(checks()).toHaveLength(2));
+      expect(screen.queryByText(line)).not.toBeInTheDocument();
+      const paths = vi.mocked(request).mock.calls.map(([path]) => path);
+      expect(paths.lastIndexOf("/workspaces/ws-1/projects/p-1/renumber"))
+        .toBeGreaterThan(paths.findIndex(path => path.endsWith("/sync/jira/comments")));
+    });
+  });
+
   it("stops copying when the panel is closed: no new requests, no toast, nothing reported", async () => {
     const issues = Array.from({ length: 6 }, (_, i) => ({
       external_id: `PLAT-${i + 1}`, title: `Ticket ${i + 1}`, description: null, issue_type: "task",
@@ -842,6 +1144,7 @@ describe("ExternalSyncPanel", () => {
     vi.mocked(request).mockReset();
     toast.mockClear();
     vi.mocked(request).mockImplementation(async (path, options) => {
+      if (path.endsWith("/renumber")) return nothingToRenumber;
       if (path.endsWith("/sync/preview")) return {
         provider: "jira", project_name: "Platform", project_key: "PLAT", statuses: ["Open"], content_copy: true, issues,
       };
@@ -934,6 +1237,7 @@ describe("ExternalSyncPanel when the page is left", () => {
     vi.mocked(request).mockReset();
     toast.mockClear();
     vi.mocked(request).mockImplementation(async (path, options) => {
+      if (path.endsWith("/renumber")) return nothingToRenumber;
       if (path.endsWith("/sync/preview")) {
         signals.push(options?.signal);
         await gate.promise;
@@ -956,6 +1260,7 @@ describe("ExternalSyncPanel when the page is left", () => {
     vi.mocked(request).mockReset();
     toast.mockClear();
     vi.mocked(request).mockImplementation(async path => {
+      if (path.endsWith("/renumber")) return nothingToRenumber;
       if (path.endsWith("/sync/preview")) {
         await gate.promise;
       }
@@ -980,6 +1285,7 @@ describe("ExternalSyncPanel when the page is left", () => {
     }) as unknown as QueryClient["invalidateQueries"];
     vi.mocked(request).mockReset();
     vi.mocked(request).mockImplementation(async path => {
+      if (path.endsWith("/renumber")) return nothingToRenumber;
       if (path.endsWith("/sync/preview")) return previewData;
       if (path === "/projects/p-1/workflow") return { revision: 1, columns: [{ id: "column-1", name: "Todo" }] };
       if (path.endsWith("/sync/import")) return imported;
@@ -1000,6 +1306,7 @@ describe("ExternalSyncPanel when the page is left", () => {
     const gate = deferred();
     vi.mocked(request).mockReset();
     vi.mocked(request).mockImplementation(async path => {
+      if (path.endsWith("/renumber")) return nothingToRenumber;
       if (path.endsWith("/sync/preview")) return previewData;
       if (path === "/projects/p-1/workflow") return { revision: 1, columns: [{ id: "column-1", name: "Todo" }] };
       if (path.endsWith("/sync/import")) {

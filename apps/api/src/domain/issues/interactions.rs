@@ -8,6 +8,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::common::{auth::AuthenticatedUser, error::AppError, state::AppState};
+use crate::domain::issues::key_history::{self, KeyChange};
 
 #[derive(Debug, Serialize, sqlx::FromRow, ToSchema)]
 pub struct WatcherInfo {
@@ -368,6 +369,31 @@ pub async fn move_issue(
 
     let mut tx = state.pool.begin().await.map_err(AppError::DatabaseError)?;
 
+    // Both projects are locked, in id order so that opposite moves cannot deadlock, before
+    // the issue's key is read. FOR NO KEY UPDATE lets a concurrent issue change take the
+    // key-share lock its history row needs, which would otherwise deadlock with this move.
+    sqlx::query(
+        "SELECT id FROM projects WHERE id = ANY($1) AND workspace_id = $2
+         ORDER BY id FOR NO KEY UPDATE",
+    )
+    .bind([current_project_id, req.target_project_id])
+    .bind(workspace_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(AppError::DatabaseError)?;
+    let current: Option<(Uuid, String, i32)> = sqlx::query_as(
+        "SELECT i.project_id, p.project_key, i.issue_number
+         FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = $1",
+    )
+    .bind(issue_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(AppError::DatabaseError)?;
+    let (old_key, old_number) = current
+        .filter(|(project_id, ..)| *project_id == current_project_id)
+        .map(|(_, key, number)| (key, number))
+        .ok_or_else(|| AppError::Conflict("Issue was changed meanwhile; try again".into()))?;
+
     // Verify target project is in the same workspace and not archived
     let target_ok: Option<(String, i32)> = sqlx::query_as(
         r#"
@@ -399,27 +425,14 @@ pub async fn move_issue(
         ));
     }
 
-    let (old_key, old_number): (String, i32) = sqlx::query_as(
-        "SELECT p.project_key, i.issue_number FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = $1",
+    key_history::record(
+        &mut tx,
+        workspace_id,
+        &format!("{old_key}-{old_number}"),
+        Some(issue_id),
+        KeyChange::Moved,
     )
-    .bind(issue_id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(AppError::DatabaseError)?;
-
-    sqlx::query(
-        r#"
-        INSERT INTO issue_key_redirects (workspace_id, old_key, issue_id)
-        VALUES ($1, $2, $3)
-        ON CONFLICT (workspace_id, old_key) DO UPDATE SET issue_id = EXCLUDED.issue_id
-        "#,
-    )
-    .bind(workspace_id)
-    .bind(format!("{old_key}-{old_number}"))
-    .bind(issue_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(AppError::DatabaseError)?;
+    .await?;
 
     let max_pos: f64 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(position), 0)::float8 FROM issues WHERE project_id = $1 AND status_id = $2",

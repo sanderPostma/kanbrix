@@ -1,4 +1,6 @@
-use super::support::{cleanup, fixture, json_request, test_pool, test_router};
+use super::support::{
+    cleanup, fixture, json_request, test_pool, test_router, wait_until_blocked_by,
+};
 use axum::http::{Method, StatusCode};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -200,4 +202,48 @@ async fn ticket_timer_and_automation_are_scoped_and_persistent() {
     .unwrap();
     assert!(project_timer_stopped);
     cleanup(&pool, &[author, viewer]).await;
+}
+
+#[tokio::test]
+async fn starting_a_timer_waits_for_a_project_lock_without_a_deadlock() {
+    let pool = test_pool().await;
+    let owner = fixture(&pool, "Owner").await;
+    let app = test_router(pool.clone());
+
+    // The order of an import: the project first, then its issues.
+    let mut holder = pool.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    sqlx::query(
+        "SELECT id FROM projects
+         WHERE id = (SELECT project_id FROM issues WHERE id = $1) FOR NO KEY UPDATE",
+    )
+    .bind(owner.issue_id)
+    .execute(&mut *holder)
+    .await
+    .unwrap();
+    let path = format!("/api/v1/issues/{}/time/start", owner.issue_id);
+    let starting = json_request(
+        &app,
+        &owner.token,
+        Method::POST,
+        &path,
+        Value::Null,
+        StatusCode::OK,
+    );
+    let updating = async {
+        wait_until_blocked_by(&pool, pid, 1).await;
+        sqlx::query("UPDATE issues SET title = 'Updated' WHERE id = $1")
+            .bind(owner.issue_id)
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        holder.commit().await.unwrap();
+    };
+    let (started, ()) = tokio::join!(starting, updating);
+
+    assert!(started["started_at"].is_string());
+    cleanup(&pool, &[owner]).await;
 }
