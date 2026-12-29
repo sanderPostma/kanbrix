@@ -1,0 +1,14 @@
+# syntax=docker/dockerfile:1.7
+# Optional container image for Kanbrix WebAssembly frontend (zero Node.js / zero npm).
+
+FROM rust:1.94.0-alpine AS builder
+RUN rustup target add wasm32-unknown-unknown
+WORKDIR /app
+COPY apps/web-wasm ./apps/web-wasm
+RUN cargo build --manifest-path apps/web-wasm/Cargo.toml --target wasm32-unknown-unknown --release
+
+FROM nginx:1.27-alpine
+COPY deploy/nginx.conf /etc/nginx/conf.d/default.conf
+COPY apps/web-wasm/static/ /usr/share/nginx/html/
+COPY --from=builder /app/apps/web-wasm/target/wasm32-unknown-unknown/release/kanbrix_web_wasm.wasm /usr/share/nginx/html/kanbrix_web_wasm.wasm
+EXPOSE 8080

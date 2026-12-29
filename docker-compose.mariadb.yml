@@ -1,0 +1,53 @@
+# Optional MariaDB 11.4 + kanbrix-mariadb-bridge overlay.
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.mariadb.yml up -d --build mariadb mariadb-bridge api web
+#
+# For bare-metal / jail installations without Docker, see docs/MARIADB.md and docs/MANUAL-INSTALL.md.
+
+services:
+  mariadb:
+    image: mariadb:11.4
+    environment:
+      MARIADB_DATABASE: kanbrix
+      MARIADB_USER: kanbrix
+      MARIADB_PASSWORD: ${MARIADB_PASSWORD:-kanbrixpassword}
+      MARIADB_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD:-rootpassword}
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --sql-mode=STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION
+    volumes:
+      - mariadb_data:/var/lib/mysql
+      - ./deploy/mariadb/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  mariadb-bridge:
+    build:
+      context: ./apps/mariadb-bridge
+      dockerfile: Dockerfile
+    depends_on:
+      mariadb:
+        condition: service_healthy
+    environment:
+      BRIDGE_LISTEN_ADDR: 0.0.0.0:5433
+      MARIADB_URL: mysql://kanbrix:${MARIADB_PASSWORD:-kanbrixpassword}@mariadb:3306/kanbrix
+      RUST_LOG: kanbrix_mariadb_bridge=info
+    ports:
+      - "127.0.0.1:5433:5433"
+
+  api:
+    depends_on:
+      mariadb-bridge:
+        condition: service_started
+    environment:
+      DB_BACKEND: mariadb
+      DATABASE_URL: mariadb://kanbrix:${MARIADB_PASSWORD:-kanbrixpassword}@mariadb:3306/kanbrix
+      MARIADB_BRIDGE_URL: postgres://kanbrix:kanbrix@mariadb-bridge:5433/kanbrix
+      SKIP_MIGRATIONS: "true"
+
+volumes:
+  mariadb_data:

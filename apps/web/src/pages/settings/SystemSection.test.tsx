@@ -31,12 +31,19 @@ describe("SystemSection", () => {
       realtime_subscribers: 3,
       database: {
         status: "connected",
+        backend: "postgresql",
         latency_ms: 4,
         pool_size: 8,
         idle_connections: 6,
       },
       cache: {
         status: "connected",
+        backend: "tiered",
+        memory_entries: 12,
+        file_entries: 3,
+        hits: 42,
+        misses: 5,
+        estimated_memory_bytes: 8192,
       },
     });
 
@@ -45,6 +52,7 @@ describe("SystemSection", () => {
     expect(await screen.findByText("All systems operational")).toBeInTheDocument();
     expect(screen.getByText("v1.3.0 · production · up 1d 1h")).toBeInTheDocument();
     expect(screen.getByText("4 ms · 8 conns (6 idle)")).toBeInTheDocument();
+    expect(screen.getByText("12 entries · 3 files · 42 hits / 5 misses")).toBeInTheDocument();
     expect(screen.getByText("3 active live board subscribers")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /refresh/i }));

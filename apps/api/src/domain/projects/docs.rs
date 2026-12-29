@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 use uuid::Uuid;
 
-#[derive(Debug, Serialize, FromRow)]
+#[derive(Debug, Serialize, Deserialize, FromRow)]
 pub struct DocPage {
     pub id: Uuid,
     pub project_id: Uuid,
@@ -292,6 +292,20 @@ pub async fn list(
 ) -> Result<Json<Vec<DocPage>>, AppError> {
     let mut conn = state.pool.acquire().await?;
     project_role(&mut conn, project_id, user.id).await?;
+    let stamp: (i64, Option<DateTime<Utc>>) =
+        sqlx::query_as("SELECT COUNT(*), MAX(updated_at) FROM project_docs WHERE project_id = $1")
+            .bind(project_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    let cache_key = format!(
+        "kanbrix:v1:docs:{}:{}:{}",
+        project_id,
+        stamp.0,
+        stamp.1.map(|ts| ts.timestamp_micros()).unwrap_or(0)
+    );
+    if let Some(cached) = state.cache.get::<Vec<DocPage>>(&cache_key).await {
+        return Ok(Json(cached));
+    }
     let docs = sqlx::query_as::<_, DocPage>(
         "SELECT d.id, d.project_id, d.parent_id, d.title, d.content, d.position,
                 d.share_enabled, d.share_token, d.share_access,
@@ -307,6 +321,7 @@ pub async fn list(
     .bind(project_id)
     .fetch_all(&mut *conn)
     .await?;
+    state.cache.put(&cache_key, &docs).await;
     Ok(Json(docs))
 }
 

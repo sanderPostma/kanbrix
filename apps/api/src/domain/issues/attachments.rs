@@ -1,3 +1,4 @@
+use crate::common::cache::Cache;
 use crate::common::storage::{self, StorageError};
 use crate::common::{
     auth::AuthenticatedUser, byte_range::ByteRange, error::AppError, state::AppState,
@@ -9,6 +10,7 @@ use axum::{
     response::Response,
     Json,
 };
+use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -239,47 +241,98 @@ pub async fn remove(
         .delete(&key)
         .await
         .map_err(storage_error)?;
+    let meta_key = format!("kanbrix:v1:attachment:meta:{issue}:{id}");
+    let blob_key = format!("kanbrix:v1:attachment:blob:{key}");
+    s.cache.del(&meta_key).await;
+    s.cache.del_bytes(&blob_key).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// Serve a stored file, or the part of it that the request asks for. Browsers need parts to
 /// seek in media, and to play MP4 files whose index is at the end.
 async fn file_response(
+    cache: &Cache,
     key: &str,
     method: &Method,
     request_headers: &HeaderMap,
 ) -> Result<Response, StorageError> {
-    let store = storage::from_env()?;
-    let total = store.size(key).await?;
-    // HTTP defines ranges for GET only.
-    let range = if method == Method::GET {
-        ByteRange::from_headers(request_headers, total)
+    let blob_key = format!("kanbrix:v1:attachment:blob:{key}");
+    let cached = cache.get_bytes(&blob_key).await;
+    let (status, content_range, length, body) = if let Some(cached) = cached {
+        let total = cached.len() as u64;
+        let range = if method == Method::GET {
+            ByteRange::from_headers(request_headers, total)
+        } else {
+            ByteRange::Full
+        };
+        match range {
+            ByteRange::Full if method == Method::HEAD => {
+                (StatusCode::OK, None, total, Body::empty())
+            }
+            ByteRange::Full => (StatusCode::OK, None, total, Body::from(cached)),
+            ByteRange::Partial(range) => {
+                let content_range = format!("bytes {}-{}/{total}", range.start, range.end - 1);
+                let length = range.end - range.start;
+                let slice = cached.slice(range.start as usize..range.end as usize);
+                (
+                    StatusCode::PARTIAL_CONTENT,
+                    Some(content_range),
+                    length,
+                    Body::from(slice),
+                )
+            }
+            ByteRange::Unsatisfiable => (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                Some(format!("bytes */{total}")),
+                0,
+                Body::empty(),
+            ),
+        }
     } else {
-        ByteRange::Full
-    };
-    let (status, content_range, length, body) = match range {
-        ByteRange::Full if method == Method::HEAD => (StatusCode::OK, None, total, Body::empty()),
-        ByteRange::Full => {
-            let body = Body::from_stream(store.get_stream(key).await?.stream);
-            (StatusCode::OK, None, total, body)
+        let store = storage::from_env()?;
+        let total = store.size(key).await?;
+        // HTTP defines ranges for GET only.
+        let range = if method == Method::GET {
+            ByteRange::from_headers(request_headers, total)
+        } else {
+            ByteRange::Full
+        };
+        match range {
+            ByteRange::Full if method == Method::HEAD => {
+                (StatusCode::OK, None, total, Body::empty())
+            }
+            ByteRange::Full if total <= cache.max_file_bytes() as u64 => {
+                let mut stream = store.get_stream(key).await?.stream;
+                let mut buf = Vec::with_capacity(total as usize);
+                while let Some(chunk) = stream.try_next().await? {
+                    buf.extend_from_slice(&chunk);
+                }
+                let data = bytes::Bytes::from(buf);
+                cache.put_bytes(&blob_key, data.clone()).await;
+                (StatusCode::OK, None, total, Body::from(data))
+            }
+            ByteRange::Full => {
+                let body = Body::from_stream(store.get_stream(key).await?.stream);
+                (StatusCode::OK, None, total, body)
+            }
+            ByteRange::Partial(range) => {
+                let content_range = format!("bytes {}-{}/{total}", range.start, range.end - 1);
+                let length = range.end - range.start;
+                let body = Body::from_stream(store.get_range_stream(key, range).await?.stream);
+                (
+                    StatusCode::PARTIAL_CONTENT,
+                    Some(content_range),
+                    length,
+                    body,
+                )
+            }
+            ByteRange::Unsatisfiable => (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                Some(format!("bytes */{total}")),
+                0,
+                Body::empty(),
+            ),
         }
-        ByteRange::Partial(range) => {
-            let content_range = format!("bytes {}-{}/{total}", range.start, range.end - 1);
-            let length = range.end - range.start;
-            let body = Body::from_stream(store.get_range_stream(key, range).await?.stream);
-            (
-                StatusCode::PARTIAL_CONTENT,
-                Some(content_range),
-                length,
-                body,
-            )
-        }
-        ByteRange::Unsatisfiable => (
-            StatusCode::RANGE_NOT_SATISFIABLE,
-            Some(format!("bytes */{total}")),
-            0,
-            Body::empty(),
-        ),
     };
 
     let mut response = Response::new(body);
@@ -318,17 +371,24 @@ pub async fn download(
     request_headers: HeaderMap,
 ) -> Result<Response, AppError> {
     access(&s, issue, u.id).await?;
-    let row: (String, Option<String>) = sqlx::query_as(
-        "SELECT filename, content_type FROM attachments WHERE id=$1 AND issue_id=$2",
-    )
-    .bind(id)
-    .bind(issue)
-    .fetch_optional(&s.pool)
-    .await?
-    .ok_or_else(|| AppError::NotFound("Attachment unavailable".into()))?;
+    let meta_key = format!("kanbrix:v1:attachment:meta:{issue}:{id}");
+    let row: (String, Option<String>) = if let Some(cached) = s.cache.get(&meta_key).await {
+        cached
+    } else {
+        let fetched: (String, Option<String>) = sqlx::query_as(
+            "SELECT filename, content_type FROM attachments WHERE id=$1 AND issue_id=$2",
+        )
+        .bind(id)
+        .bind(issue)
+        .fetch_optional(&s.pool)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Attachment unavailable".into()))?;
+        s.cache.put(&meta_key, &fetched).await;
+        fetched
+    };
     let (name, stored_type) = row;
     let content_type = guess_content_type(&name, stored_type.as_deref());
-    let mut response = file_response(&id.to_string(), &method, &request_headers)
+    let mut response = file_response(&s.cache, &id.to_string(), &method, &request_headers)
         .await
         .map_err(read_error)?;
     let encoded: String = name.bytes().map(|b| format!("%{b:02X}")).collect();
