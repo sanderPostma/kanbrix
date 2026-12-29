@@ -4,6 +4,8 @@ import { MemoryRouter } from "react-router-dom";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { IssueDetailModal } from "./IssueDetailModal";
 import { api } from "../../lib/api";
+import { developmentApi } from "../../lib/api/development";
+import { development, kanbrixRepository, pull } from "./developmentFixtures";
 import type { Issue, WorkspaceMember } from "../../types";
 
 let mockRole: "Owner" | "Admin" | "Member" | "Viewer" = "Member";
@@ -56,7 +58,18 @@ describe("issue detail editors", () => {
     vi.spyOn(api.workspaces, "members").mockResolvedValue([member]);
     vi.spyOn(api.projects.docs, "list").mockResolvedValue([]);
     vi.spyOn(api.comments, "list").mockResolvedValue([]);
+    vi.spyOn(developmentApi, "get").mockResolvedValue(development());
   });
+
+  it.each([["Member", true], ["Viewer", false]] as const)(
+    "lets a %s remove development entries: %s", async (role, may) => {
+      mockRole = role;
+      vi.spyOn(developmentApi, "get").mockResolvedValue(development({ pull_requests: [pull()] }));
+      renderIssue();
+      fireEvent.click(await screen.findByRole("button", { name: "Show all", hidden: true }));
+      const dialog = screen.getByRole("dialog", { name: "Development KBX-1" });
+      expect(within(dialog).queryByRole("button", { name: /^Not this issue/ }) !== null).toBe(may);
+    });
 
   it("posts a quick reply with a member mention without submitting the issue form", async () => {
     const update = vi.spyOn(api.issues, "update").mockResolvedValue(issue);
@@ -267,6 +280,74 @@ describe("issue detail editors", () => {
     expect(screen.getByRole("button", { name: "Copy issue link" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "More actions" })).toBeInTheDocument();
   });
+
+  async function openKanbrixLink() {
+    vi.spyOn(developmentApi, "get").mockResolvedValue(development({
+      pull_requests: [pull({ ...kanbrixRepository, url: null, title: "Kanbrix change" })],
+    }));
+    renderIssue();
+    fireEvent.click(await screen.findByRole("button", { name: "Show all", hidden: true }));
+    const dialog = within(screen.getByRole("dialog", { name: "Development KBX-1" }));
+    return () => dialog.getByRole("link", { name: "Kanbrix change" });
+  }
+
+  it("follows a Kanbrix link in the same tab without a draft", async () => {
+    const link = await openKanbrixLink();
+    expect(link()).not.toHaveAttribute("target");
+  });
+
+  it.each([
+    ["the issue is edited", () => { fireEvent.click(screen.getByRole("button", { name: "Edit issue", hidden: true })); }],
+    ["a description is written", () => {
+      fireEvent.click(screen.getByRole("button", { name: "Add a description…", hidden: true }));
+    }],
+    ["a save is running", () => {
+      vi.spyOn(api.issues, "update").mockReturnValue(new Promise(() => {}));
+      fireEvent.click(screen.getByRole("button", { name: "Edit issue", hidden: true }));
+      fireEvent.change(screen.getByLabelText("Title"), { target: { value: "New" } });
+      fireEvent.click(screen.getAllByRole("button", { name: "Save", hidden: true })[0]);
+    }],
+  ])("opens a Kanbrix link in a new tab while %s", async (_name, begin) => {
+    const link = await openKanbrixLink();
+    begin();
+    await waitFor(() => expect(link()).toHaveAttribute("target", "_blank"));
+    expect(link()).toHaveAttribute("rel", "noopener noreferrer");
+  });
+
+  it.each([
+    ["a media upload of a comment is running", async () => {
+      holdUploads();
+      fireEvent.click(screen.getByRole("button", { name: "Add a comment…", hidden: true }));
+      pasteScreenshot(await screen.findByRole("textbox", { name: "Write a comment", hidden: true },
+        { timeout: 10_000 }));
+    }],
+    ["a media upload of the description is running", async () => {
+      holdUploads();
+      fireEvent.click(screen.getByRole("button", { name: "Add a description…", hidden: true }));
+      pasteScreenshot(await screen.findByRole("textbox", { name: "Edit description", hidden: true },
+        { timeout: 10_000 }));
+      // The upload goes on in the full form, and nothing else is unsaved then.
+      await waitFor(() => expect(uploading()).toBeInTheDocument());
+    }],
+    ["a reason for a flag is written", async () => {
+      fireEvent.click(screen.getByRole("button", { name: "More actions", hidden: true }));
+      fireEvent.click(screen.getByRole("menuitem", { name: "Add flag", hidden: true }));
+      fireEvent.change(screen.getByLabelText("Flag reason (optional)"), { target: { value: "Waiting" } });
+    }],
+    ["something is written to the AI bot", async () => {
+      fireEvent.click(screen.getByRole("button", { name: "More actions", hidden: true }));
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Ask Helper", hidden: true }));
+      fireEvent.change(screen.getByLabelText("Ask Helper"), { target: { value: "Why?" } });
+    }],
+  ])("opens a Kanbrix link in a new tab while %s", async (_name, begin) => {
+    vi.spyOn(api.aiBot, "status").mockResolvedValue({
+      enabled: true, bot_name: "Helper", model: "model", auto_reply_mentions: false,
+    } as Awaited<ReturnType<typeof api.aiBot.status>>);
+    const link = await openKanbrixLink();
+    expect(link()).not.toHaveAttribute("target");
+    await begin();
+    await waitFor(() => expect(link()).toHaveAttribute("target", "_blank"));
+  }, 30_000);
 });
 
 const mediaUrl = "/api/v1/issues/issue/attachments/media?inline=true";
@@ -320,6 +401,7 @@ describe("issue detail saves while media is uploading", () => {
     vi.spyOn(api.workspaces, "members").mockResolvedValue([member]);
     vi.spyOn(api.projects.docs, "list").mockResolvedValue([]);
     vi.spyOn(api.comments, "list").mockResolvedValue([]);
+    vi.spyOn(developmentApi, "get").mockResolvedValue(development());
   });
 
   const spyUpdate = () => vi.spyOn(api.issues, "update").mockImplementation(async (_id, fields) => ({

@@ -49,6 +49,8 @@ interface IssueDetailModalProps {
   issue: Issue | null;
   linkedCommentId?: string;
   onConnectCodingTool?: () => void;
+  /** Closes the issue when one of its links leads to another page. */
+  onLeave?: () => void;
   statuses: IssueStatus[];
   onIssueUpdated: (issue: Issue) => void;
   onIssueDeleted: () => void;
@@ -60,6 +62,7 @@ export function IssueDetailModal({
   issue,
   linkedCommentId,
   onConnectCodingTool,
+  onLeave,
   statuses,
   onIssueUpdated,
   onIssueDeleted,
@@ -652,6 +655,13 @@ export function IssueDetailModal({
       setAiBotBusy(false);
     }
   };
+
+  // Following a link away from the issue would drop any of this.
+  const unsaved = Boolean(draft) || descriptionDraft !== null || editingCommentId !== null ||
+    newComment.replace(/<p>(\s|&nbsp;|<br[^>]*>)*<\/p>/g, "").trim() !== "" ||
+    isUpdating || isSubmittingComment || isSavingCommentEdit ||
+    descriptionUpload.pending || commentUpload.pending || commentEditUpload.pending ||
+    (flagPromptOpen && flagReasonDraft.trim() !== "") || aiBotPrompt.trim() !== "";
 
   const modal = (
     <Modal
@@ -1659,7 +1669,8 @@ export function IssueDetailModal({
                 Created {formatRelativeTime(issue.created_at)}
               </p>
               <div className="space-y-2 pt-2">
-                <IssueDevelopment issue={issue} canManageIntegrations={canManageIntegrations} onConnectCodingTool={onConnectCodingTool} />
+                <IssueDevelopment issue={issue} canManageIntegrations={canManageIntegrations} canEditIssues={canEditIssues}
+                  newTab={unsaved} onConnectCodingTool={onConnectCodingTool} onLeave={onLeave} />
                 <IssueTimeTools issueId={issue.id} canEdit={canEditIssues}>
                   {draft ? (
                     <Input label="Story points" type="number" min={0} max={2147483647} step={1}

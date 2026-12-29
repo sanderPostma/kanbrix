@@ -22,8 +22,8 @@ import {
   Terminal,
   Trash2,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
-import { Link } from "react-router-dom";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Link, useSearchParams } from "react-router-dom";
 import { ActionsTab } from "../components/ActionsTab";
 import { PullRequestsTab } from "../components/PullRequestsTab";
 import { ActivityHeatmap, aggregateDailyCounts } from "../components/ui/ActivityHeatmap";
@@ -68,7 +68,8 @@ function VisibilityBadge({ visibility }: { visibility: GitRepository["visibility
   );
 }
 
-export function CodePage() {
+/** `linkProblem` says why the address could not be followed; the page then opens as usual. */
+export function CodePage({ linkProblem }: { linkProblem?: string }) {
   const { currentProject, currentWorkspace } = useWorkspace();
   const { toast } = useToast();
   const client = useQueryClient();
@@ -88,13 +89,36 @@ export function CodePage() {
   });
   const repos = reposQuery.data ?? [];
 
-  const [selectedRepoId, setSelectedRepoId] = useState<string>("");
+  // The address names what to show when the page opens; it is not followed after that.
+  const [params] = useSearchParams();
+  const [linked] = useState(() => linkProblem
+    ? { repository: null, pull: null }
+    : { repository: params.get("repository"), pull: params.get("pull") });
+  const [linkedPull, setLinkedPull] = useState(linked.pull);
+
+  const [selectedRepoId, setSelectedRepoId] = useState<string>(linked.repository ?? "");
   const activeRepo = useMemo(
     () => repos.find((r) => r.id === selectedRepoId) ?? repos[0] ?? null,
     [repos, selectedRepoId],
   );
 
-  const [activeTab, setActiveTab] = useState<CodeTab>("files");
+  const [activeTab, setActiveTab] = useState<CodeTab>(linked.repository && linked.pull ? "pulls" : "files");
+  // Whether the linked repository is missing is decided once, by the first current list.
+  const linkChecked = useRef(linked.repository === null);
+  const [repositoryMissing, setRepositoryMissing] = useState(false);
+  const [problemDismissed, setProblemDismissed] = useState(false);
+  useEffect(() => {
+    if (linkChecked.current || !reposQuery.isSuccess || reposQuery.isFetching) return;
+    linkChecked.current = true;
+    if (reposQuery.data.some((r) => r.id === linked.repository)) return;
+    setRepositoryMissing(true);
+    setSelectedRepoId("");
+    setActiveTab("files");
+    setLinkedPull(null);
+  }, [reposQuery.isSuccess, reposQuery.isFetching, reposQuery.data, linked.repository]);
+  const problem = problemDismissed ? undefined : linkProblem ??
+    (repositoryMissing ? "That repository is unavailable or you don’t have access." : undefined);
+  const problemMessage = problem && <p role="alert" className="text-sm text-destructive">{problem}</p>;
   const [selectedRef, setSelectedRef] = useState<string>("");
   const [currentPath, setCurrentPath] = useState<string>("");
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
@@ -233,6 +257,8 @@ export function CodePage() {
       setNewBranch("main");
       setNewVisibility("workspace");
       setNewInitReadme(true);
+      linkChecked.current = true;
+      setProblemDismissed(true);
       await client.invalidateQueries({ queryKey: reposQueryKey });
       setSelectedRepoId(created.id);
       toast(`Repository "${created.name}" created`, "success");
@@ -310,6 +336,7 @@ export function CodePage() {
     return (
       <div className="mx-auto max-w-4xl py-12 text-center">
         <Code2 className="mx-auto mb-3 h-10 w-10 text-muted-foreground" aria-hidden="true" />
+        {problemMessage}
         <h1 className="text-lg font-semibold">Select a project to browse Git repositories</h1>
         <p className="mt-1 text-sm text-muted-foreground">
           Choose an active project in the sidebar or create one on the{" "}
@@ -354,6 +381,8 @@ export function CodePage() {
         )}
       </div>
 
+      {problemMessage}
+
       {reposQuery.isLoading ? (
         <ProjectSpinner size="md" message="Loading repositories…" />
       ) : repos.length === 0 ? (
@@ -384,7 +413,12 @@ export function CodePage() {
                 <SelectBox
                   aria-label="Active repository"
                   value={activeRepo.id}
-                  onChange={(e) => setSelectedRepoId(e.target.value)}
+                  onChange={(e) => {
+                    linkChecked.current = true;
+                    setSelectedRepoId(e.target.value);
+                    setProblemDismissed(true);
+                    setLinkedPull(null);
+                  }}
                   className="min-w-[200px] font-medium"
                 >
                   {repos.map((r) => (
@@ -939,7 +973,11 @@ git push -u origin ${activeRepo.default_branch}`}
 
           {/* PULL REQUESTS TAB */}
           {activeTab === "pulls" && (
-            <PullRequestsTab repo={activeRepo} branches={branches} canEdit={canEdit} />
+            <PullRequestsTab
+              key={activeRepo.id} repo={activeRepo} branches={branches} canEdit={canEdit}
+              initialPullId={activeRepo.id === linked.repository ? linkedPull ?? undefined : undefined}
+              onInitialPullOpened={() => setLinkedPull(null)}
+            />
           )}
 
           {/* ACTIONS CI/CD TAB */}

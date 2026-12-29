@@ -10,9 +10,10 @@ import {
   Sparkles,
   XCircle,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { type GitBranch, type GitRepository, gitApi } from "../lib/api/git";
+import { isUuid } from "../lib/issueLinks";
 import { cn } from "../lib/utils";
 import { Button } from "./ui/Button";
 import { Input } from "./ui/Input";
@@ -25,16 +26,25 @@ export function PullRequestsTab({
   repo,
   branches,
   canEdit,
+  initialPullId,
+  onInitialPullOpened,
 }: {
   repo: GitRepository;
   branches: GitBranch[];
   canEdit: boolean;
+  /** A pull request named in the page's address. */
+  initialPullId?: string;
+  onInitialPullOpened?: () => void;
 }) {
   const client = useQueryClient();
   const { toast } = useToast();
 
   const [stateFilter, setStateFilter] = useState<"open" | "merged" | "closed" | "all">("open");
-  const [selectedPrId, setSelectedPrId] = useState<string | null>(null);
+  const [linkedPullId] = useState(initialPullId);
+  const [selectedPrId, setSelectedPrId] = useState<string | null>(isUuid(linkedPullId) ? linkedPullId : null);
+  useEffect(() => {
+    if (initialPullId) onInitialPullOpened?.();
+  }, [initialPullId, onInitialPullOpened]);
   const [detailTab, setDetailTab] = useState<"conversation" | "diff">("conversation");
 
   // New PR modal
@@ -74,6 +84,10 @@ export function PullRequestsTab({
     enabled: Boolean(selectedPrId),
     queryFn: () => gitApi.getPullRequest(repo.id, selectedPrId!),
   });
+  // Without this the address of a pull request that cannot be read would load for ever.
+  const linkedPullMissing = linkedPullId !== undefined && (selectedPrId === null
+    ? !isUuid(linkedPullId)
+    : selectedPrId === linkedPullId && detailQuery.isError && !detailQuery.data);
 
   const diffQuery = useQuery({
     queryKey: ["repo-pull-diff", repo.id, selectedPrId],
@@ -204,7 +218,7 @@ export function PullRequestsTab({
     }
   }
 
-  if (selectedPrId) {
+  if (selectedPrId && !linkedPullMissing) {
     const detail = detailQuery.data;
     const pr = detail?.pull_request;
     return (
@@ -585,6 +599,11 @@ export function PullRequestsTab({
 
   return (
     <div className="space-y-4">
+      {linkedPullMissing && (
+        <p role="alert" className="text-sm text-destructive">
+          That pull request is unavailable or you don’t have access.
+        </p>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <fieldset
           aria-label="Filter pull requests by state"
