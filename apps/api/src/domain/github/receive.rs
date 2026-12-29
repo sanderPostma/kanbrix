@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
-use super::{connections::secret_context, signature};
+use super::{client::github_address, connections::secret_context, signature};
 use crate::common::{
     error::{AppError, ErrorDetails, ErrorResponse},
     security::client_ip,
@@ -433,15 +433,6 @@ fn storing_failed(error: sqlx::Error) -> AppError {
         AppError::BadRequest("The message holds a value that cannot be stored".into())
     } else {
         AppError::Internal(format!("Storing a GitHub message failed with code {code}"))
-    }
-}
-
-/// The address to keep for a repository: only one at GitHub, as people follow it from Kanbrix.
-fn github_address(url: &str) -> &str {
-    if url.starts_with("https://github.com/") {
-        url
-    } else {
-        ""
     }
 }
 

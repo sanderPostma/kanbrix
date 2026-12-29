@@ -1,3 +1,4 @@
+pub mod github;
 pub mod log;
 
 use axum::{
@@ -103,6 +104,8 @@ pub fn test_config() -> AppConfig {
         secrets_key: Some(
             SecretsKey::parse("dGVzdC1vbmx5LXNlY3JldHMta2V5LTMyLWJ5dGVzISE=").unwrap(),
         ),
+        // Nothing listens there: a test that reaches GitHub points this at the fake.
+        github_api: "http://127.0.0.1:1".into(),
     }
 }
 

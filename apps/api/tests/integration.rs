@@ -8,6 +8,8 @@ mod development_test;
 mod forge_pull_requests_test;
 #[path = "integration/github_apply_test.rs"]
 mod github_apply_test;
+#[path = "integration/github_client_test.rs"]
+mod github_client_test;
 #[path = "integration/github_connections_test.rs"]
 mod github_connections_test;
 #[path = "integration/github_receive_test.rs"]
