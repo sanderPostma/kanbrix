@@ -264,7 +264,7 @@ def check_sample_setup(browser):
         page.get_by_role("button", name="Load sample project").click()
         expect(page).to_have_url(re.compile(rf"^{re.escape(ORIGIN)}/kanban(?:\?.*)?$"))
         ticket = page.get_by_role("button", name=re.compile(r"\bDM[0-9A-F]+-1\b"))
-        expect(ticket.filter(has_text="Set up PostgreSQL connection pool and health checks")).to_be_visible()
+        expect(ticket.filter(has_text="Configure tiered in-memory HashMap + Redis cache and DB health checks")).to_be_visible()
     finally:
         sample.close()
 
