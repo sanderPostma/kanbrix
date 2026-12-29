@@ -916,7 +916,10 @@ mod tests {
         assert!(cache.total_bytes() <= 24);
         assert_eq!(cache.get("f3"), Some(Bytes::from_static(b"zzzzzzzzzzzz")));
 
-        assert_eq!(cache.remove("f3"), Some(Bytes::from_static(b"zzzzzzzzzzzz")));
+        assert_eq!(
+            cache.remove("f3"),
+            Some(Bytes::from_static(b"zzzzzzzzzzzz"))
+        );
     }
 
     #[test]
