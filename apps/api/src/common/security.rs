@@ -16,8 +16,10 @@ use std::{
 const RATE_LIMIT_SHARDS: usize = 64;
 const MAX_KEYS_PER_SHARD: usize = 1024;
 
+type RateLimitShard = Mutex<HashMap<String, VecDeque<Instant>>>;
+
 pub struct RateLimiter {
-    shards: Box<[Mutex<HashMap<String, VecDeque<Instant>>>]>,
+    shards: Box<[RateLimitShard]>,
 }
 
 impl Default for RateLimiter {
