@@ -2,6 +2,7 @@ pub mod actions;
 pub mod audit;
 pub mod auth;
 pub mod comments;
+pub mod development;
 pub mod federation;
 pub mod git;
 pub mod issues;
