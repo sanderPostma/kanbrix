@@ -23,9 +23,9 @@ pub async fn list_comments(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<CommentResponse>>, AppError> {
     // Verify membership
-    let has_access = sqlx::query!(
+    let has_access = sqlx::query_scalar::<_, i32>(
         r#"
-        SELECT 1 as ok
+        SELECT 1
         FROM issues i
         JOIN projects p ON i.project_id = p.id
         JOIN workspace_members wm ON p.workspace_id = wm.workspace_id
@@ -40,9 +40,9 @@ pub async fn list_comments(
               )
           )
         "#,
-        issue_id,
-        auth_user.id
     )
+    .bind(issue_id)
+    .bind(auth_user.id)
     .fetch_optional(&state.pool)
     .await
     .map_err(AppError::DatabaseError)?

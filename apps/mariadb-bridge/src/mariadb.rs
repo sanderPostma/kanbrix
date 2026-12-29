@@ -7,7 +7,10 @@ use crate::pg_wire::{
 };
 use crate::translator::TranslatedSql;
 use chrono::{Duration, NaiveDate};
-use sqlx::{Column, Executor, MySqlConnection, Row, TypeInfo, ValueRef};
+use sqlx::{
+    AssertSqlSafe, Column, Executor, MySqlConnection, Row, SqlSafeStr, Statement, TypeInfo,
+    ValueRef,
+};
 
 #[derive(Debug)]
 pub struct QueryResultSet {
@@ -283,8 +286,11 @@ pub async fn describe_columns(
         &translated.sql
     };
 
-    let described = Executor::describe(conn, sql).await.ok()?;
-    let cols: Vec<ColumnMeta> = described
+    let stmt = conn
+        .prepare(AssertSqlSafe(sql.clone()).into_sql_str())
+        .await
+        .ok()?;
+    let cols: Vec<ColumnMeta> = stmt
         .columns()
         .iter()
         .map(|col| ColumnMeta {
@@ -318,7 +324,7 @@ pub async fn execute_translated(
         }
 
         let update_res = bind_ordered(
-            sqlx::query(&plan.update_sql),
+            sqlx::query(AssertSqlSafe(plan.update_sql.clone())),
             &plan.update_param_order,
             params,
             param_formats,
@@ -334,7 +340,7 @@ pub async fn execute_translated(
         }
 
         let select_res = bind_ordered(
-            sqlx::query(&plan.select_sql),
+            sqlx::query(AssertSqlSafe(plan.select_sql.clone())),
             &plan.select_param_order,
             params,
             param_formats,
@@ -369,7 +375,7 @@ pub async fn execute_translated(
 
     if returns_rows {
         let rows = bind_ordered(
-            sqlx::query(&translated.sql),
+            sqlx::query(AssertSqlSafe(translated.sql.clone())),
             &translated.param_order,
             params,
             param_formats,
@@ -390,7 +396,7 @@ pub async fn execute_translated(
     }
 
     let done = bind_ordered(
-        sqlx::query(&translated.sql),
+        sqlx::query(AssertSqlSafe(translated.sql.clone())),
         &translated.param_order,
         params,
         param_formats,

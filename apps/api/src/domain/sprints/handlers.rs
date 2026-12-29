@@ -17,9 +17,9 @@ pub async fn list_project_sprints(
     Path(project_id): Path<Uuid>,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<SprintResponse>>, AppError> {
-    let has_access = sqlx::query!(
+    let has_access = sqlx::query_scalar::<_, i32>(
         r#"
-        SELECT 1 as ok
+        SELECT 1
         FROM projects p
         JOIN workspace_members wm ON p.workspace_id = wm.workspace_id
         WHERE p.id = $1
@@ -33,9 +33,9 @@ pub async fn list_project_sprints(
               )
           )
         "#,
-        project_id,
-        auth_user.id
     )
+    .bind(project_id)
+    .bind(auth_user.id)
     .fetch_optional(&state.pool)
     .await
     .map_err(AppError::DatabaseError)?
@@ -88,7 +88,7 @@ pub async fn create_sprint(
         .validate()
         .map_err(|e| AppError::ValidationError(e.to_string()))?;
 
-    let existing = sqlx::query!(
+    let (workspace_id, role, sprint_enabled): (Uuid, String, bool) = sqlx::query_as(
         r#"
         SELECT p.workspace_id, wm.role, p.sprint_enabled
         FROM projects p
@@ -104,27 +104,27 @@ pub async fn create_sprint(
               )
           )
         "#,
-        project_id,
-        auth_user.id
     )
+    .bind(project_id)
+    .bind(auth_user.id)
     .fetch_optional(&state.pool)
     .await
     .map_err(AppError::DatabaseError)?
     .ok_or_else(|| AppError::NotFound("Project not found or access denied".into()))?;
 
-    if !existing.sprint_enabled {
+    if !sprint_enabled {
         return Err(AppError::BadRequest(
             "Sprints are disabled for this project".into(),
         ));
     }
     crate::domain::workspaces::configuration::permit(
         &state.pool,
-        existing.workspace_id,
-        &existing.role,
+        workspace_id,
+        &role,
         "manage_sprints",
     )
     .await?;
-    if existing.role == "Viewer" {
+    if role == "Viewer" {
         return Err(AppError::Forbidden("Viewers cannot create sprints".into()));
     }
 
@@ -165,9 +165,9 @@ pub async fn start_sprint(
     Path(sprint_id): Path<Uuid>,
     State(state): State<AppState>,
 ) -> Result<StatusCode, AppError> {
-    let existing = sqlx::query!(
+    let (workspace_id, role, sprint_enabled): (Uuid, String, bool) = sqlx::query_as(
         r#"
-        SELECT p.workspace_id, wm.role,p.sprint_enabled
+        SELECT p.workspace_id, wm.role, p.sprint_enabled
         FROM sprints s
         JOIN projects p ON s.project_id = p.id
         JOIN workspace_members wm ON p.workspace_id = wm.workspace_id
@@ -182,9 +182,9 @@ pub async fn start_sprint(
               )
           )
         "#,
-        sprint_id,
-        auth_user.id
     )
+    .bind(sprint_id)
+    .bind(auth_user.id)
     .fetch_optional(&state.pool)
     .await
     .map_err(AppError::DatabaseError)?
@@ -192,16 +192,16 @@ pub async fn start_sprint(
 
     crate::domain::workspaces::configuration::permit(
         &state.pool,
-        existing.workspace_id,
-        &existing.role,
+        workspace_id,
+        &role,
         "manage_sprints",
     )
     .await?;
-    if existing.role == "Viewer" {
+    if role == "Viewer" {
         return Err(AppError::Forbidden("Viewers cannot start sprints".into()));
     }
 
-    if !existing.sprint_enabled {
+    if !sprint_enabled {
         return Err(AppError::BadRequest("Sprints disabled".into()));
     }
     let changed = sqlx::query!(
