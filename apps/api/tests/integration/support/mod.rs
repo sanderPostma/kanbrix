@@ -13,6 +13,20 @@ use uuid::Uuid;
 /// (through `ScratchStorage`), because the variable is process-wide.
 static ATTACHMENT_STORAGE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Unless the environment sets `GIT_REPOS_PATH`, points it at one scratch
+/// directory for the whole test process, so that tests do not write repositories
+/// into the checkout. The routers of this module call this before they can serve
+/// a request; a test that builds its own router and reaches git has to as well.
+fn use_scratch_git_repos() {
+    static SET: std::sync::Once = std::sync::Once::new();
+    SET.call_once(|| {
+        if std::env::var_os("GIT_REPOS_PATH").is_none() {
+            let root = std::env::temp_dir().join(format!("kanbrix-repos-{}", Uuid::new_v4()));
+            std::env::set_var("GIT_REPOS_PATH", root);
+        }
+    });
+}
+
 pub struct Fixture {
     pub user_id: Uuid,
     pub token: String,
@@ -46,6 +60,7 @@ pub fn test_router_with_backup_admin(pool: PgPool, backup_admin_user_id: Option<
 }
 
 pub fn test_router_with_config(pool: PgPool, config: AppConfig) -> Router {
+    use_scratch_git_repos();
     create_router(AppState::new(pool, config))
 }
 

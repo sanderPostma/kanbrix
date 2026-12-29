@@ -2,6 +2,8 @@
 mod attachments_test;
 #[path = "integration/auth_registration_test.rs"]
 mod auth_registration_test;
+#[path = "integration/forge_pull_requests_test.rs"]
+mod forge_pull_requests_test;
 #[path = "integration/key_history_test.rs"]
 mod key_history_test;
 #[path = "integration/mention_notifications_test.rs"]
