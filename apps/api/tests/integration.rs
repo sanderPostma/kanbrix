@@ -14,6 +14,8 @@ mod github_client_test;
 mod github_connections_test;
 #[path = "integration/github_receive_test.rs"]
 mod github_receive_test;
+#[path = "integration/github_snapshot_test.rs"]
+mod github_snapshot_test;
 #[path = "integration/key_history_test.rs"]
 mod key_history_test;
 #[path = "integration/mention_notifications_test.rs"]

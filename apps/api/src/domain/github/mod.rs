@@ -5,4 +5,5 @@ pub mod client;
 pub mod connections;
 pub mod receive;
 pub mod signature;
+pub mod store;
 pub mod worker;
