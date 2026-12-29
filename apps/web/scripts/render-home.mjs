@@ -125,6 +125,7 @@ try {
       const guideLinks = {
         "DEPLOYMENT.md": "../install/",
         "IMPORT-FROM-JIRA.md": "../import-from-jira/",
+        "GITHUB.md": "../github/",
         "COMPARE.md": "../compare/",
         "MCP.md": "../mcp/",
         "KEYCLOAK.md": "../keycloak-sso/",
@@ -154,6 +155,14 @@ try {
           title: "Import Jira, GitHub, Linear & Forgejo issues into Kanbrix",
           description:
             "Preview external tickets, map workflow statuses, and migrate projects to Kanbrix with zero lock-in.",
+          priority: "0.8",
+        },
+        {
+          path: "github",
+          file: "GITHUB.md",
+          title: "Link GitHub branches and pull requests to Kanbrix issues",
+          description:
+            "Connect a GitHub webhook and see the branches and pull requests of every Kanbrix issue.",
           priority: "0.8",
         },
         {
