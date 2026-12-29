@@ -359,6 +359,59 @@ pub async fn webhook(app: &Router, pool: &PgPool, owner: &Fixture, payload: Valu
     .await
 }
 
+/// Makes `branch` from `main` in a Kanbrix repository, one commit ahead with a file of
+/// its own, committed at `date` or now.
+pub fn push_branch(workspace: Uuid, repository: Uuid, branch: &str, date: Option<&str>) {
+    let repo = kanbrix_api::domain::git::engine::repo_disk_path(workspace, repository);
+    let blob = git(&repo, &["hash-object", "-w", "--stdin"], branch, None);
+    let tree = git(
+        &repo,
+        &["mktree"],
+        &format!("100644 blob {blob}\t{}.txt\n", Uuid::new_v4()),
+        None,
+    );
+    let commit = git(&repo, &["commit-tree", &tree, "-p", "main"], "Work\n", date);
+    git(
+        &repo,
+        &["update-ref", &format!("refs/heads/{branch}"), &commit],
+        "",
+        None,
+    );
+}
+
+/// Runs git on a bare repository and returns its trimmed output.
+fn git(repo: &std::path::Path, args: &[&str], input: &str, date: Option<&str>) -> String {
+    use std::io::Write;
+
+    let mut command = std::process::Command::new("git");
+    command
+        .arg("--git-dir")
+        .arg(repo)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Jane Doe")
+        .env("GIT_AUTHOR_EMAIL", "jane@example.test")
+        .env("GIT_COMMITTER_NAME", "Jane Doe")
+        .env("GIT_COMMITTER_EMAIL", "jane@example.test")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped());
+    if let Some(date) = date {
+        command
+            .env("GIT_AUTHOR_DATE", date)
+            .env("GIT_COMMITTER_DATE", date);
+    }
+    let mut child = command.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "git {args:?} failed");
+    String::from_utf8(output.stdout).unwrap().trim().to_string()
+}
+
 pub async fn add_session(pool: &PgPool, user_id: Uuid, token: &str) {
     sqlx::query("INSERT INTO sessions(user_id,token_hash,expires_at) VALUES($1,$2,$3)")
         .bind(user_id)

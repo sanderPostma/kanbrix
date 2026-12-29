@@ -14,7 +14,10 @@ use sqlx::{Acquire, PgConnection, PgPool, Postgres, QueryBuilder, Transaction};
 use uuid::Uuid;
 
 use super::apply::{apply, Delivery};
-use crate::common::error::AppError;
+use crate::{
+    common::error::AppError,
+    domain::development::{keys::IssueKey, notify},
+};
 
 /// The most messages of one round.
 const ROUND: usize = 200;
@@ -290,8 +293,9 @@ async fn try_apply(
 ) -> Result<Option<AppError>, AppError> {
     let mut savepoint = transaction.begin().await?;
     match apply(&mut savepoint, delivery).await {
-        Ok(_) => {
+        Ok(keys) => {
             savepoint.commit().await?;
+            tell(transaction, delivery.workspace, &keys).await?;
             Ok(None)
         }
         Err(error) => {
@@ -299,6 +303,27 @@ async fn try_apply(
             Ok(Some(error))
         }
     }
+}
+
+/// Tells the open windows about the issues of the keys when the transaction commits. A failure
+/// is logged and costs only that: it happens inside a savepoint, so the message stays applied.
+async fn tell(
+    transaction: &mut Transaction<'_, Postgres>,
+    workspace: Uuid,
+    keys: &[IssueKey],
+) -> Result<(), AppError> {
+    let mut savepoint = transaction.begin().await?;
+    match notify(&mut savepoint, workspace, keys).await {
+        Ok(()) => savepoint.commit().await?,
+        Err(error) => {
+            savepoint.rollback().await?;
+            tracing::warn!(
+                "Telling open windows about a GitHub message failed: {}",
+                describe(&error)
+            );
+        }
+    }
+    Ok(())
 }
 
 /// What is stored and logged about a failure. It names the kind of failure and never holds

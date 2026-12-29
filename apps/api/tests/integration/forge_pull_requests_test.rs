@@ -1,14 +1,15 @@
 //! How pull requests of Kanbrix's own repositories link to issues and close them.
 
-use super::support::{cleanup, fixture, json_request, test_pool, test_router, Fixture};
+use super::support::{
+    cleanup, fixture, json_request, push_branch, test_pool, test_router, Fixture,
+};
 use axum::{
     http::{Method, StatusCode},
     Router,
 };
-use kanbrix_api::domain::git::engine::{repo_disk_path, repos_root};
+use kanbrix_api::domain::git::engine::repos_root;
 use serde_json::{json, Value};
 use sqlx::PgPool;
-use std::{path::Path, process::Command};
 use uuid::Uuid;
 
 /// A project `KEY` with a repository and `Todo` issues `KEY-1` onwards.
@@ -51,19 +52,7 @@ impl Forge {
 
     /// Makes `branch` from `main`, one commit ahead with a file of its own.
     fn push_branch(&self, branch: &str) {
-        let repo = repo_disk_path(self.owner.workspace_id, self.repository);
-        let blob = git(&repo, &["hash-object", "-w", "--stdin"], branch);
-        let tree = git(
-            &repo,
-            &["mktree"],
-            &format!("100644 blob {blob}\t{}.txt\n", Uuid::new_v4()),
-        );
-        let commit = git(&repo, &["commit-tree", &tree, "-p", "main"], "Work\n");
-        git(
-            &repo,
-            &["update-ref", &format!("refs/heads/{branch}"), &commit],
-            "",
-        );
+        push_branch(self.owner.workspace_id, self.repository, branch, None);
     }
 
     /// Pushes `branch` and opens a pull request from it into `main`.
@@ -183,34 +172,6 @@ async fn create_issue(app: &Router, owner: &Fixture, project: Uuid, status: Uuid
     )
     .await;
     issue["id"].as_str().unwrap().parse().unwrap()
-}
-
-/// Runs git on the bare repository and returns its trimmed output.
-fn git(repo: &Path, args: &[&str], input: &str) -> String {
-    use std::io::Write;
-
-    let mut child = Command::new("git")
-        .arg("--git-dir")
-        .arg(repo)
-        .args(args)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_AUTHOR_NAME", "Jane Doe")
-        .env("GIT_AUTHOR_EMAIL", "jane@example.test")
-        .env("GIT_COMMITTER_NAME", "Jane Doe")
-        .env("GIT_COMMITTER_EMAIL", "jane@example.test")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(output.status.success(), "git {args:?} failed");
-    String::from_utf8(output.stdout).unwrap().trim().to_string()
 }
 
 #[tokio::test]

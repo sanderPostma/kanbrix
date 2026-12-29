@@ -10,8 +10,8 @@ use kanbrix_api::domain::{
 };
 use serde_json::{json, Value};
 use sqlx::{
-    postgres::{PgConnectOptions, PgPoolOptions},
-    PgPool,
+    postgres::{PgConnectOptions, PgListener, PgPoolOptions},
+    AssertSqlSafe, PgPool,
 };
 use uuid::Uuid;
 
@@ -1280,6 +1280,67 @@ async fn apply_returns_the_keys_that_were_or_are_named() {
     delivery.sequence = 1;
     assert_eq!(apply(&mut connection, &delivery).await.unwrap(), []);
     drop(connection);
+    hub.done().await;
+}
+
+#[tokio::test]
+async fn a_handled_message_tells_the_issues_it_names() {
+    let hub = hub().await;
+    let mut notifications = PgListener::connect_with(&hub.pool).await.unwrap();
+    notifications.listen("kanbrix_development").await.unwrap();
+    hub.deliver("pull_request", event("opened", pull("TST-1 Sign in", 1)))
+        .await;
+
+    // Other tests tell about their issues on the same channel.
+    let told = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let issue = hub.owner.issue_id.to_string();
+        while notifications.recv().await.unwrap().payload() != issue {}
+    })
+    .await;
+    assert!(told.is_ok(), "no notification arrived");
+    hub.done().await;
+}
+
+#[tokio::test]
+async fn a_failed_notification_does_not_undo_the_message() {
+    let hub = hub().await;
+    // A worker for which `pg_notify` fails.
+    let schema = format!("failing_{}", Uuid::new_v4().simple());
+    for statement in [
+        format!("CREATE SCHEMA {schema}"),
+        format!(
+            "CREATE FUNCTION {schema}.pg_notify(text, text) RETURNS void LANGUAGE plpgsql
+             AS $$ BEGIN RAISE EXCEPTION 'no notification'; END $$"
+        ),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&hub.pool)
+            .await
+            .unwrap();
+    }
+    let options: PgConnectOptions = std::env::var("DATABASE_URL").unwrap().parse().unwrap();
+    let path = format!("{schema},public,pg_catalog");
+    let failing = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(options.options([("search_path", path.as_str())]))
+        .await
+        .unwrap();
+    let delivery = hub
+        .send("pull_request", event("opened", pull("TST-1 Sign in", 1)))
+        .await;
+
+    let handled = handle_pending(&failing, Some(hub.owner.workspace_id)).await;
+    failing.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&hub.pool)
+        .await
+        .unwrap();
+
+    assert_eq!(handled.unwrap(), 1);
+    let row = hub.delivery(&delivery).await;
+    assert!(row.handled && !row.has_payload, "{row:?}");
+    assert_eq!((row.attempts, row.error), (0, None));
+    assert_eq!(hub.named().await, ["TST-1 title"]);
     hub.done().await;
 }
 

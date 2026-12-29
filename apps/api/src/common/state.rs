@@ -2,6 +2,10 @@ use crate::config::AppConfig;
 use sqlx::PgPool;
 use std::sync::Arc;
 use std::time::Instant;
+use tokio::sync::Semaphore;
+
+/// The most lists of branches that git makes at a time for the development of issues.
+pub const BRANCH_LISTINGS: usize = 8;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -11,6 +15,9 @@ pub struct AppState {
     pub pool: PgPool,
     pub config: Arc<AppConfig>,
     pub rate_limiter: Arc<super::security::RateLimiter>,
+    /// Places for listing the branches of a repository while an issue is read, for the whole
+    /// server.
+    pub branch_listings: Arc<Semaphore>,
     pub started_at: Instant,
 }
 
@@ -23,6 +30,7 @@ impl AppState {
             pool,
             config: Arc::new(config),
             rate_limiter: Arc::new(super::security::RateLimiter::default()),
+            branch_listings: Arc::new(Semaphore::new(BRANCH_LISTINGS)),
             started_at: Instant::now(),
         }
     }
