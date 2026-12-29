@@ -68,7 +68,7 @@ where
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
             Err(e) => return Err(e),
         };
-        if len < 8 || len > 10_000 {
+        if !(8..=10_000).contains(&len) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "invalid startup packet length",
