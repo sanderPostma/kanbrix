@@ -14,7 +14,7 @@ import { version as featuredVersion } from "../../package.json";
 import { ReleaseWorkflow } from "./ReleaseWorkflow";
 import "./landing.css";
 
-const stableVersion = "1.3.0";
+const stableVersion = "1.4.0";
 const dockerQuickstart = `git clone https://github.com/toozuuu/kanbrix.git\ncd kanbrix\ndocker compose -f docker-compose.yml -f docker-compose.prebuilt.yml up -d --no-build --pull always --wait`;
 
 export const LANDING_DESCRIPTION =
@@ -73,10 +73,10 @@ const HARDWARE_TIERS = [
     users: "1–15 users",
     recommended: false,
     cpu: "1 vCPU (amd64 or arm64)",
-    ram: "1 GB RAM (prebuilt images)",
+    ram: "1 GB RAM (or 512 MB bare-metal)",
     storage: "10 GB SSD",
     summary:
-      "Runs the Rust API, React/Nginx UI, PostgreSQL, and Redis on a $4–$6/mo VPS or Raspberry Pi 4/5 (~350–500 MB idle RAM).",
+      "Runs the Rust API (with native in-memory cache), React or zero-npm WASM UI, and PostgreSQL (or MariaDB bridge) on a $4–$6/mo VPS or Raspberry Pi 4/5.",
   },
   {
     tier: "Team / Production",
@@ -114,7 +114,7 @@ export const LANDING_FAQS = [
   {
     question: "How does Kanbrix compare to Jira Cloud, Linear, Plane, and Forgejo?",
     answer:
-      "Unlike Jira Cloud or Linear, Kanbrix runs on your own hardware in a single Rust binary + PostgreSQL with no per-seat billing. In v1.3.0, Kanbrix combines full Jira-style project management (multi-board Kanban/Scrum, Docs, SLA countdowns, Public Roadmaps) with a complete self-hosted forge: native Git hosting, Pull Requests with AI code review, self-hosted CI/CD Actions, an OCI/npm/Cargo package registry, ForgeFed federation, Keycloak SSO, SCIM 2.0, and an OAuth 2.1 MCP server.",
+      "Unlike Jira Cloud or Linear, Kanbrix runs on your own hardware in a single Rust binary + PostgreSQL (or MariaDB via bridge) with no per-seat billing. In v1.4.0, Kanbrix combines full Jira-style project management (multi-board Kanban/Scrum, Docs, SLA countdowns, Public Roadmaps) with a complete self-hosted forge: native Git hosting, Pull Requests with AI code review, self-hosted CI/CD Actions, an OCI/npm/Cargo package registry, ForgeFed federation, Keycloak SSO, SCIM 2.0, an OAuth 2.1 MCP server, a tiered native Rust in-memory + Redis cache, and an optional zero-npm Rust WebAssembly frontend.",
   },
   {
     question: "Can external users view, comment on, or edit shared docs without an account?",
@@ -139,15 +139,15 @@ export const LANDING_FAQS = [
   {
     question: "Can I try every feature without manually setting up data?",
     answer:
-      "Yes. After signing in, click Load sample project to automatically seed a full showcase project with 10 enriched issues, 3 sprints, boards, SLA policies, public roadmap, Mermaid docs, milestones, releases with a binary asset, a live Git repo with branches and PR #1, CI runs, and OCI/npm/generic packages.",
+      "Yes. After signing in, click Load sample project to automatically seed a full v1.4.0 showcase project with 10 enriched issues, 3 sprints, boards, SLA policies, public roadmap, Mermaid docs, milestones, v1.3.0/v1.4.0 releases with a binary asset, a live Git repo with branches, v1.4.0 tag, and PR #1, CI runs, and OCI/npm/generic packages.",
   },
 ];
 
 const ARCHITECTURE_SPECS = [
-  { label: "Backend", value: "Rust + Axum single binary (~40 MB RAM)" },
-  { label: "Storage", value: "PostgreSQL, Redis, Local or S3 + /app/repos" },
-  { label: "Architectures", value: "linux/amd64 & linux/arm64 (GHCR / Helm)" },
-  { label: "Minimum VPS", value: "1 vCPU · 1 GB RAM · 10 GB SSD" },
+  { label: "Backend & Cache", value: "Rust + Axum (~40 MB RAM) · L1 HashMap + optional L2 Redis" },
+  { label: "Databases", value: "PostgreSQL (native) or MariaDB 10.11+ (via bridge)" },
+  { label: "Frontends", value: "React + Vite UI or zero-npm pure Rust WebAssembly UI" },
+  { label: "Deployment", value: "Bare-metal (Arch/Debian), Docker Compose, or Helm" },
 ];
 
 const useBoardLayoutEffect = typeof window === "undefined" ? useEffect : useLayoutEffect;

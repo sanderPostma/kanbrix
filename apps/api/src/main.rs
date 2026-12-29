@@ -90,6 +90,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::spawn(domain::system::backup::run(pool.clone(), pool_url.clone()));
     let state = AppState::new(pool, config.clone());
     tracing::info!("Cache backend active: {}", state.cache.backend_name());
+    {
+        let cache = state.cache.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let _ = cache.purge_expired();
+            }
+        });
+    }
     if db_backend == DatabaseBackend::Postgres {
         tokio::spawn(kanbrix_api::common::live::listen(
             state.pool.clone(),

@@ -233,7 +233,12 @@ function translateStatement(rawStmt) {
       /ALTER\s+COLUMN\s+([a-zA-Z0-9_]+)\s+TYPE\s+([^,;]+)/gi,
       "MODIFY COLUMN $1 $2",
     );
-    // Convert ALTER COLUMN <col> SET DEFAULT ... / DROP NOT NULL / SET NOT NULL
+    // Convert ALTER COLUMN <col> DROP/SET DEFAULT -> MariaDB ALTER <col> DROP/SET DEFAULT
+    translated = translated.replace(
+      /ALTER\s+COLUMN\s+([a-zA-Z0-9_]+)\s+(DROP\s+DEFAULT|SET\s+DEFAULT\s+[^,;]+)/gi,
+      "ALTER $1 $2",
+    );
+    // Skip ALTER COLUMN <col> DROP NOT NULL / SET NOT NULL (no direct MariaDB equivalent without full column type)
     if (/ALTER\s+COLUMN\s+[a-zA-Z0-9_]+\s+(?:DROP\s+NOT\s+NULL|SET\s+NOT\s+NULL)/i.test(translated)) {
       return null;
     }

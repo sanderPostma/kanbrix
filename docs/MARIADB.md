@@ -1,6 +1,6 @@
 # MariaDB Compatibility Bridge & Connector
 
-Kanbrix uses PostgreSQL natively for its 53 migrations and 745 SQLx queries. For administrators whose infrastructure and backup toolchains are standardized on **MariaDB 10.11+ / 11.x**, Kanbrix provides:
+Kanbrix uses PostgreSQL natively for its 55 migrations and 745 SQLx queries. For administrators whose infrastructure and backup toolchains are standardized on **MariaDB 10.11+ / 11.x**, Kanbrix provides:
 
 1. **Complete MariaDB Schema** ([`deploy/mariadb/schema.sql`](../deploy/mariadb/schema.sql)) — all **79 tables**, InnoDB indexes, foreign keys, the native MariaDB `workflow_category_bucket()` stored function (using `JSON_TABLE`), and a pre-seeded `_sqlx_migrations` table, auto-generated from `apps/api/migrations/*.sql` via [`scripts/generate-mariadb-schema.mjs`](../scripts/generate-mariadb-schema.mjs).
 2. **Native Rust MariaDB Compatibility Bridge** ([`apps/mariadb-bridge/`](../apps/mariadb-bridge/)) — speaks PostgreSQL v3 wire protocol on loopback (`127.0.0.1:5433`), translates PostgreSQL SQL dialect (`$N` positional parameters with reordering, `ILIKE`, `::type` casts, `ON CONFLICT DO NOTHING` / `DO UPDATE`, `NOW()`, `FOR KEY SHARE`, `pg_timezone_names`, and transactional `UPDATE ... RETURNING`) to MariaDB SQL, and executes queries over a pooled `sqlx::MySqlPool`.

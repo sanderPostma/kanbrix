@@ -230,6 +230,9 @@ fn plan_update_returning(sql: &str, param_order: &[usize]) -> Option<UpdateRetur
 
     let params_before_where = count_qmarks(&before_ret[..where_pos]);
     let params_in_where = count_qmarks(where_clause);
+    if params_before_where + params_in_where > param_order.len() {
+        return None;
+    }
 
     let update_param_order = param_order[..params_before_where + params_in_where].to_vec();
     let select_param_order =
@@ -365,6 +368,11 @@ fn rewrite_on_conflict(input: &str) -> String {
         if let Some(do_update_rel) = tail_upper.find("DO UPDATE SET") {
             let before = input[..pos].trim_end();
             let after_set = &input[pos + do_update_rel + "DO UPDATE SET".len()..];
+            if let Some(ret_pos) = find_word_ci(after_set, "RETURNING") {
+                let set_part = rewrite_excluded_refs(after_set[..ret_pos].trim_end());
+                let ret_part = &after_set[ret_pos..];
+                return format!("{before} ON DUPLICATE KEY UPDATE{set_part} {ret_part}");
+            }
             let rewritten = rewrite_excluded_refs(after_set);
             return format!("{before} ON DUPLICATE KEY UPDATE{rewritten}");
         }

@@ -623,22 +623,32 @@ pub async fn merge_pull_request(
     .await
     .map_err(AppError::DatabaseError)?;
 
+    let mut cached_approvals: Option<i64> = None;
+    let mut cached_failed_or_pending: Option<i64> = None;
+
     for rule in rules {
         if !engine::branch_matches_pattern(&pr.target_branch, &rule.branch_pattern) {
             continue;
         }
         if rule.required_approvals > 0 {
-            let approvals: i64 = sqlx::query_scalar(
-                r#"
-                SELECT COUNT(DISTINCT reviewer_id)
-                FROM pull_request_reviews
-                WHERE pull_request_id = $1 AND state = 'approved'
-                "#,
-            )
-            .bind(pr_id)
-            .fetch_one(&state.pool)
-            .await
-            .map_err(AppError::DatabaseError)?;
+            let approvals = match cached_approvals {
+                Some(count) => count,
+                None => {
+                    let count: i64 = sqlx::query_scalar(
+                        r#"
+                        SELECT COUNT(DISTINCT reviewer_id)
+                        FROM pull_request_reviews
+                        WHERE pull_request_id = $1 AND state = 'approved'
+                        "#,
+                    )
+                    .bind(pr_id)
+                    .fetch_one(&state.pool)
+                    .await
+                    .map_err(AppError::DatabaseError)?;
+                    cached_approvals = Some(count);
+                    count
+                }
+            };
             if approvals < i64::from(rule.required_approvals) {
                 return Err(AppError::Conflict(format!(
                     "Branch '{}' requires {} approving review(s) (currently {})",
@@ -647,18 +657,25 @@ pub async fn merge_pull_request(
             }
         }
         if rule.require_status_checks && !pr.head_sha.is_empty() {
-            let failed_or_pending: i64 = sqlx::query_scalar(
-                r#"
-                SELECT COUNT(*)
-                FROM ci_commit_statuses
-                WHERE repository_id = $1 AND commit_sha = $2 AND state <> 'success'
-                "#,
-            )
-            .bind(repo_id)
-            .bind(&pr.head_sha)
-            .fetch_one(&state.pool)
-            .await
-            .map_err(AppError::DatabaseError)?;
+            let failed_or_pending = match cached_failed_or_pending {
+                Some(count) => count,
+                None => {
+                    let count: i64 = sqlx::query_scalar(
+                        r#"
+                        SELECT COUNT(*)
+                        FROM ci_commit_statuses
+                        WHERE repository_id = $1 AND commit_sha = $2 AND state <> 'success'
+                        "#,
+                    )
+                    .bind(repo_id)
+                    .bind(&pr.head_sha)
+                    .fetch_one(&state.pool)
+                    .await
+                    .map_err(AppError::DatabaseError)?;
+                    cached_failed_or_pending = Some(count);
+                    count
+                }
+            };
             if failed_or_pending > 0 {
                 return Err(AppError::Conflict(
                     "All required CI status checks must succeed before merging".into(),

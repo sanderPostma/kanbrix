@@ -15,6 +15,7 @@ RUN --mount=type=bind,source=deploy/upgrade-alpine-openssl.sh,target=/tmp/upgrad
 
 COPY deploy/nginx.conf /etc/nginx/conf.d/default.conf
 COPY apps/web-wasm/static/ /usr/share/nginx/html/
+COPY apps/web-wasm/static/index.html /usr/share/nginx/html/app.html
 COPY --from=builder /app/apps/web-wasm/target/wasm32-unknown-unknown/release/kanbrix_web_wasm.wasm /usr/share/nginx/html/kanbrix_web_wasm.wasm
 
 USER 101

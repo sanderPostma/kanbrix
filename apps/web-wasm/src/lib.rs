@@ -2,6 +2,8 @@
 //!
 //! Exports a compact linear-memory FFI (`kbx_*`) consumed by `static/wasm-host.js`.
 
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
 pub mod html;
 pub mod json;
 pub mod state;
@@ -413,6 +415,10 @@ pub fn handle_http_response(
     status: u16,
     body: &str,
 ) -> String {
+    if state.is_stale_response(req_id) {
+        return serialize_frame(state);
+    }
+    let req_kind = req_id.split_once('#').map_or(req_id, |(kind, _)| kind);
     let parsed = if body.trim().is_empty() {
         Ok(JsonValue::Null)
     } else {
@@ -422,7 +428,7 @@ pub fn handle_http_response(
     if status == 401 {
         state.user = None;
         state.view = View::Login;
-        if req_id != "auth_me" {
+        if req_kind != "auth_me" {
             state.error = Some("Please sign in to continue.".into());
         }
         return serialize_frame(state);
@@ -441,7 +447,7 @@ pub fn handle_http_response(
 
     let val = parsed.unwrap_or(JsonValue::Null);
 
-    match req_id {
+    match req_kind {
         "auth_me" | "login" | "register" => {
             state.user = AppState::parse_user(&val);
             state.inputs.remove("auth_password");
@@ -483,7 +489,12 @@ pub fn handle_http_response(
                 if let Some(first) = state.projects.first() {
                     let pid = first.id.clone();
                     state.view = View::Board;
-                    state.queue_request("get_project", "GET", format!("/api/v1/projects/{pid}"), None);
+                    state.queue_request(
+                        "get_project",
+                        "GET",
+                        format!("/api/v1/projects/{pid}"),
+                        None,
+                    );
                     state.queue_request(
                         "list_issues",
                         "GET",
@@ -520,10 +531,10 @@ pub fn handle_http_response(
             state.issues = AppState::parse_issues(&val);
         }
         "create_issue" | "move_issue" | "update_issue" => {
-            if req_id == "create_issue" {
+            if req_kind == "create_issue" {
                 state.inputs.remove("new_issue_title");
                 state.notice = Some("Issue created.".into());
-            } else if req_id == "update_issue" {
+            } else if req_kind == "update_issue" {
                 state.notice = Some("Issue updated.".into());
             }
             if let Some(proj) = state.active_project.as_ref().map(|p| p.id.clone()) {
@@ -711,8 +722,12 @@ mod tests {
         assert_eq!(boot.get_array("requests").unwrap().len(), 1);
 
         // Unauthorized -> Login view
-        let login_frame = parse_json(&handle_http_response(&mut state, "auth_me", 401, "")).unwrap();
-        assert!(login_frame.get_str("html").unwrap().contains("Sign in to Kanbrix"));
+        let login_frame =
+            parse_json(&handle_http_response(&mut state, "auth_me", 401, "")).unwrap();
+        assert!(login_frame
+            .get_str("html")
+            .unwrap()
+            .contains("Sign in to Kanbrix"));
 
         // Authenticate -> loads workspaces -> projects -> board
         let authed = handle_http_response(
@@ -721,7 +736,14 @@ mod tests {
             200,
             r#"{"user":{"id":"u1","name":"Ada","email":"ada@example.com"}}"#,
         );
-        assert!(parse_json(&authed).unwrap().get_array("requests").unwrap().len() == 1);
+        assert_eq!(
+            parse_json(&authed)
+                .unwrap()
+                .get_array("requests")
+                .unwrap()
+                .len(),
+            1
+        );
 
         let _ = handle_http_response(
             &mut state,
@@ -765,12 +787,47 @@ mod tests {
             &mut state,
             "system_status",
             200,
-            r#"{"status":"operational","api_version":"1.3.0","environment":"production","uptime_seconds":3600,"storage_backend":"local","realtime_subscribers":2,"database":{"status":"connected","backend":"mariadb-bridge","latency_ms":2,"pool_size":5,"idle_connections":4},"cache":{"status":"connected","backend":"memory","memory_entries":24,"file_entries":3,"hits":99,"misses":4,"estimated_memory_bytes":4096}}"#,
+            r#"{"status":"operational","api_version":"1.4.0","environment":"production","uptime_seconds":3600,"storage_backend":"local","realtime_subscribers":2,"database":{"status":"connected","backend":"mariadb-bridge","latency_ms":2,"pool_size":5,"idle_connections":4},"cache":{"status":"connected","backend":"memory","memory_entries":24,"file_entries":3,"hits":99,"misses":4,"estimated_memory_bytes":4096}}"#,
         ))
         .unwrap();
         let sys_html = sys_frame.get_str("html").unwrap();
         assert!(sys_html.contains("MariaDB (Compatibility Bridge)"));
         assert!(sys_html.contains("Cache (memory)"));
         assert!(sys_html.contains("99 hits / 4 misses"));
+    }
+
+    #[test]
+    fn stale_async_responses_are_ignored() {
+        let mut state = AppState::new();
+        let first_frame =
+            parse_json(&handle_action(&mut state, "select_project", "p1", "")).unwrap();
+        let first_issues_id = first_frame.get_array("requests").unwrap()[1]
+            .get_str("id")
+            .unwrap()
+            .to_string();
+
+        let second_frame =
+            parse_json(&handle_action(&mut state, "select_project", "p2", "")).unwrap();
+        let second_issues_id = second_frame.get_array("requests").unwrap()[1]
+            .get_str("id")
+            .unwrap()
+            .to_string();
+
+        // Newer project response arrives first.
+        let _ = handle_http_response(
+            &mut state,
+            &second_issues_id,
+            200,
+            r#"[{"id":"i2","project_id":"p2","identifier":"P2-1","title":"Newer issue","priority":"High","issue_type":"Task","status_id":"s1"}]"#,
+        );
+        // Slower older project response arrives afterwards and must be dropped.
+        let _ = handle_http_response(
+            &mut state,
+            &first_issues_id,
+            200,
+            r#"[{"id":"i1","project_id":"p1","identifier":"P1-1","title":"Stale issue","priority":"Low","issue_type":"Task","status_id":"s1"}]"#,
+        );
+        assert_eq!(state.issues.len(), 1);
+        assert_eq!(state.issues[0].identifier, "P2-1");
     }
 }

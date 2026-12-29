@@ -20,7 +20,7 @@ jobs:
     env:
       DATABASE_URL: postgres://postgres:postgrespassword@localhost:5432/kanbrix_test
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Start patched PostgreSQL
         run: |
@@ -76,10 +76,10 @@ jobs:
     name: Frontend Lint & Build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: 24
           cache: 'npm'
@@ -107,8 +107,8 @@ jobs:
     env:
       COMPOSE_PROJECT_NAME: kanbrix
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
           cache: npm
@@ -196,8 +196,8 @@ jobs:
       run:
         working-directory: apps/mcp
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
           cache: npm
@@ -205,12 +205,46 @@ jobs:
       - run: npm ci
       - run: npm test
 
+  compat-and-wasm:
+    name: MariaDB Bridge & Zero-npm WASM Frontend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: Verify MariaDB schema parity & WASM shell contract
+        run: |
+          node scripts/generate-mariadb-schema.mjs --check
+          node scripts/test-mariadb-schema.mjs
+          node apps/web-wasm/tests/verify-wasm-shell.mjs
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.94.0
+          components: clippy, rustfmt
+
+      - name: Check & test zero-npm WASM frontend (apps/web-wasm)
+        working-directory: apps/web-wasm
+        run: |
+          cargo clippy -- -D warnings
+          cargo test
+
+      - name: Check & test MariaDB wire bridge (apps/mariadb-bridge)
+        working-directory: apps/mariadb-bridge
+        run: |
+          cargo clippy -- -D warnings
+          cargo test
+
   dependencies:
     name: Dependency advisories
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
       - working-directory: apps/web

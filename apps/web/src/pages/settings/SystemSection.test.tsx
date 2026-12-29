@@ -25,7 +25,7 @@ describe("SystemSection", () => {
       status: "operational",
       checked_at: "2026-12-08T20:00:00Z",
       uptime_seconds: 90060,
-      api_version: "1.3.0",
+      api_version: "1.4.0",
       environment: "production",
       storage_backend: "s3",
       realtime_subscribers: 3,
@@ -50,7 +50,7 @@ describe("SystemSection", () => {
     renderSection();
 
     expect(await screen.findByText("All systems operational")).toBeInTheDocument();
-    expect(screen.getByText("v1.3.0 · production · up 1d 1h")).toBeInTheDocument();
+    expect(screen.getByText("v1.4.0 · production · up 1d 1h")).toBeInTheDocument();
     expect(screen.getByText("4 ms · 8 conns (6 idle)")).toBeInTheDocument();
     expect(screen.getByText("12 entries · 3 files · 42 hits / 5 misses")).toBeInTheDocument();
     expect(screen.getByText("3 active live board subscribers")).toBeInTheDocument();

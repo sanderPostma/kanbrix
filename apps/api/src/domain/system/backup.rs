@@ -742,7 +742,7 @@ async fn build_backup_archive(
     tokio::fs::create_dir_all(&root)
         .await
         .map_err(|e| AppError::Internal(format!("Backup directory unavailable: {e}")))?;
-    if work.exists() {
+    if tokio::fs::try_exists(&work).await.unwrap_or(false) {
         tokio::fs::remove_dir_all(&work)
             .await
             .map_err(|e| AppError::Internal(format!("Could not reset backup workspace: {e}")))?;
@@ -785,7 +785,7 @@ async fn build_backup_archive(
     }
 
     let uploads = uploads_root();
-    let uploads_source = if uploads.exists() {
+    let uploads_source = if tokio::fs::try_exists(&uploads).await.unwrap_or(false) {
         uploads
     } else {
         let empty = work.join("empty-uploads");
@@ -817,7 +817,9 @@ async fn build_backup_archive(
         "format": "kanbrix-instance-v1",
         "contains": ["database.dump", "uploads.tar.gz"],
     });
-    tokio::fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap())
+    let meta_bytes = serde_json::to_vec_pretty(&meta)
+        .map_err(|e| AppError::Internal(format!("Could not serialize backup metadata: {e}")))?;
+    tokio::fs::write(&meta_path, meta_bytes)
         .await
         .map_err(|e| AppError::Internal(format!("Could not write backup metadata: {e}")))?;
 

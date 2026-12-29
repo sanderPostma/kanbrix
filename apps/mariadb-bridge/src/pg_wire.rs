@@ -6,10 +6,13 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const PG_OID_BOOL: i32 = 16;
 pub const PG_OID_BYTEA: i32 = 17;
 pub const PG_OID_INT8: i32 = 20;
+pub const PG_OID_INT2: i32 = 21;
 pub const PG_OID_INT4: i32 = 23;
 pub const PG_OID_TEXT: i32 = 25;
+pub const PG_OID_FLOAT4: i32 = 700;
 pub const PG_OID_FLOAT8: i32 = 701;
 pub const PG_OID_DATE: i32 = 1082;
+pub const PG_OID_TIMESTAMP: i32 = 1114;
 pub const PG_OID_TIMESTAMPTZ: i32 = 1184;
 pub const PG_OID_UUID: i32 = 2950;
 pub const PG_OID_JSONB: i32 = 3802;
@@ -31,6 +34,7 @@ pub enum FrontendMessage {
     Bind {
         portal: String,
         statement: String,
+        param_formats: Vec<i16>,
         params: Vec<Option<Vec<u8>>>,
     },
     Describe {
@@ -158,9 +162,10 @@ where
             } else {
                 0
             };
+            let mut param_formats = Vec::with_capacity(fmt_count);
             for _ in 0..fmt_count {
                 if buf.remaining() >= 2 {
-                    let _ = buf.get_i16();
+                    param_formats.push(buf.get_i16());
                 }
             }
             let param_count = if buf.remaining() >= 2 {
@@ -183,9 +188,16 @@ where
                     params.push(Some(data));
                 }
             }
+            // Skip optional result-column format codes (responses use text format 0).
+            if buf.remaining() >= 2 {
+                let res_fmt_count = buf.get_i16().max(0) as usize;
+                let skip = (res_fmt_count.saturating_mul(2)).min(buf.remaining());
+                buf.advance(skip);
+            }
             FrontendMessage::Bind {
                 portal,
                 statement,
+                param_formats,
                 params,
             }
         }

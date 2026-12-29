@@ -179,6 +179,10 @@ pub fn create_router(state: AppState) -> Router {
         .merge(packages::oci_v2_routes())
         .merge(federation::well_known_routes())
         .nest("/ap", federation::activitypub_routes())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::common::security::rate_limit_protocol,
+        ))
         .layer(middleware::from_fn(security_headers))
         .layer(TraceLayer::new_for_http());
 
@@ -201,13 +205,26 @@ pub fn create_router(state: AppState) -> Router {
 
     if let Some(static_dir) = frontend_static_dir {
         let index_path = std::path::PathBuf::from(&static_dir).join("index.html");
-        router.fallback_service(
-            tower_http::services::ServeDir::new(static_dir)
-                .fallback(tower_http::services::ServeFile::new(index_path)),
-        )
+        let static_router = Router::new()
+            .fallback_service(
+                tower_http::services::ServeDir::new(static_dir)
+                    .fallback(tower_http::services::ServeFile::new(index_path)),
+            )
+            .layer(middleware::from_fn(reject_unknown_api_paths))
+            .layer(middleware::from_fn(security_headers));
+        router.fallback_service(static_router)
     } else {
         router
     }
+}
+
+async fn reject_unknown_api_paths(request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    if path == "/api" || path.starts_with("/api/") {
+        return crate::common::error::AppError::NotFound("API endpoint not found".into())
+            .into_response();
+    }
+    next.run(request).await
 }
 
 async fn security_headers(request: Request, next: Next) -> Response {

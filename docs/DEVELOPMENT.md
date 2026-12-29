@@ -76,7 +76,7 @@ npm run generate:api        # fetches the live spec and rewrites src/lib/api-sch
 
 ## Running Tests & Quality Checks
 
-Kanbrix v1.3.0 enforces **zero-warning** formatting, linting, and static analysis across both Rust and TypeScript:
+Kanbrix v1.4.0 enforces **zero-warning** formatting, linting, and static analysis across both Rust and TypeScript:
 
 ```bash
 # Rust API formatting, strict Clippy, and unit/integration tests

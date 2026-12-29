@@ -2,8 +2,8 @@ use std::time::Instant;
 
 use axum::{
     extract::State,
-    http::{header, HeaderValue, StatusCode},
-    response::IntoResponse,
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
 use chrono::{DateTime, Utc};
@@ -11,7 +11,10 @@ use serde::Serialize;
 use utoipa::ToSchema;
 
 use crate::common::{
-    auth::AuthenticatedUser, db::DatabaseBackend, error::AppError, state::AppState,
+    auth::{hash_token, AuthenticatedUser},
+    db::DatabaseBackend,
+    error::AppError,
+    state::AppState,
 };
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -109,7 +112,33 @@ pub async fn get_status(
     }))
 }
 
-pub async fn get_metrics(State(state): State<AppState>) -> impl IntoResponse {
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.bytes().zip(b.bytes()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub async fn get_metrics(headers: HeaderMap, State(state): State<AppState>) -> Response {
+    if let Some(expected) = state.config.metrics_token.as_deref() {
+        let provided = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| {
+                let (scheme, token) = v.split_once(' ')?;
+                (scheme.eq_ignore_ascii_case("Bearer") && !token.is_empty()).then_some(token)
+            });
+        let authorized = provided
+            .is_some_and(|token| constant_time_eq(&hash_token(token), &hash_token(expected)));
+        if !authorized {
+            return (StatusCode::UNAUTHORIZED, "Metrics authentication required").into_response();
+        }
+    }
+
     let db_up = i32::from(sqlx::query("SELECT 1").execute(&state.pool).await.is_ok());
     let uptime = state.started_at.elapsed().as_secs();
     let pool_size = state.pool.size();
@@ -163,4 +192,5 @@ pub async fn get_metrics(State(state): State<AppState>) -> impl IntoResponse {
         )],
         body,
     )
+        .into_response()
 }

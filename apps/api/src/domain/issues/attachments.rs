@@ -46,8 +46,27 @@ where
 }
 
 async fn access(s: &AppState, issue: Uuid, user: Uuid) -> Result<(Uuid, String), AppError> {
-    sqlx::query_as("SELECT p.workspace_id,m.role FROM issues i JOIN projects p ON p.id=i.project_id JOIN workspace_members m ON m.workspace_id=p.workspace_id AND m.user_id=$2 WHERE i.id=$1 AND i.archived_at IS NULL")
-        .bind(issue).bind(user).fetch_optional(&s.pool).await?.ok_or_else(||AppError::NotFound("Issue unavailable".into()))
+    sqlx::query_as(
+        "SELECT p.workspace_id, m.role
+         FROM issues i
+         JOIN projects p ON p.id = i.project_id
+         JOIN workspace_members m ON m.workspace_id = p.workspace_id AND m.user_id = $2
+         WHERE i.id = $1
+           AND i.archived_at IS NULL
+           AND (
+               NOT p.is_private
+               OR m.role IN ('Owner', 'Admin')
+               OR EXISTS (
+                   SELECT 1 FROM project_members pm
+                   WHERE pm.project_id = p.id AND pm.user_id = $2
+               )
+           )",
+    )
+    .bind(issue)
+    .bind(user)
+    .fetch_optional(&s.pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Issue unavailable".into()))
 }
 fn storage_error(e: StorageError) -> AppError {
     tracing::error!("Attachment storage: {e}");

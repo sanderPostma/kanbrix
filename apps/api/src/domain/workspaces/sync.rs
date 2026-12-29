@@ -1777,8 +1777,8 @@ pub async fn seed_demo(
     let demo_issues = vec![
         SyncIssueItem {
             external_id: "DEMO-1".into(),
-            title: "Set up PostgreSQL connection pool and health checks".into(),
-            description: Some("Verify /ready checks database and Redis connectivity.".into()),
+            title: "Configure tiered in-memory HashMap + Redis cache and DB health checks".into(),
+            description: Some("Verify /ready, DB backend, and L1/L2 cache metrics.".into()),
             issue_type: "task".into(),
             priority: "high".into(),
             status: "Done".into(),
@@ -1842,8 +1842,8 @@ pub async fn seed_demo(
         },
         SyncIssueItem {
             external_id: "DEMO-6".into(),
-            title: "Refine mobile Kanban column drag-and-drop".into(),
-            description: Some("Ensure smooth touch scrolling and accessible drop targets on mobile.".into()),
+            title: "Refine Kanban drag-and-drop across React and zero-npm WASM frontends".into(),
+            description: Some("Ensure smooth drag-and-drop across React and WASM UIs.".into()),
             issue_type: "bug".into(),
             priority: "high".into(),
             status: "In Progress".into(),
@@ -1917,7 +1917,7 @@ pub async fn seed_demo(
             project_name: format!("Sample Forge+ Product ({suffix})"),
             project_key: project_key.clone(),
             description: Some(
-                "Full showcase project seeded with Kanban, Sprints, Docs, Releases, Milestones, SLA, Native Git, Pull Requests, CI Actions, Package Registry, and ForgeFed.".into(),
+                "Full v1.4.0 showcase project seeded with Kanban, Sprints, Docs, Releases, Milestones, SLA, Native Git, Pull Requests, CI Actions, Package Registry, ForgeFed, tiered in-memory/Redis caching, MariaDB bridge notes, and zero-npm WASM UI docs.".into(),
             ),
             status_map: HashMap::new(),
             status_mapping: None,
@@ -2056,7 +2056,7 @@ async fn seed_demo_full_showcase(
     let milestone_open: Option<Uuid> = sqlx::query_scalar(
         r#"
         INSERT INTO project_milestones (project_id, title, description, due_date, state)
-        VALUES ($1, 'M2 — Forge+ GA Release', 'Git hosting, Pull Requests, CI Actions, and Package Registry', $2, 'open')
+        VALUES ($1, 'M2 — v1.4.0 Platform & Forge+ Release', 'Tiered in-memory/Redis cache, MariaDB bridge, zero-npm WASM UI, Git, Pull Requests, CI Actions, and Package Registry', $2, 'open')
         RETURNING id
         "#,
     )
@@ -2070,7 +2070,7 @@ async fn seed_demo_full_showcase(
     let release_v1: Option<Uuid> = sqlx::query_scalar(
         r#"
         INSERT INTO project_releases (project_id, name, description, status, start_date, release_date, released_at, created_by)
-        VALUES ($1, 'v1.0.0', 'Initial production release with core boards, sprints, and docs.', 'released', $2, $3, $3, $4)
+        VALUES ($1, 'v1.3.0', 'Kanbrix Forge+ release with native Git, Pull Requests, CI Actions, Package Registry, and ForgeFed.', 'released', $2, $3, $3, $4)
         RETURNING id
         "#,
     )
@@ -2086,7 +2086,7 @@ async fn seed_demo_full_showcase(
     let release_v1_1: Option<Uuid> = sqlx::query_scalar(
         r#"
         INSERT INTO project_releases (project_id, name, description, status, start_date, release_date, created_by)
-        VALUES ($1, 'v1.1.0', 'Forge+ release: Native Git, Pull Requests, CI Runners, and Registry.', 'unreleased', $2, $3, $4)
+        VALUES ($1, 'v1.4.0', 'Native Rust in-memory + Redis cache, MariaDB compatibility bridge, zero-npm Rust WASM frontend, and Arch/Debian bare-metal guides.', 'unreleased', $2, $3, $4)
         RETURNING id
         "#,
     )
@@ -2101,7 +2101,7 @@ async fn seed_demo_full_showcase(
 
     if let (Some(rel_id), Ok(store)) = (release_v1, crate::common::storage::from_env()) {
         let asset_bytes =
-            format!("Kanbrix Forge+ Sample CLI v1.0.0 ({project_key})\nBuilt for linux/amd64\n")
+            format!("Kanbrix Forge+ Sample CLI v1.3.0 ({project_key})\nBuilt for linux/amd64\n")
                 .into_bytes();
         let sha = hex::encode(Sha256::digest(&asset_bytes));
         let asset_id = Uuid::new_v4();
@@ -2116,7 +2116,7 @@ async fn seed_demo_full_showcase(
                 INSERT INTO release_assets (
                     id, release_id, project_id, filename, content_type, size_bytes, sha256, storage_key, uploaded_by
                 )
-                VALUES ($1, $2, $3, 'kanbrix-cli-v1.0.0-linux-amd64.txt', 'text/plain', $4, $5, $6, $7)
+                VALUES ($1, $2, $3, 'kanbrix-cli-v1.3.0-linux-amd64.txt', 'text/plain', $4, $5, $6, $7)
                 "#,
             )
             .bind(asset_id)
@@ -2432,7 +2432,7 @@ async fn seed_demo_full_showcase(
     )
     .bind(project_id)
     .bind(format!(
-        "# {project_key} Architecture Overview\n\nThis sample project demonstrates the complete **Kanbrix Forge+** platform.\n\n## System Flow\n\n```mermaid\nflowchart LR\n    Board[\"Kanban & Sprints\"] --> Git[\"Native Git & PRs\"]\n    Git --> CI[\"Kanbrix Actions CI\"]\n    CI --> Reg[\"OCI & Package Registry\"]\n    Reg --> Rel[\"Releases & Roadmap\"]\n```\n\n## Included Capabilities\n\n| Module | What to Explore |\n| --- | --- |\n| **Board & Sprints** | 10 issues across all columns, story points, SLA badges, flagged blocker, Bug Triage board |\n| **Code & PRs** | Bare Git repo with `main` & `feature/oauth-pkce`, PR #1 with inline diff & AI Code Review |\n| **Actions CI** | Workflow runs (success + failure ready for AI triage), runner, and masked secret |\n| **Packages** | OCI manifest, npm metadata, and downloadable generic CLI artifact |\n"
+        "# {project_key} Architecture Overview (v1.4.0)\n\nThis sample project demonstrates the complete **Kanbrix v1.4.0 Forge+** platform.\n\n## System Flow\n\n```mermaid\nflowchart LR\n    UI[\"React UI or Zero-npm Rust WASM UI\"] --> API[\"Kanbrix API (Rust / Axum)\"]\n    API --> Cache[\"L1 Rust HashMap + Optional L2 Redis\"]\n    API --> DB[\"PostgreSQL or MariaDB Bridge\"]\n    API --> Git[\"Native Git, PRs & Actions CI\"]\n    Git --> Reg[\"OCI & Package Registry\"]\n```\n\n## Included Capabilities\n\n| Module | What to Explore |\n| --- | --- |\n| **Board & Sprints** | 10 issues across all columns, story points, SLA badges, flagged blocker, Bug Triage board |\n| **Code & PRs** | Bare Git repo with `main` & `feature/oauth-pkce`, PR #1 with inline diff & AI Code Review |\n| **Actions CI** | Workflow runs (success + failure ready for AI triage), runner, and masked secret |\n| **Packages** | OCI manifest (`1.4.0`), npm SDK (`1.4.0`), and downloadable generic CLI artifact |\n| **v1.4.0 Platform** | Native Rust `RwLock<HashMap>` + Redis tiered cache, MariaDB compatibility bridge, zero-npm WASM frontend, and Arch/Debian bare-metal guides |\n"
     ))
     .bind(user.id)
     .fetch_optional(pool)
@@ -2449,7 +2449,7 @@ async fn seed_demo_full_showcase(
         )
         .bind(project_id)
         .bind(parent_id)
-        .bind("## Quickstart\n\n1. Open **Code** in the sidebar to browse files, commits, and Pull Request `#1`.\n2. Click **Review with AI Bot** on PR `#1` or **Explain failure with AI Bot** under **Actions**.\n3. Open **Packages** to inspect OCI, npm, and generic registry artifacts.\n4. Visit **Members** to see Organization Teams and Enterprise SCIM 2.0 provisioning.\n")
+        .bind("## Quickstart\n\n1. Open **Code** in the sidebar to browse files, commits, and Pull Request `#1`.\n2. Click **Review with AI Bot** on PR `#1` or **Explain failure with AI Bot** under **Actions**.\n3. Open **Packages** to inspect OCI, npm, and generic `v1.4.0` registry artifacts.\n4. Visit **Settings -> System** to inspect the active database backend (PostgreSQL or MariaDB bridge) and live L1 in-memory / L2 Redis cache hit rates.\n5. Visit **Members** to see Organization Teams and Enterprise SCIM 2.0 provisioning.\n")
         .bind(user.id)
         .execute(pool)
         .await;
@@ -2462,7 +2462,7 @@ async fn seed_demo_full_showcase(
         "#,
     )
     .bind(project_id)
-    .bind("## Pre-Release Checklist\n\n- [x] Verify PostgreSQL migrations and health checks\n- [x] Confirm CI pipeline status checks pass on `main`\n- [ ] Merge Pull Request `#1` to auto-close linked OAuth issue\n- [ ] Publish `v1.1.0` release notes and binary checksums\n")
+    .bind("## Pre-Release Checklist\n\n- [x] Verify PostgreSQL migrations (or MariaDB bridge schema) and `/ready` checks\n- [x] Confirm CI pipeline status checks pass on `main`\n- [x] Inspect `/metrics` for `kanbrix_cache_hits_total` and memory budget\n- [ ] Merge Pull Request `#1` to auto-close linked OAuth issue\n- [ ] Publish `v1.4.0` release notes and SHA-256 binary checksums\n")
     .bind(user.id)
     .execute(pool)
     .await;
@@ -2730,8 +2730,8 @@ async fn seed_demo_full_showcase(
         .bind(rid)
         .bind(json!({
             "type": "Create",
-            "summary": format!("Published tag v1.0.0 on {repo_name}"),
-            "tag": "v1.0.0"
+            "summary": format!("Published tag v1.4.0 on {repo_name}"),
+            "tag": "v1.4.0"
         }))
         .execute(pool)
         .await;
@@ -2743,7 +2743,7 @@ async fn seed_demo_full_showcase(
             (
                 "oci",
                 format!("forge-service-{suffix_lower}"),
-                "1.0.0",
+                "1.4.0",
                 "manifest.json",
                 "application/vnd.oci.image.manifest.v1+json",
                 "Sample OCI container image manifest",
@@ -2752,20 +2752,20 @@ async fn seed_demo_full_showcase(
             (
                 "npm",
                 format!("forge-sdk-{suffix_lower}"),
-                "1.2.0",
-                "forge-sdk-1.2.0.tgz",
+                "1.4.0",
+                "forge-sdk-1.4.0.tgz",
                 "application/gzip",
                 "TypeScript client SDK for Kanbrix Forge+",
-                b"Kanbrix Forge+ Sample npm SDK v1.2.0\n".to_vec(),
+                b"Kanbrix Forge+ Sample npm SDK v1.4.0\n".to_vec(),
             ),
             (
                 "generic",
                 format!("forge-cli-{suffix_lower}"),
-                "1.0.0",
-                "forge-cli-1.0.0.bin",
+                "1.4.0",
+                "forge-cli-1.4.0.bin",
                 "application/octet-stream",
                 "Prebuilt Forge+ command-line utility",
-                b"Kanbrix Forge+ Sample Generic CLI Package v1.0.0\n".to_vec(),
+                b"Kanbrix Forge+ Sample Generic CLI Package v1.4.0\n".to_vec(),
             ),
         ];
 

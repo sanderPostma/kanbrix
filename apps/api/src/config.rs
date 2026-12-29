@@ -13,6 +13,7 @@ pub struct AppConfig {
     pub database_max_connections: u32,
     pub database_min_connections: u32,
     pub frontend_static_dir: Option<String>,
+    pub metrics_token: Option<String>,
     pub session_ttl_hours: i64,
     pub cookie_secure: bool,
     pub cookie_same_site: String,
@@ -112,6 +113,10 @@ impl AppConfig {
                 .unwrap_or(2)
                 .max(1),
             frontend_static_dir: env::var("FRONTEND_STATIC_DIR")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
+            metrics_token: env::var("METRICS_TOKEN")
                 .ok()
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty()),

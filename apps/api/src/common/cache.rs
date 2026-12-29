@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use redis::AsyncCommands;
 use serde::{de::DeserializeOwned, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, RwLock as StdRwLock,
@@ -15,6 +15,7 @@ const DEFAULT_TTL_SECONDS: u64 = 300;
 const DEFAULT_FILE_MAX_BYTES: usize = 1024 * 1024;
 const DEFAULT_FILE_MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 const REDIS_OP_TIMEOUT: Duration = Duration::from_millis(150);
+const REDIS_PREFIX_SCAN_LIMIT: usize = 25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheBackend {
@@ -68,7 +69,7 @@ pub struct CacheStats {
 struct CacheEntry {
     value: String,
     expires_at: Option<Instant>,
-    inserted_at: Instant,
+    generation: u64,
 }
 
 impl CacheEntry {
@@ -77,13 +78,20 @@ impl CacheEntry {
     }
 }
 
+struct MemoryStore {
+    entries: HashMap<String, CacheEntry>,
+    order: VecDeque<(String, u64)>,
+    next_gen: u64,
+}
+
 /// Lightweight, dependency-free, thread-safe in-memory cache backed by
 /// `std::collections::HashMap` and `std::sync::RwLock`.
 ///
 /// Optimized for read-heavy workloads: `get`, `contains`, and `len` acquire only
-/// a shared read lock without network or IPC overhead.
+/// a shared read lock without network or IPC overhead, while eviction runs in
+/// O(1) amortized time via a generational FIFO index.
 pub struct InMemoryCache {
-    store: StdRwLock<HashMap<String, CacheEntry>>,
+    store: StdRwLock<MemoryStore>,
     max_entries: usize,
     default_ttl: Option<Duration>,
     hits: AtomicU64,
@@ -100,7 +108,11 @@ impl InMemoryCache {
 
     pub fn with_config(max_entries: usize, default_ttl: Option<Duration>) -> Self {
         Self {
-            store: StdRwLock::new(HashMap::with_capacity(max_entries.min(256))),
+            store: StdRwLock::new(MemoryStore {
+                entries: HashMap::with_capacity(max_entries.min(256)),
+                order: VecDeque::with_capacity(max_entries.min(256)),
+                next_gen: 0,
+            }),
             max_entries,
             default_ttl,
             hits: AtomicU64::new(0),
@@ -114,7 +126,7 @@ impl InMemoryCache {
     pub fn get(&self, key: &str) -> Option<String> {
         let now = Instant::now();
         let guard = self.store.read().unwrap_or_else(|e| e.into_inner());
-        match guard.get(key) {
+        match guard.entries.get(key) {
             Some(entry) if !entry.is_expired(now) => {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 Some(entry.value.clone())
@@ -137,38 +149,55 @@ impl InMemoryCache {
         let now = Instant::now();
         let expires_at = ttl.map(|d| now + d);
         let mut guard = self.store.write().unwrap_or_else(|e| e.into_inner());
-        if !guard.contains_key(&key) && guard.len() >= self.max_entries {
-            let before = guard.len();
-            guard.retain(|_, entry| !entry.is_expired(now));
-            let expired_count = before.saturating_sub(guard.len()) as u64;
-            if expired_count > 0 {
-                self.evictions.fetch_add(expired_count, Ordering::Relaxed);
-            }
-            if guard.len() >= self.max_entries {
-                let oldest = guard
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.inserted_at)
-                    .map(|(k, _)| k.clone());
-                if let Some(evicted_key) = oldest {
-                    guard.remove(&evicted_key);
+        if !guard.entries.contains_key(&key) && guard.entries.len() >= self.max_entries {
+            // Drain expired/live oldest entries in O(1) amortized time.
+            while guard.entries.len() >= self.max_entries {
+                let Some((candidate, generation)) = guard.order.pop_front() else {
+                    break;
+                };
+                let is_current = guard
+                    .entries
+                    .get(&candidate)
+                    .is_some_and(|e| e.generation == generation);
+                if is_current {
+                    guard.entries.remove(&candidate);
                     self.evictions.fetch_add(1, Ordering::Relaxed);
                 }
             }
+            if guard.entries.len() >= self.max_entries {
+                let before = guard.entries.len();
+                guard.entries.retain(|_, entry| !entry.is_expired(now));
+                let expired_count = before.saturating_sub(guard.entries.len()) as u64;
+                if expired_count > 0 {
+                    self.evictions.fetch_add(expired_count, Ordering::Relaxed);
+                }
+            }
         }
-        guard.insert(
+        guard.next_gen = guard.next_gen.wrapping_add(1);
+        let generation = guard.next_gen;
+        guard.order.push_back((key.clone(), generation));
+        guard.entries.insert(
             key,
             CacheEntry {
                 value,
                 expires_at,
-                inserted_at: now,
+                generation,
             },
         );
+        let max_order = self.max_entries.saturating_mul(4).max(256);
+        if guard.order.len() > max_order {
+            let store = &mut *guard;
+            let entries = &store.entries;
+            store
+                .order
+                .retain(|(k, g)| entries.get(k).is_some_and(|e| e.generation == *g));
+        }
         self.sets.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn remove(&self, key: &str) -> Option<String> {
         let mut guard = self.store.write().unwrap_or_else(|e| e.into_inner());
-        let removed = guard.remove(key).map(|entry| entry.value);
+        let removed = guard.entries.remove(key).map(|entry| entry.value);
         if removed.is_some() {
             self.removals.fetch_add(1, Ordering::Relaxed);
         }
@@ -177,10 +206,11 @@ impl InMemoryCache {
 
     pub fn remove_prefix(&self, prefix: &str) -> usize {
         let mut guard = self.store.write().unwrap_or_else(|e| e.into_inner());
-        let before = guard.len();
-        guard.retain(|key, _| !key.starts_with(prefix));
-        let removed = before.saturating_sub(guard.len());
+        let before = guard.entries.len();
+        guard.entries.retain(|key, _| !key.starts_with(prefix));
+        let removed = before.saturating_sub(guard.entries.len());
         if removed > 0 {
+            guard.order.retain(|(k, _)| !k.starts_with(prefix));
             self.removals.fetch_add(removed as u64, Ordering::Relaxed);
         }
         removed
@@ -189,19 +219,23 @@ impl InMemoryCache {
     pub fn contains(&self, key: &str) -> bool {
         let now = Instant::now();
         let guard = self.store.read().unwrap_or_else(|e| e.into_inner());
-        guard.get(key).is_some_and(|entry| !entry.is_expired(now))
+        guard
+            .entries
+            .get(key)
+            .is_some_and(|entry| !entry.is_expired(now))
     }
 
     pub fn clear(&self) {
         let mut guard = self.store.write().unwrap_or_else(|e| e.into_inner());
-        guard.clear();
+        guard.entries.clear();
+        guard.order.clear();
     }
 
     pub fn len(&self) -> usize {
         let now = Instant::now();
         let guard = self.store.read().unwrap_or_else(|e| e.into_inner());
         let mut count = 0usize;
-        for entry in guard.values() {
+        for entry in guard.entries.values() {
             if !entry.is_expired(now) {
                 count += 1;
             }
@@ -216,10 +250,15 @@ impl InMemoryCache {
     pub fn purge_expired(&self) -> usize {
         let now = Instant::now();
         let mut guard = self.store.write().unwrap_or_else(|e| e.into_inner());
-        let before = guard.len();
-        guard.retain(|_, entry| !entry.is_expired(now));
-        let removed = before.saturating_sub(guard.len());
+        let before = guard.entries.len();
+        guard.entries.retain(|_, entry| !entry.is_expired(now));
+        let removed = before.saturating_sub(guard.entries.len());
         if removed > 0 {
+            let store = &mut *guard;
+            let entries = &store.entries;
+            store
+                .order
+                .retain(|(k, g)| entries.get(k).is_some_and(|e| e.generation == *g));
             self.evictions.fetch_add(removed as u64, Ordering::Relaxed);
         }
         removed
@@ -229,10 +268,12 @@ impl InMemoryCache {
         let guard = self.store.read().unwrap_or_else(|e| e.into_inner());
         let entry_overhead = std::mem::size_of::<(String, CacheEntry)>();
         let payload_bytes: usize = guard
+            .entries
             .iter()
             .map(|(k, v)| k.capacity() + v.value.capacity() + entry_overhead)
             .sum();
-        payload_bytes + guard.capacity().saturating_sub(guard.len()) * entry_overhead
+        payload_bytes
+            + guard.entries.capacity().saturating_sub(guard.entries.len()) * entry_overhead
     }
 
     pub fn stats(&self) -> CacheStats {
@@ -241,14 +282,14 @@ impl InMemoryCache {
         let entry_overhead = std::mem::size_of::<(String, CacheEntry)>();
         let mut entries = 0usize;
         let mut payload_bytes = 0usize;
-        for (k, v) in guard.iter() {
+        for (k, v) in guard.entries.iter() {
             if !v.is_expired(now) {
                 entries += 1;
             }
             payload_bytes += k.capacity() + v.value.capacity() + entry_overhead;
         }
-        let estimated_memory_bytes =
-            payload_bytes + guard.capacity().saturating_sub(guard.len()) * entry_overhead;
+        let estimated_memory_bytes = payload_bytes
+            + guard.entries.capacity().saturating_sub(guard.entries.len()) * entry_overhead;
         CacheStats {
             entries,
             file_entries: 0,
@@ -271,7 +312,7 @@ impl Default for InMemoryCache {
 struct BytesEntry {
     value: Bytes,
     expires_at: Option<Instant>,
-    inserted_at: Instant,
+    generation: u64,
 }
 
 impl BytesEntry {
@@ -282,6 +323,8 @@ impl BytesEntry {
 
 struct BytesStore {
     entries: HashMap<String, BytesEntry>,
+    order: VecDeque<(String, u64)>,
+    next_gen: u64,
     total_bytes: usize,
 }
 
@@ -308,6 +351,8 @@ impl InMemoryBytesCache {
         Self {
             store: StdRwLock::new(BytesStore {
                 entries: HashMap::new(),
+                order: VecDeque::new(),
+                next_gen: 0,
                 total_bytes: 0,
             }),
             max_file_bytes,
@@ -365,32 +410,41 @@ impl InMemoryBytesCache {
                 }
             }
             while guard.total_bytes.saturating_add(len) > self.max_total_bytes {
-                let oldest = guard
+                let Some((evicted_key, generation)) = guard.order.pop_front() else {
+                    break;
+                };
+                let is_current = guard
                     .entries
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.inserted_at)
-                    .map(|(k, _)| k.clone());
-                match oldest {
-                    Some(evicted_key) => {
-                        if let Some(removed) = guard.entries.remove(&evicted_key) {
-                            guard.total_bytes =
-                                guard.total_bytes.saturating_sub(removed.value.len());
-                            self.evictions.fetch_add(1, Ordering::Relaxed);
-                        }
+                    .get(&evicted_key)
+                    .is_some_and(|e| e.generation == generation);
+                if is_current {
+                    if let Some(removed) = guard.entries.remove(&evicted_key) {
+                        guard.total_bytes = guard.total_bytes.saturating_sub(removed.value.len());
+                        self.evictions.fetch_add(1, Ordering::Relaxed);
                     }
-                    None => break,
                 }
             }
         }
+        guard.next_gen = guard.next_gen.wrapping_add(1);
+        let generation = guard.next_gen;
         guard.total_bytes = guard.total_bytes.saturating_add(len);
+        guard.order.push_back((key.clone(), generation));
         guard.entries.insert(
             key,
             BytesEntry {
                 value,
                 expires_at,
-                inserted_at: now,
+                generation,
             },
         );
+        let max_order = guard.entries.len().saturating_mul(4).max(256);
+        if guard.order.len() > max_order {
+            let store = &mut *guard;
+            let entries = &store.entries;
+            store
+                .order
+                .retain(|(k, g)| entries.get(k).is_some_and(|e| e.generation == *g));
+        }
         self.sets.fetch_add(1, Ordering::Relaxed);
         true
     }
@@ -423,7 +477,35 @@ impl InMemoryBytesCache {
             }
         }
         if removed > 0 {
+            guard.order.retain(|(k, _)| !k.starts_with(prefix));
             self.removals.fetch_add(removed as u64, Ordering::Relaxed);
+        }
+        removed
+    }
+
+    pub fn purge_expired(&self) -> usize {
+        let now = Instant::now();
+        let mut guard = self.store.write().unwrap_or_else(|e| e.into_inner());
+        let expired: Vec<String> = guard
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.is_expired(now))
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut removed = 0usize;
+        for key in expired {
+            if let Some(entry) = guard.entries.remove(&key) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(entry.value.len());
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            let store = &mut *guard;
+            let entries = &store.entries;
+            store
+                .order
+                .retain(|(k, g)| entries.get(k).is_some_and(|e| e.generation == *g));
+            self.evictions.fetch_add(removed as u64, Ordering::Relaxed);
         }
         removed
     }
@@ -431,6 +513,7 @@ impl InMemoryBytesCache {
     pub fn clear(&self) {
         let mut guard = self.store.write().unwrap_or_else(|e| e.into_inner());
         guard.entries.clear();
+        guard.order.clear();
         guard.total_bytes = 0;
     }
 
@@ -657,14 +740,27 @@ impl Cache {
         Some(fresh)
     }
 
+    pub fn purge_expired(&self) -> usize {
+        self.memory
+            .purge_expired()
+            .saturating_add(self.files.purge_expired())
+    }
+
+    async fn reset_if_disconnected(&self, err: &redis::RedisError) {
+        if err.is_connection_dropped() || err.is_io_error() {
+            *self.conn.write().await = None;
+        }
+    }
+
     async fn redis_get_string(&self, key: &str) -> Option<String> {
         let mut conn = self.connection().await?;
         match timeout(REDIS_OP_TIMEOUT, conn.get::<_, Option<String>>(key)).await {
             Ok(Ok(val)) => val,
-            _ => {
-                *self.conn.write().await = None;
+            Ok(Err(err)) => {
+                self.reset_if_disconnected(&err).await;
                 None
             }
+            Err(_) => None,
         }
     }
 
@@ -672,15 +768,13 @@ impl Cache {
         let Some(mut conn) = self.connection().await else {
             return;
         };
-        if !matches!(
-            timeout(
-                REDIS_OP_TIMEOUT,
-                conn.set_ex::<_, _, ()>(key, raw, self.ttl_seconds),
-            )
-            .await,
-            Ok(Ok(()))
-        ) {
-            *self.conn.write().await = None;
+        if let Ok(Err(err)) = timeout(
+            REDIS_OP_TIMEOUT,
+            conn.set_ex::<_, _, ()>(key, raw, self.ttl_seconds),
+        )
+        .await
+        {
+            self.reset_if_disconnected(&err).await;
         }
     }
 
@@ -689,10 +783,11 @@ impl Cache {
         match timeout(REDIS_OP_TIMEOUT, conn.get::<_, Option<Vec<u8>>>(key)).await {
             Ok(Ok(Some(val))) => Some(Bytes::from(val)),
             Ok(Ok(None)) => None,
-            _ => {
-                *self.conn.write().await = None;
+            Ok(Err(err)) => {
+                self.reset_if_disconnected(&err).await;
                 None
             }
+            Err(_) => None,
         }
     }
 
@@ -700,15 +795,13 @@ impl Cache {
         let Some(mut conn) = self.connection().await else {
             return;
         };
-        if !matches!(
-            timeout(
-                REDIS_OP_TIMEOUT,
-                conn.set_ex::<_, _, ()>(key, data, self.ttl_seconds),
-            )
-            .await,
-            Ok(Ok(()))
-        ) {
-            *self.conn.write().await = None;
+        if let Ok(Err(err)) = timeout(
+            REDIS_OP_TIMEOUT,
+            conn.set_ex::<_, _, ()>(key, data, self.ttl_seconds),
+        )
+        .await
+        {
+            self.reset_if_disconnected(&err).await;
         }
     }
 
@@ -716,11 +809,55 @@ impl Cache {
         let Some(mut conn) = self.connection().await else {
             return;
         };
-        if !matches!(
-            timeout(REDIS_OP_TIMEOUT, conn.del::<_, ()>(key)).await,
-            Ok(Ok(()))
-        ) {
-            *self.conn.write().await = None;
+        if let Ok(Err(err)) = timeout(REDIS_OP_TIMEOUT, conn.del::<_, ()>(key)).await {
+            self.reset_if_disconnected(&err).await;
+        }
+    }
+
+    async fn redis_del_prefix(&self, prefix: &str) {
+        let Some(mut conn) = self.connection().await else {
+            return;
+        };
+        let mut pattern = String::with_capacity(prefix.len() + 2);
+        for ch in prefix.chars() {
+            if matches!(ch, '*' | '?' | '[' | ']' | '\\') {
+                pattern.push('\\');
+            }
+            pattern.push(ch);
+        }
+        pattern.push('*');
+
+        let mut cursor: u64 = 0;
+        for _ in 0..REDIS_PREFIX_SCAN_LIMIT {
+            let scan_res: Result<Result<(u64, Vec<String>), redis::RedisError>, _> = timeout(
+                REDIS_OP_TIMEOUT,
+                redis::cmd("SCAN")
+                    .arg(cursor)
+                    .arg("MATCH")
+                    .arg(&pattern)
+                    .arg("COUNT")
+                    .arg(200)
+                    .query_async(&mut conn),
+            )
+            .await;
+            let (next_cursor, keys) = match scan_res {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(err)) => {
+                    self.reset_if_disconnected(&err).await;
+                    break;
+                }
+                Err(_) => break,
+            };
+            if !keys.is_empty() {
+                if let Ok(Err(err)) = timeout(REDIS_OP_TIMEOUT, conn.del::<_, ()>(keys)).await {
+                    self.reset_if_disconnected(&err).await;
+                    break;
+                }
+            }
+            cursor = next_cursor;
+            if cursor == 0 {
+                break;
+            }
         }
     }
 
@@ -782,6 +919,9 @@ impl Cache {
         if self.backend.uses_memory() {
             self.memory.remove_prefix(prefix);
             self.files.remove_prefix(prefix);
+        }
+        if self.backend.uses_redis() {
+            self.redis_del_prefix(prefix).await;
         }
     }
 

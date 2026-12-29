@@ -5,6 +5,33 @@ All notable changes to Kanbrix will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-29
+
+### Added
+
+- **Native Rust In-Memory `RwLock<HashMap>` + Tiered Redis Cache (`CACHE_BACKEND`)**:
+  - Implemented dependency-free `InMemoryCache` (`get`, `set`, `remove`, `remove_prefix`, `contains`, `clear`, `len`, `is_empty`, TTL expiration, bounded eviction, memory accounting) and zero-copy `InMemoryBytesCache` (`bytes::Bytes`) in `apps/api/src/common/cache.rs`.
+  - Added configurable `CACHE_BACKEND=memory|redis|tiered|disabled` (defaulting to `tiered` when `REDIS_URL` is set and `memory` when unset), wired into projects, workspace configuration, project docs, issue attachments (storage-stamped for range/mutation consistency), and user avatars.
+  - Exposed cache backend, entry/file counts, hits/misses, and estimated memory usage in `GET /api/v1/system/status`, `/settings?view=system`, and Prometheus `/metrics`, plus a multi-threaded benchmark (`apps/api/examples/cache_benchmark.rs`) and `docs/CACHING.md`.
+- **MariaDB 10.11+ / 11.x Compatibility Bridge & Schema**:
+  - Added backend detection (`DB_BACKEND=mariadb`, `MARIADB_BRIDGE_URL`, `SKIP_MIGRATIONS`) and PostgreSQL-to-MariaDB SQL dialect translation in `apps/api/src/common/db.rs`.
+  - Added standalone Rust PostgreSQL v3 wire-protocol compatibility bridge (`apps/mariadb-bridge/`), complete generated 79-table MariaDB schema (`deploy/mariadb/schema.sql`, generator/verifier in `scripts/generate-mariadb-schema.mjs` and `scripts/test-mariadb-schema.mjs`), `docker-compose.mariadb.yml`, and `docs/MARIADB.md`.
+- **Zero-npm Pure Rust WebAssembly Frontend (`apps/web-wasm/`)**:
+  - Added a standalone, zero-npm, zero-external-crate pure Rust WebAssembly client covering auth, workspaces, projects, Kanban board (drag-and-drop & WIP limits), issue details/comments, sprints/backlog, project docs, and system/cache diagnostics with strict CSP (`script-src 'self' 'wasm-unsafe-eval'`).
+  - Added optional `FRONTEND_STATIC_DIR` support in `kanbrix-api` (`apps/api/src/routes.rs`) to serve the compiled WASM UI directly without Node.js or Nginx, plus `scripts/build-wasm-web.sh`, `deploy/Dockerfile.web-wasm`, and `docs/WASM-FRONTEND.md`.
+- **Bare-Metal / Jail Manual Install Guide (No Docker, Podman, or Kubernetes)**:
+  - Added step-by-step installation instructions for **Arch Linux (`pacman`)**, **Debian/Ubuntu (`apt`)**, and minimal security jails/chroots in `docs/MANUAL-INSTALL.md` with hardened `systemd` units and Nginx/Caddy configs.
+
+### Changed
+
+- Promoted all packages (`kanbrix-api`, `kanbrix-web`, `kanbrix-mcp-server`, `kanbrix-web-wasm`, `kanbrix-mariadb-bridge`, `@kanbrix/api-contract`), Helm chart, OpenAPI spec, and landing page stable version to `1.4.0`.
+
+### Security
+
+- Upgraded `hono` to `4.13.28` in `apps/mcp/package-lock.json` (GHSA-fchq-xxfc-3c5m).
+- Added strict integer type & immature-timestamp validation for OIDC `exp`/`nbf` claims in `apps/api/src/domain/auth/oidc.rs` (defense against CVE-2026-25537).
+- Hardened Alpine container builds in `deploy/upgrade-alpine-openssl.sh` (`busybox`, `sqlite-libs`, `nodejs`, `openssl`), replaced Go-compiled `/usr/local/bin/gosu` in `deploy/Dockerfile.service` with pure-C `su-exec` (eliminating 30 Go stdlib CVEs including CRITICAL CVE-2025-68121), hardened `Dockerfile.web-wasm` and `apps/mariadb-bridge/Dockerfile` to run non-root, and capped incoming PostgreSQL wire frames in `apps/mariadb-bridge`.
+
 ## [1.3.0] - 2026-12-08
 
 ### Added

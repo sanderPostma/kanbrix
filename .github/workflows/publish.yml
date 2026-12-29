@@ -30,8 +30,15 @@ jobs:
           - name: kanbrix-web
             dockerfile: deploy/Dockerfile.web
             build_args: ""
+          - name: kanbrix-web-wasm
+            dockerfile: deploy/Dockerfile.web-wasm
+            build_args: ""
           - name: kanbrix-mcp
             dockerfile: deploy/Dockerfile.mcp
+            build_args: ""
+          - name: kanbrix-mariadb-bridge
+            dockerfile: apps/mariadb-bridge/Dockerfile
+            context: apps/mariadb-bridge
             build_args: ""
           - name: kanbrix-postgres
             dockerfile: deploy/Dockerfile.service
@@ -42,7 +49,7 @@ jobs:
             build_args: |
               BASE_IMAGE=redis:7.4.12-alpine
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - uses: docker/setup-qemu-action@v3
 
@@ -68,7 +75,7 @@ jobs:
 
       - uses: docker/build-push-action@v6
         with:
-          context: .
+          context: ${{ matrix.context || '.' }}
           file: ${{ matrix.dockerfile }}
           platforms: linux/amd64,linux/arm64
           build-args: ${{ matrix.build_args }}
@@ -94,7 +101,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - id: ver
         run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
       - name: Create GitHub Release
@@ -105,6 +112,8 @@ jobs:
             ## Container Images
             - `ghcr.io/${{ github.repository_owner }}/kanbrix-api:${{ steps.ver.outputs.version }}`
             - `ghcr.io/${{ github.repository_owner }}/kanbrix-web:${{ steps.ver.outputs.version }}`
+            - `ghcr.io/${{ github.repository_owner }}/kanbrix-web-wasm:${{ steps.ver.outputs.version }}`
             - `ghcr.io/${{ github.repository_owner }}/kanbrix-mcp:${{ steps.ver.outputs.version }}`
+            - `ghcr.io/${{ github.repository_owner }}/kanbrix-mariadb-bridge:${{ steps.ver.outputs.version }}`
 
             See [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/main/CHANGELOG.md) for detailed migration and release notes.

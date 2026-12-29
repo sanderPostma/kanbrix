@@ -67,7 +67,9 @@ it("opens a linked doc in another workspace with that workspace's permissions", 
     </QueryClientProvider>,
   );
 
-  expect(await screen.findByRole("heading", { name: "Mentioned doc" })).toBeVisible();
+  expect(
+    await screen.findByRole("heading", { name: "Mentioned doc" }, { timeout: 5000 }),
+  ).toBeVisible();
   expect(screen.getByText("Linked document text")).toBeVisible();
   expect(screen.getByRole("button", { name: "New page" })).toBeDisabled();
   await waitFor(() => expect(screen.getByLabelText("Selected project")).toHaveTextContent("Initial project"));

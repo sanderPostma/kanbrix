@@ -137,6 +137,14 @@ pub struct AppState {
     pub error: Option<String>,
     pub notice: Option<String>,
     pub requests: Vec<PendingRequest>,
+    pub request_seq: u64,
+    pub latest_request_seq: BTreeMap<String, u64>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AppState {
@@ -162,6 +170,8 @@ impl AppState {
             error: None,
             notice: None,
             requests: Vec::new(),
+            request_seq: 0,
+            latest_request_seq: BTreeMap::new(),
         }
     }
 
@@ -170,12 +180,28 @@ impl AppState {
     }
 
     pub fn queue_request(&mut self, id: &str, method: &str, url: String, body: Option<String>) {
+        self.request_seq = self.request_seq.wrapping_add(1);
+        let seq = self.request_seq;
+        self.latest_request_seq.insert(id.to_string(), seq);
         self.requests.push(PendingRequest {
-            id: id.to_string(),
+            id: format!("{id}#{seq}"),
             method: method.to_string(),
             url,
             body,
         });
+    }
+
+    pub fn is_stale_response(&self, req_id: &str) -> bool {
+        let Some((kind, seq_str)) = req_id.split_once('#') else {
+            return false;
+        };
+        let Ok(seq) = seq_str.parse::<u64>() else {
+            return false;
+        };
+        self.latest_request_seq
+            .get(kind)
+            .copied()
+            .is_some_and(|latest| seq < latest)
     }
 
     pub fn parse_user(val: &JsonValue) -> Option<User> {
@@ -320,7 +346,7 @@ impl AppState {
         let cache = val.get("cache")?;
         Some(SystemStatus {
             status: val.get_str("status").unwrap_or("unknown").to_string(),
-            api_version: val.get_str("api_version").unwrap_or("1.3.0").to_string(),
+            api_version: val.get_str("api_version").unwrap_or("1.4.0").to_string(),
             environment: val.get_str("environment").unwrap_or("production").to_string(),
             uptime_seconds: val.get_u64("uptime_seconds").unwrap_or(0),
             storage_backend: val.get_str("storage_backend").unwrap_or("local").to_string(),

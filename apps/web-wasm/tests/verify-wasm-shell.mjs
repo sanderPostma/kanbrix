@@ -55,4 +55,9 @@ for (const sym of expectedExports) {
 assert.ok(stylesCss.includes('[data-theme="dark"]'), "Missing dark theme CSS tokens");
 assert.ok(stylesCss.includes('[data-theme="light"]'), "Missing light theme CSS tokens");
 
+// 6. Verify stale-response cancellation and IME/debounced search handling
+assert.ok(hostJs.includes("AbortController"), "wasm-host.js must cancel superseded GET requests");
+assert.ok(hostJs.includes("compositionstart"), "wasm-host.js must respect IME composition");
+assert.ok(libRs.includes("is_stale_response"), "src/lib.rs must guard against out-of-order HTTP responses");
+
 console.log("PASS: Zero-npm Rust WebAssembly frontend verified (0 npm packages, 0 external crates, strict CSP, FFI ABI aligned).");

@@ -4,7 +4,7 @@ Comparing self-hosted open-source issue tracking and project management tools fo
 
 ## Side-by-Side Feature & Cost Comparison
 
-| Feature | Kanbrix (v1.3.0) | Jira Cloud | Linear | Plane (CE) | Forgejo |
+| Feature | Kanbrix (v1.4.0) | Jira Cloud | Linear | Plane (CE) | Forgejo |
 | --- | :---: | :---: | :---: | :---: | :---: |
 | **License** | **GNU AGPL-3.0** | Proprietary | Proprietary | AGPL-3.0 | GPL-3.0 |
 | **Per-seat pricing** | **$0 (Self-hosted)** | \$8–\$17+/user/mo | \$8–\$14+/user/mo | Paid tiers | \$0 (Self-hosted) |
@@ -30,7 +30,7 @@ Comparing self-hosted open-source issue tracking and project management tools fo
 ## Why Engineering Teams & Companies Choose Kanbrix
 
 1. **Zero per-seat SaaS lock-in:** Deploy a single Rust binary + PostgreSQL on your own VPC, on-premise server, Kubernetes cluster (`deploy/helm/kanbrix`), or Docker host under **GNU AGPL-3.0**.
-2. **All-in-one without paid add-ons:** Jira requires separate Confluence, Bitbucket, Pipelines, Jira Service Management (SLA), and Atlassian Guard (SSO/SCIM) licenses. Kanbrix v1.3.0 bundles boards, project docs, native Git hosting, pull requests with AI review, CI/CD Actions, OCI/npm/Cargo/generic package registry, public roadmaps, SLA countdowns, recurring issues, milestones, release binary assets, ForgeFed federation, SCIM 2.0, and Keycloak SSO out of the box.
+2. **All-in-one without paid add-ons:** Jira requires separate Confluence, Bitbucket, Pipelines, Jira Service Management (SLA), and Atlassian Guard (SSO/SCIM) licenses. Kanbrix v1.4.0 bundles boards, project docs, native Git hosting, pull requests with AI review, CI/CD Actions, OCI/npm/Cargo/generic package registry, public roadmaps, SLA countdowns, recurring issues, milestones, release binary assets, ForgeFed federation, SCIM 2.0, and Keycloak SSO out of the box.
 3. **Built for AI-assisted development:** Connect ChatGPT, Claude, Cursor, GitHub Copilot, and Claude Code directly to your board via the built-in **Model Context Protocol (MCP)** server, or run your own OpenAI-compatible AI Bot directly inside tickets.
 4. **Low memory footprint:** Rust + Axum + PostgreSQL runs comfortably on a small VPS with fast sub-millisecond query latency and real-time WebSocket board updates.
 

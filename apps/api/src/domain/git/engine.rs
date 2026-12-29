@@ -382,7 +382,7 @@ pub async fn list_branches(
     repo_path: &Path,
     default_branch: &str,
 ) -> Result<Vec<GitBranch>, AppError> {
-    if !repo_path.exists() {
+    if !tokio::fs::try_exists(repo_path).await.unwrap_or(false) {
         return Ok(vec![]);
     }
     let output = git_cmd(repo_path)
@@ -424,7 +424,7 @@ pub async fn list_branches(
 }
 
 pub async fn list_tags(repo_path: &Path) -> Result<Vec<GitTag>, AppError> {
-    if !repo_path.exists() {
+    if !tokio::fs::try_exists(repo_path).await.unwrap_or(false) {
         return Ok(vec![]);
     }
     let output = git_cmd(repo_path)
@@ -471,7 +471,7 @@ pub async fn list_tree(
 ) -> Result<Vec<GitTreeEntry>, AppError> {
     validate_git_ref(git_ref)?;
     let clean_path = validate_repo_path(subpath)?;
-    if !repo_path.exists() {
+    if !tokio::fs::try_exists(repo_path).await.unwrap_or(false) {
         return Ok(vec![]);
     }
     let spec = if clean_path.is_empty() {
@@ -618,7 +618,7 @@ pub async fn list_commits(
 ) -> Result<Vec<GitCommitSummary>, AppError> {
     validate_git_ref(git_ref)?;
     let clean_path = validate_repo_path(subpath)?;
-    if !repo_path.exists() {
+    if !tokio::fs::try_exists(repo_path).await.unwrap_or(false) {
         return Ok(vec![]);
     }
     let safe_limit = limit.clamp(1, 100).to_string();
@@ -1144,7 +1144,7 @@ async fn merge_in_temp_clone(
     Ok(String::from_utf8_lossy(&sha_out.stdout).trim().to_string())
 }
 
-/// Seeds a bare Git repository with realistic files, a `v1.0.0` tag, and a `feature/oauth-pkce`
+/// Seeds a bare Git repository with realistic files, a `v1.4.0` tag, and a `feature/oauth-pkce`
 /// branch so Code Browser, diffs, tags, archives, and Pull Requests work immediately.
 pub async fn seed_demo_bare_repo(
     repo_path: &Path,
@@ -1218,7 +1218,7 @@ async fn seed_demo_in_temp_clone(
         .map_err(|e| AppError::Internal(format!("git init seed failed: {e}")))?;
 
     let readme = format!(
-        "# {repo_name}\n\nFull-stack Kanbrix Forge+ sample repository for project `{project_key}`.\n\n## Included Showcase\n- Self-hosted Git Smart HTTP & branch protection\n- Pull Request `#1` (`feature/oauth-pkce` -> `main`) with inline comments & AI Code Review\n- Kanbrix Actions workflow (`.kanbrix/workflows/ci.yml`)\n- Package & OCI Container Registry artifacts\n- ForgeFed / ActivityPub federation actor\n"
+        "# {repo_name}\n\nFull-stack Kanbrix v1.4.0 Forge+ sample repository for project `{project_key}`.\n\n## Included Showcase\n- Self-hosted Git Smart HTTP & branch protection\n- Pull Request `#1` (`feature/oauth-pkce` -> `main`) with inline comments & AI Code Review\n- Kanbrix Actions workflow (`.kanbrix/workflows/ci.yml`)\n- Package & OCI Container Registry artifacts (`v1.4.0`)\n- Tiered native Rust in-memory + Redis cache, MariaDB bridge, and zero-npm WASM UI ready\n- ForgeFed / ActivityPub federation actor\n"
     );
     let main_rs = r#"fn main() {
     println!("Kanbrix Forge+ sample service listening on :8080");
@@ -1282,7 +1282,7 @@ jobs:
             String::from_utf8_lossy(&c1.stderr).trim()
         )));
     }
-    let _ = run_git(&["tag", "-a", "v1.0.0", "-m", "Release v1.0.0"])
+    let _ = run_git(&["tag", "-a", "v1.4.0", "-m", "Release v1.4.0"])
         .output()
         .await;
 

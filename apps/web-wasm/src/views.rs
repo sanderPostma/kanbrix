@@ -210,7 +210,9 @@ fn render_projects(state: &AppState) -> String {
         ));
     }
     if cards.is_empty() {
-        cards.push_str("<p class=\"muted\">Create your first project below to start tracking issues.</p>");
+        cards.push_str(
+            "<p class=\"muted\">Create your first project below to start tracking issues.</p>",
+        );
     }
 
     format!(
@@ -575,7 +577,9 @@ fn render_docs(state: &AppState) -> String {
             escape_html(&doc.content),
         )
     } else {
-        String::from("<article class=\"card\"><p class=\"muted\">No docs in this project yet.</p></article>")
+        String::from(
+            "<article class=\"card\"><p class=\"muted\">No docs in this project yet.</p></article>",
+        )
     };
 
     format!(
@@ -648,7 +652,9 @@ fn render_system_status(state: &AppState) -> String {
             subs = s.realtime_subscribers,
         )
     } else {
-        String::from("<section class=\"card\"><p class=\"muted\">Loading system telemetry...</p></section>")
+        String::from(
+            "<section class=\"card\"><p class=\"muted\">Loading system telemetry...</p></section>",
+        )
     };
 
     format!(

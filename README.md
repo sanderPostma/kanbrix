@@ -59,11 +59,11 @@ docker compose up --build --wait
 | API readiness & Prometheus metrics | http://localhost:8080/ready · http://localhost:8080/metrics |
 | Swagger UI | http://localhost:8080/swagger-ui |
 
-## Why Kanbrix v1.3.0?
+## Why Kanbrix v1.4.0?
 
 Everything—including **Keycloak SSO, SCIM 2.0, Private Projects, AI Bot, and MCP**—ships in the AGPL-3.0 open-source build with no feature paywalls.
 
-| Capability | Kanbrix v1.3.0 | Jira Cloud | Linear | Plane (CE) | Forgejo |
+| Capability | Kanbrix v1.4.0 | Jira Cloud | Linear | Plane (CE) | Forgejo |
 | --- | :---: | :---: | :---: | :---: | :---: |
 | Self-hosted single Docker Compose & Helm | Yes | No | No | Yes | Yes |
 | Lightweight Rust + React stack | Yes | — | — | Python/Next | Go |

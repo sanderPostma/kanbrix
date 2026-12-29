@@ -22,7 +22,16 @@ pub async fn list_project_sprints(
         SELECT 1 as ok
         FROM projects p
         JOIN workspace_members wm ON p.workspace_id = wm.workspace_id
-        WHERE p.id = $1 AND wm.user_id = $2
+        WHERE p.id = $1
+          AND wm.user_id = $2
+          AND (
+              NOT p.is_private
+              OR wm.role IN ('Owner', 'Admin')
+              OR EXISTS (
+                  SELECT 1 FROM project_members pm
+                  WHERE pm.project_id = p.id AND pm.user_id = $2
+              )
+          )
         "#,
         project_id,
         auth_user.id
@@ -84,7 +93,16 @@ pub async fn create_sprint(
         SELECT p.workspace_id, wm.role, p.sprint_enabled
         FROM projects p
         JOIN workspace_members wm ON p.workspace_id = wm.workspace_id
-        WHERE p.id = $1 AND wm.user_id = $2
+        WHERE p.id = $1
+          AND wm.user_id = $2
+          AND (
+              NOT p.is_private
+              OR wm.role IN ('Owner', 'Admin')
+              OR EXISTS (
+                  SELECT 1 FROM project_members pm
+                  WHERE pm.project_id = p.id AND pm.user_id = $2
+              )
+          )
         "#,
         project_id,
         auth_user.id
@@ -153,7 +171,16 @@ pub async fn start_sprint(
         FROM sprints s
         JOIN projects p ON s.project_id = p.id
         JOIN workspace_members wm ON p.workspace_id = wm.workspace_id
-        WHERE s.id = $1 AND wm.user_id = $2
+        WHERE s.id = $1
+          AND wm.user_id = $2
+          AND (
+              NOT p.is_private
+              OR wm.role IN ('Owner', 'Admin')
+              OR EXISTS (
+                  SELECT 1 FROM project_members pm
+                  WHERE pm.project_id = p.id AND pm.user_id = $2
+              )
+          )
         "#,
         sprint_id,
         auth_user.id
@@ -217,7 +244,16 @@ pub async fn complete_sprint(
             FROM sprints s
             JOIN projects p ON s.project_id = p.id
             JOIN workspace_members wm ON p.workspace_id = wm.workspace_id
-            WHERE s.id = $1 AND wm.user_id = $2
+            WHERE s.id = $1
+          AND wm.user_id = $2
+          AND (
+              NOT p.is_private
+              OR wm.role IN ('Owner', 'Admin')
+              OR EXISTS (
+                  SELECT 1 FROM project_members pm
+                  WHERE pm.project_id = p.id AND pm.user_id = $2
+              )
+          )
             "#,
         )
         .bind(sprint_id)

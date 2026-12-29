@@ -1,6 +1,6 @@
 -- ============================================================================
 -- Kanbrix Complete MariaDB 10.11+ / 11.x Compatibility Schema
--- Auto-generated from 53 PostgreSQL migrations in apps/api/migrations/
+-- Auto-generated from 55 PostgreSQL migrations in apps/api/migrations/
 -- Regenerate with: node scripts/generate-mariadb-schema.mjs
 -- ============================================================================
 
@@ -10,7 +10,7 @@ SET foreign_key_checks = 0;
 SET sql_mode = 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION,ANSI_QUOTES';
 
 -- SQLx migrations ledger (pre-populated so kanbrix-api via kanbrix-mariadb-bridge
--- recognizes all 53 schema revisions as applied).
+-- recognizes all 55 schema revisions as applied).
 CREATE TABLE IF NOT EXISTS _sqlx_migrations (
     version BIGINT PRIMARY KEY,
     description TEXT NOT NULL,
@@ -1455,6 +1455,12 @@ ALTER TABLE comments ADD COLUMN IF NOT EXISTS external_id VARCHAR(255);
 CREATE INDEX IF NOT EXISTS idx_comments_issue_external
     ON comments(issue_id, external_id);
 
+-- Migration: 20261217110000_attachment_external_ids.sql
+ALTER TABLE attachments ADD COLUMN IF NOT EXISTS external_id VARCHAR(255);
+
+CREATE INDEX IF NOT EXISTS idx_attachments_issue_external
+    ON attachments(issue_id, external_id);
+
 -- Migration: 20261218110000_sprint_external_ids.sql
 ALTER TABLE sprints
     ADD COLUMN IF NOT EXISTS external_id VARCHAR(128),
@@ -1464,6 +1470,16 @@ ALTER TABLE sprints
 
 CREATE INDEX IF NOT EXISTS idx_sprints_project_external_id
     ON sprints (project_id, external_source, external_id);
+
+-- Migration: 20261222000000_issue_key_history.sql
+CREATE INDEX IF NOT EXISTS issue_key_redirects_key_idx
+    ON issue_key_redirects (workspace_id, old_key);
+
+CREATE INDEX IF NOT EXISTS issue_key_redirects_issue_id_idx
+    ON issue_key_redirects (issue_id);
+
+ALTER TABLE issue_key_redirects
+    ALTER reason DROP DEFAULT;
 
 -- ============================================================================
 -- MariaDB Stored Functions (PostgreSQL compatibility equivalents)
@@ -1569,6 +1585,8 @@ INSERT IGNORE INTO _sqlx_migrations (version, description, success, checksum, ex
 INSERT IGNORE INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (20261208060000, 'forge phase5 package registry', 1, UNHEX('a1af70eff0734d8d44537fcf6b3920410105dd7808bcef0941425d29a343b0f622cb4d120678fb7e886d0d0c39cfec8d'), 0);
 INSERT IGNORE INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (20261208070000, 'forge phase6 federation enterprise', 1, UNHEX('873b27ccebbf948decd815468540f73d910fab875dc3f14f852fe14dcff6f448ef12cf62884de06bd6486d3127e5c191'), 0);
 INSERT IGNORE INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (20261217100000, 'import external ids', 1, UNHEX('f275a162556d0b2b20efa22f037a631879b4994bd58875f9a2397f697023104bb1c875aed7593e6433c0fdc4ffd910b1'), 0);
+INSERT IGNORE INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (20261217110000, 'attachment external ids', 1, UNHEX('3e505dc77df0153a10dedc82e9668414ab2cc40aa039bddb11cf180012e95d11d0d1fa779a7721f6280221121ecc739e'), 0);
 INSERT IGNORE INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (20261218110000, 'sprint external ids', 1, UNHEX('6fafce9cccbf7a61c074d3958e13f79f25dac3ed7eba364b6ff7b48d00cf741443c88cca5fe9aab38f208d09d8bc59b7'), 0);
+INSERT IGNORE INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (20261222000000, 'issue key history', 1, UNHEX('2a822911c707e0f54b5f07fe66f199e5e4494560469e847e56ddf1b22c17f169d252b332f2426bb5c7de04b7ff761026'), 0);
 
 SET foreign_key_checks = 1;

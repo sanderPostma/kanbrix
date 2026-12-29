@@ -29,7 +29,16 @@ pub async fn list_comments(
         FROM issues i
         JOIN projects p ON i.project_id = p.id
         JOIN workspace_members wm ON p.workspace_id = wm.workspace_id
-        WHERE i.id = $1 AND wm.user_id = $2
+        WHERE i.id = $1
+          AND wm.user_id = $2
+          AND (
+              NOT p.is_private
+              OR wm.role IN ('Owner', 'Admin')
+              OR EXISTS (
+                  SELECT 1 FROM project_members pm
+                  WHERE pm.project_id = p.id AND pm.user_id = $2
+              )
+          )
         "#,
         issue_id,
         auth_user.id
@@ -178,7 +187,17 @@ pub async fn create_comment(
         FROM issues i
         JOIN projects p ON i.project_id = p.id
         JOIN workspace_members wm ON p.workspace_id = wm.workspace_id
-        WHERE i.id = $1 AND wm.user_id = $2 AND i.archived_at IS NULL
+        WHERE i.id = $1
+          AND wm.user_id = $2
+          AND i.archived_at IS NULL
+          AND (
+              NOT p.is_private
+              OR wm.role IN ('Owner', 'Admin')
+              OR EXISTS (
+                  SELECT 1 FROM project_members pm
+                  WHERE pm.project_id = p.id AND pm.user_id = $2
+              )
+          )
         "#,
         )
         .bind(issue_id)
@@ -302,7 +321,18 @@ pub async fn update_comment(
         JOIN projects p ON i.project_id = p.id
         JOIN workspace_members wm ON p.workspace_id = wm.workspace_id
         JOIN users u ON c.author_id = u.id
-        WHERE c.id = $1 AND c.issue_id = $2 AND wm.user_id = $3 AND i.archived_at IS NULL
+        WHERE c.id = $1
+          AND c.issue_id = $2
+          AND wm.user_id = $3
+          AND i.archived_at IS NULL
+          AND (
+              NOT p.is_private
+              OR wm.role IN ('Owner', 'Admin')
+              OR EXISTS (
+                  SELECT 1 FROM project_members pm
+                  WHERE pm.project_id = p.id AND pm.user_id = $3
+              )
+          )
         "#,
     )
     .bind(comment_id)
@@ -389,7 +419,18 @@ pub async fn delete_comment(
         JOIN issues i ON c.issue_id = i.id
         JOIN projects p ON i.project_id = p.id
         JOIN workspace_members wm ON p.workspace_id = wm.workspace_id
-        WHERE c.id = $1 AND c.issue_id = $2 AND wm.user_id = $3 AND i.archived_at IS NULL
+        WHERE c.id = $1
+          AND c.issue_id = $2
+          AND wm.user_id = $3
+          AND i.archived_at IS NULL
+          AND (
+              NOT p.is_private
+              OR wm.role IN ('Owner', 'Admin')
+              OR EXISTS (
+                  SELECT 1 FROM project_members pm
+                  WHERE pm.project_id = p.id AND pm.user_id = $3
+              )
+          )
         "#,
     )
     .bind(comment_id)

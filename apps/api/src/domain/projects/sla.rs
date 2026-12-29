@@ -81,7 +81,15 @@ async fn require_project_role(
         "SELECT m.role
          FROM projects p
          JOIN workspace_members m ON m.workspace_id = p.workspace_id AND m.user_id = $2
-         WHERE p.id = $1",
+         WHERE p.id = $1
+           AND (
+               NOT p.is_private
+               OR m.role IN ('Owner', 'Admin')
+               OR EXISTS (
+                   SELECT 1 FROM project_members pm
+                   WHERE pm.project_id = p.id AND pm.user_id = $2
+               )
+           )",
     )
     .bind(project_id)
     .bind(user_id)
@@ -131,6 +139,8 @@ pub async fn save_policies(
         ));
     }
 
+    let mut deduped: Vec<(&'static str, i32, i32, bool)> =
+        Vec::with_capacity(payload.policies.len());
     for item in &payload.policies {
         let priority = normalize_priority(&item.priority)?;
         if item.first_response_minutes <= 0 || item.resolution_minutes <= 0 {
@@ -138,10 +148,35 @@ pub async fn save_policies(
                 "SLA durations must be positive numbers of minutes".into(),
             ));
         }
+        if let Some(existing) = deduped.iter_mut().find(|(p, _, _, _)| *p == priority) {
+            *existing = (
+                priority,
+                item.first_response_minutes,
+                item.resolution_minutes,
+                item.enabled,
+            );
+        } else {
+            deduped.push((
+                priority,
+                item.first_response_minutes,
+                item.resolution_minutes,
+                item.enabled,
+            ));
+        }
+    }
+
+    if !deduped.is_empty() {
+        let priorities: Vec<&str> = deduped.iter().map(|(p, _, _, _)| *p).collect();
+        let first_responses: Vec<i32> = deduped.iter().map(|(_, fr, _, _)| *fr).collect();
+        let resolutions: Vec<i32> = deduped.iter().map(|(_, _, r, _)| *r).collect();
+        let enabled_flags: Vec<bool> = deduped.iter().map(|(_, _, _, en)| *en).collect();
+
         sqlx::query(
             "INSERT INTO project_sla_policies
                 (project_id, priority, first_response_minutes, resolution_minutes, enabled, updated_at)
-             VALUES ($1, $2, $3, $4, $5, NOW())
+             SELECT $1, u.priority, u.first_response_minutes, u.resolution_minutes, u.enabled, NOW()
+             FROM unnest($2::text[], $3::int4[], $4::int4[], $5::bool[])
+                 AS u(priority, first_response_minutes, resolution_minutes, enabled)
              ON CONFLICT (project_id, priority) DO UPDATE SET
                 first_response_minutes = EXCLUDED.first_response_minutes,
                 resolution_minutes = EXCLUDED.resolution_minutes,
@@ -149,10 +184,10 @@ pub async fn save_policies(
                 updated_at = NOW()",
         )
         .bind(project_id)
-        .bind(priority)
-        .bind(item.first_response_minutes)
-        .bind(item.resolution_minutes)
-        .bind(item.enabled)
+        .bind(&priorities)
+        .bind(&first_responses)
+        .bind(&resolutions)
+        .bind(&enabled_flags)
         .execute(&mut *tx)
         .await?;
     }

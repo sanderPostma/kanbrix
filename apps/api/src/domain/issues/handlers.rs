@@ -96,13 +96,15 @@ async fn replace_issue_assignees(
         .await
         .map_err(AppError::DatabaseError)?;
 
-    for (pos, uid) in deduped.iter().enumerate() {
+    if !deduped.is_empty() {
         sqlx::query(
-            "INSERT INTO issue_assignees (issue_id, user_id, position) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+            "INSERT INTO issue_assignees (issue_id, user_id, position)
+             SELECT $1, u.user_id, (u.ord - 1)::int
+             FROM unnest($2::uuid[]) WITH ORDINALITY AS u(user_id, ord)
+             ON CONFLICT DO NOTHING",
         )
         .bind(issue_id)
-        .bind(uid)
-        .bind(pos as i32)
+        .bind(&deduped)
         .execute(&mut **tx)
         .await
         .map_err(AppError::DatabaseError)?;
@@ -127,7 +129,16 @@ pub async fn list_project_issues(
         SELECT 1 as ok
         FROM projects p
         JOIN workspace_members wm ON p.workspace_id = wm.workspace_id
-        WHERE p.id = $1 AND wm.user_id = $2
+        WHERE p.id = $1
+          AND wm.user_id = $2
+          AND (
+              NOT p.is_private
+              OR wm.role IN ('Owner', 'Admin')
+              OR EXISTS (
+                  SELECT 1 FROM project_members pm
+                  WHERE pm.project_id = p.id AND pm.user_id = $2
+              )
+          )
         "#,
         project_id,
         auth_user.id
@@ -275,8 +286,10 @@ pub async fn list_project_issues(
 
     let issue_ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
     let mut labels_map: HashMap<Uuid, Vec<Label>> = HashMap::new();
+    let mut assignees_map: HashMap<Uuid, Vec<IssueAssignee>> = HashMap::new();
+    let mut subtask_counts: HashMap<Uuid, (i64, i64)> = HashMap::new();
     if !issue_ids.is_empty() {
-        let all_labels = sqlx::query_as::<_, (Uuid, Uuid, Uuid, String, String)>(
+        let labels_fut = sqlx::query_as::<_, (Uuid, Uuid, Uuid, String, String)>(
             r#"
             SELECT il.issue_id, l.id, l.workspace_id, l.name, l.color
             FROM issue_labels il
@@ -286,22 +299,9 @@ pub async fn list_project_issues(
             "#,
         )
         .bind(&issue_ids)
-        .fetch_all(&state.pool)
-        .await
-        .map_err(AppError::DatabaseError)?;
-        for (issue_id, id, workspace_id, name, color) in all_labels {
-            labels_map.entry(issue_id).or_default().push(Label {
-                id,
-                workspace_id,
-                name,
-                color,
-            });
-        }
-    }
+        .fetch_all(&state.pool);
 
-    let mut assignees_map: HashMap<Uuid, Vec<IssueAssignee>> = HashMap::new();
-    if !issue_ids.is_empty() {
-        let all_assignees = sqlx::query_as::<_, (Uuid, Uuid, String, Option<String>)>(
+        let assignees_fut = sqlx::query_as::<_, (Uuid, Uuid, String, Option<String>)>(
             r#"
             SELECT ia.issue_id, u.id AS user_id, u.name, u.avatar_url
             FROM issue_assignees ia
@@ -311,25 +311,9 @@ pub async fn list_project_issues(
             "#,
         )
         .bind(&issue_ids)
-        .fetch_all(&state.pool)
-        .await
-        .map_err(AppError::DatabaseError)?;
+        .fetch_all(&state.pool);
 
-        for (issue_id, user_id, name, avatar_url) in all_assignees {
-            assignees_map
-                .entry(issue_id)
-                .or_default()
-                .push(IssueAssignee {
-                    user_id,
-                    name,
-                    avatar_url,
-                });
-        }
-    }
-
-    let mut subtask_counts: HashMap<Uuid, (i64, i64)> = HashMap::new();
-    if !issue_ids.is_empty() {
-        let counts: Vec<(Uuid, i64, i64)> = sqlx::query_as(
+        let subtasks_fut = sqlx::query_as::<_, (Uuid, i64, i64)>(
             r#"
             SELECT c.parent_issue_id,
                    COUNT(*)::bigint AS total,
@@ -343,9 +327,30 @@ pub async fn list_project_issues(
             "#,
         )
         .bind(&issue_ids)
-        .fetch_all(&state.pool)
-        .await
-        .map_err(AppError::DatabaseError)?;
+        .fetch_all(&state.pool);
+
+        let (all_labels, all_assignees, counts) =
+            tokio::try_join!(labels_fut, assignees_fut, subtasks_fut)
+                .map_err(AppError::DatabaseError)?;
+
+        for (issue_id, id, workspace_id, name, color) in all_labels {
+            labels_map.entry(issue_id).or_default().push(Label {
+                id,
+                workspace_id,
+                name,
+                color,
+            });
+        }
+        for (issue_id, user_id, name, avatar_url) in all_assignees {
+            assignees_map
+                .entry(issue_id)
+                .or_default()
+                .push(IssueAssignee {
+                    user_id,
+                    name,
+                    avatar_url,
+                });
+        }
         for (parent_id, total, done) in counts {
             subtask_counts.insert(parent_id, (total, done));
         }
@@ -478,7 +483,16 @@ pub async fn create_issue(
         SELECT p.workspace_id, p.project_key, wm.role
         FROM projects p
         JOIN workspace_members wm ON p.workspace_id = wm.workspace_id
-        WHERE p.id = $1 AND wm.user_id = $2
+        WHERE p.id = $1
+          AND wm.user_id = $2
+          AND (
+              NOT p.is_private
+              OR wm.role IN ('Owner', 'Admin')
+              OR EXISTS (
+                  SELECT 1 FROM project_members pm
+                  WHERE pm.project_id = p.id AND pm.user_id = $2
+              )
+          )
         "#,
         project_id,
         auth_user.id
@@ -846,7 +860,17 @@ pub async fn get_issue(
         JOIN issue_statuses s ON i.status_id = s.id
         LEFT JOIN users u_assignee ON i.assignee_id = u_assignee.id
         JOIN users u_reporter ON i.reporter_id = u_reporter.id
-        WHERE i.id = $1 AND wm.user_id = $2 AND i.archived_at IS NULL
+        WHERE i.id = $1
+          AND wm.user_id = $2
+          AND i.archived_at IS NULL
+          AND (
+              NOT p.is_private
+              OR wm.role IN ('Owner', 'Admin')
+              OR EXISTS (
+                  SELECT 1 FROM project_members pm
+                  WHERE pm.project_id = p.id AND pm.user_id = $2
+              )
+          )
         "#,
         issue_id,
         auth_user.id
@@ -978,7 +1002,17 @@ pub async fn update_issue(
         FROM issues i
         JOIN projects p ON i.project_id = p.id
         JOIN workspace_members wm ON p.workspace_id = wm.workspace_id
-        WHERE i.id = $1 AND wm.user_id = $2 AND i.archived_at IS NULL
+        WHERE i.id = $1
+          AND wm.user_id = $2
+          AND i.archived_at IS NULL
+          AND (
+              NOT p.is_private
+              OR wm.role IN ('Owner', 'Admin')
+              OR EXISTS (
+                  SELECT 1 FROM project_members pm
+                  WHERE pm.project_id = p.id AND pm.user_id = $2
+              )
+          )
         "#,
     )
     .bind(issue_id)
@@ -1243,7 +1277,17 @@ pub async fn reorder_issue(
         FROM issues i
         JOIN projects p ON i.project_id = p.id
         JOIN workspace_members wm ON p.workspace_id = wm.workspace_id
-        WHERE i.id = $1 AND wm.user_id = $2 AND i.archived_at IS NULL
+        WHERE i.id = $1
+          AND wm.user_id = $2
+          AND i.archived_at IS NULL
+          AND (
+              NOT p.is_private
+              OR wm.role IN ('Owner', 'Admin')
+              OR EXISTS (
+                  SELECT 1 FROM project_members pm
+                  WHERE pm.project_id = p.id AND pm.user_id = $2
+              )
+          )
         "#,
     )
     .bind(issue_id)
@@ -1295,7 +1339,16 @@ pub async fn delete_issue(
         FROM issues i
         JOIN projects p ON i.project_id = p.id
         JOIN workspace_members wm ON p.workspace_id = wm.workspace_id
-        WHERE i.id = $1 AND wm.user_id = $2
+        WHERE i.id = $1
+          AND wm.user_id = $2
+          AND (
+              NOT p.is_private
+              OR wm.role IN ('Owner', 'Admin')
+              OR EXISTS (
+                  SELECT 1 FROM project_members pm
+                  WHERE pm.project_id = p.id AND pm.user_id = $2
+              )
+          )
         "#,
         issue_id,
         auth_user.id
@@ -1357,7 +1410,16 @@ pub async fn issue_counts(
          FROM projects p JOIN workspace_members m ON m.workspace_id = p.workspace_id AND m.user_id = $2
          LEFT JOIN issues i ON i.project_id = p.id AND i.archived_at IS NULL
          LEFT JOIN issue_statuses s ON s.id = i.status_id
-         WHERE p.id = $1 GROUP BY p.id"
+         WHERE p.id = $1
+           AND (
+               NOT p.is_private
+               OR m.role IN ('Owner', 'Admin')
+               OR EXISTS (
+                   SELECT 1 FROM project_members pm
+                   WHERE pm.project_id = p.id AND pm.user_id = $2
+               )
+           )
+         GROUP BY p.id"
     ).bind(project_id).bind(auth_user.id).bind(filters.sprint_id).fetch_optional(&state.pool).await?
      .ok_or_else(|| AppError::NotFound("Project not found".into()))?;
     Ok(Json(counts))

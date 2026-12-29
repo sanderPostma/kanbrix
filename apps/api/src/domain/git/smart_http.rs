@@ -326,7 +326,7 @@ pub async fn info_refs(
     };
 
     let disk_path = engine::repo_disk_path(repo.workspace_id, repo.id);
-    if !disk_path.exists() {
+    if !tokio::fs::try_exists(&disk_path).await.unwrap_or(false) {
         return (StatusCode::NOT_FOUND, "Bare repository missing on disk\n").into_response();
     }
 

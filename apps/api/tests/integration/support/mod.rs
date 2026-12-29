@@ -62,6 +62,7 @@ pub fn test_config() -> AppConfig {
         database_max_connections: 4,
         database_min_connections: 1,
         frontend_static_dir: None,
+        metrics_token: None,
         session_ttl_hours: 1,
         cookie_secure: false,
         cookie_same_site: "lax".into(),

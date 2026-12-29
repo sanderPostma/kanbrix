@@ -13,8 +13,32 @@ async fn access(
     project: Uuid,
     user: Uuid,
 ) -> Result<(Uuid, String, bool), AppError> {
-    sqlx::query_as("SELECT p.workspace_id,m.role,m.role='Member' AND EXISTS(SELECT 1 FROM project_members pm WHERE pm.project_id=p.id AND pm.user_id=$2 AND pm.role='Admin') FROM projects p JOIN workspace_members m ON p.workspace_id=m.workspace_id AND m.user_id=$2 WHERE p.id=$1 FOR SHARE OF m")
-      .bind(project).bind(user).fetch_optional(conn).await?.ok_or_else(||AppError::NotFound("Project unavailable".into()))
+    sqlx::query_as(
+        "SELECT p.workspace_id,
+                m.role,
+                m.role = 'Member'
+                    AND EXISTS(
+                        SELECT 1 FROM project_members pm
+                        WHERE pm.project_id = p.id AND pm.user_id = $2 AND pm.role = 'Admin'
+                    )
+         FROM projects p
+         JOIN workspace_members m ON p.workspace_id = m.workspace_id AND m.user_id = $2
+         WHERE p.id = $1
+           AND (
+               NOT p.is_private
+               OR m.role IN ('Owner', 'Admin')
+               OR EXISTS(
+                   SELECT 1 FROM project_members pm
+                   WHERE pm.project_id = p.id AND pm.user_id = $2
+               )
+           )
+         FOR SHARE OF m",
+    )
+    .bind(project)
+    .bind(user)
+    .fetch_optional(conn)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Project unavailable".into()))
 }
 pub async fn read(
     user: AuthenticatedUser,

@@ -222,10 +222,12 @@ impl<'a> Parser<'a> {
                         {
                             self.pos += 2;
                             let low = self.parse_hex4()?;
-                            let combined =
-                                0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
-                            if let Some(c) = char::from_u32(combined) {
-                                out.push(c);
+                            if (0xDC00..=0xDFFF).contains(&low) {
+                                let combined = 0x10000
+                                    + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                                if let Some(c) = char::from_u32(combined) {
+                                    out.push(c);
+                                }
                             }
                         } else if let Some(c) = char::from_u32(code as u32) {
                             out.push(c);
