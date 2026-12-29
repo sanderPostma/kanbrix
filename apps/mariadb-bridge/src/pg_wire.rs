@@ -116,10 +116,10 @@ where
         Err(e) => return Err(e),
     }
     let len = stream.read_i32().await?;
-    if len < 4 {
+    if !(4..=64 * 1024 * 1024).contains(&len) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "invalid message length",
+            "invalid or oversized message length",
         ));
     }
     let body_len = (len - 4) as usize;

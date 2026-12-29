@@ -7,8 +7,18 @@ WORKDIR /app
 COPY apps/web-wasm ./apps/web-wasm
 RUN cargo build --manifest-path apps/web-wasm/Cargo.toml --target wasm32-unknown-unknown --release
 
-FROM nginx:1.27-alpine
+FROM nginxinc/nginx-unprivileged:1.27-alpine
+
+USER root
+RUN --mount=type=bind,source=deploy/upgrade-alpine-openssl.sh,target=/tmp/upgrade-openssl.sh \
+    sh /tmp/upgrade-openssl.sh
+
 COPY deploy/nginx.conf /etc/nginx/conf.d/default.conf
 COPY apps/web-wasm/static/ /usr/share/nginx/html/
 COPY --from=builder /app/apps/web-wasm/target/wasm32-unknown-unknown/release/kanbrix_web_wasm.wasm /usr/share/nginx/html/kanbrix_web_wasm.wasm
+
+USER 101
+
 EXPOSE 8080
+
+CMD ["nginx", "-g", "daemon off;"]

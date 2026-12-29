@@ -407,6 +407,27 @@ impl InMemoryBytesCache {
         removed
     }
 
+    pub fn remove_prefix(&self, prefix: &str) -> usize {
+        let mut guard = self.store.write().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<String> = guard
+            .entries
+            .keys()
+            .filter(|k| k.starts_with(prefix))
+            .cloned()
+            .collect();
+        let mut removed = 0usize;
+        for key in keys {
+            if let Some(entry) = guard.entries.remove(&key) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(entry.value.len());
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            self.removals.fetch_add(removed as u64, Ordering::Relaxed);
+        }
+        removed
+    }
+
     pub fn clear(&self) {
         let mut guard = self.store.write().unwrap_or_else(|e| e.into_inner());
         guard.entries.clear();
@@ -760,6 +781,7 @@ impl Cache {
         }
         if self.backend.uses_memory() {
             self.memory.remove_prefix(prefix);
+            self.files.remove_prefix(prefix);
         }
     }
 

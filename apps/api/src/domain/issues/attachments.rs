@@ -301,9 +301,9 @@ pub async fn remove(
         .await
         .map_err(storage_error)?;
     let meta_key = format!("kanbrix:v1:attachment:meta:{issue}:{id}");
-    let blob_key = format!("kanbrix:v1:attachment:blob:{key}");
+    let blob_prefix = format!("kanbrix:v1:attachment:blob:{key}:");
     s.cache.del(&meta_key).await;
-    s.cache.del_bytes(&blob_key).await;
+    s.cache.del_prefix(&blob_prefix).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -315,52 +315,47 @@ async fn file_response(
     method: &Method,
     request_headers: &HeaderMap,
 ) -> Result<Response, StorageError> {
-    let blob_key = format!("kanbrix:v1:attachment:blob:{key}");
-    let cached = cache.get_bytes(&blob_key).await;
-    let (status, content_range, length, body) = if let Some(cached) = cached {
-        let total = cached.len() as u64;
-        let range = if method == Method::GET {
-            ByteRange::from_headers(request_headers, total)
-        } else {
-            ByteRange::Full
+    let store = storage::from_env()?;
+    let (total, mtime_nanos) = if let Some(path) = store.local_path(key) {
+        let meta = tokio::fs::metadata(&path).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                StorageError::NotFound
+            } else {
+                StorageError::Io(e)
+            }
+        })?;
+        let nanos = match meta.modified() {
+            Ok(modified) => modified
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+            Err(_) => 0,
         };
-        match range {
-            ByteRange::Full if method == Method::HEAD => {
-                (StatusCode::OK, None, total, Body::empty())
-            }
-            ByteRange::Full => (StatusCode::OK, None, total, Body::from(cached)),
-            ByteRange::Partial(range) => {
-                let content_range = format!("bytes {}-{}/{total}", range.start, range.end - 1);
-                let length = range.end - range.start;
-                let slice = cached.slice(range.start as usize..range.end as usize);
-                (
-                    StatusCode::PARTIAL_CONTENT,
-                    Some(content_range),
-                    length,
-                    Body::from(slice),
-                )
-            }
-            ByteRange::Unsatisfiable => (
-                StatusCode::RANGE_NOT_SATISFIABLE,
-                Some(format!("bytes */{total}")),
-                0,
-                Body::empty(),
-            ),
-        }
+        (meta.len(), nanos)
     } else {
-        let store = storage::from_env()?;
-        let total = store.size(key).await?;
-        // HTTP defines ranges for GET only.
-        let range = if method == Method::GET {
-            ByteRange::from_headers(request_headers, total)
-        } else {
-            ByteRange::Full
-        };
-        match range {
-            ByteRange::Full if method == Method::HEAD => {
-                (StatusCode::OK, None, total, Body::empty())
-            }
-            ByteRange::Full if total <= cache.max_file_bytes() as u64 => {
+        (store.size(key).await?, 0)
+    };
+    // HTTP defines ranges for GET only.
+    let range = if method == Method::GET {
+        ByteRange::from_headers(request_headers, total)
+    } else {
+        ByteRange::Full
+    };
+    let blob_key = format!("kanbrix:v1:attachment:blob:{key}:{total}:{mtime_nanos}");
+    let cached = if total <= cache.max_file_bytes() as u64 {
+        cache
+            .get_bytes(&blob_key)
+            .await
+            .filter(|data| data.len() as u64 == total)
+    } else {
+        None
+    };
+    let (status, content_range, length, body) = match range {
+        ByteRange::Full if method == Method::HEAD => (StatusCode::OK, None, total, Body::empty()),
+        ByteRange::Full => {
+            if let Some(data) = cached {
+                (StatusCode::OK, None, total, Body::from(data))
+            } else if total <= cache.max_file_bytes() as u64 {
                 let mut stream = store.get_stream(key).await?.stream;
                 let mut buf = Vec::with_capacity(total as usize);
                 while let Some(chunk) = stream.try_next().await? {
@@ -369,29 +364,32 @@ async fn file_response(
                 let data = bytes::Bytes::from(buf);
                 cache.put_bytes(&blob_key, data.clone()).await;
                 (StatusCode::OK, None, total, Body::from(data))
-            }
-            ByteRange::Full => {
+            } else {
                 let body = Body::from_stream(store.get_stream(key).await?.stream);
                 (StatusCode::OK, None, total, body)
             }
-            ByteRange::Partial(range) => {
-                let content_range = format!("bytes {}-{}/{total}", range.start, range.end - 1);
-                let length = range.end - range.start;
-                let body = Body::from_stream(store.get_range_stream(key, range).await?.stream);
-                (
-                    StatusCode::PARTIAL_CONTENT,
-                    Some(content_range),
-                    length,
-                    body,
-                )
-            }
-            ByteRange::Unsatisfiable => (
-                StatusCode::RANGE_NOT_SATISFIABLE,
-                Some(format!("bytes */{total}")),
-                0,
-                Body::empty(),
-            ),
         }
+        ByteRange::Partial(range) => {
+            let content_range = format!("bytes {}-{}/{total}", range.start, range.end - 1);
+            let length = range.end - range.start;
+            let body = if let Some(data) = cached {
+                Body::from(data.slice(range.start as usize..range.end as usize))
+            } else {
+                Body::from_stream(store.get_range_stream(key, range).await?.stream)
+            };
+            (
+                StatusCode::PARTIAL_CONTENT,
+                Some(content_range),
+                length,
+                body,
+            )
+        }
+        ByteRange::Unsatisfiable => (
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            Some(format!("bytes */{total}")),
+            0,
+            Body::empty(),
+        ),
     };
 
     let mut response = Response::new(body);
