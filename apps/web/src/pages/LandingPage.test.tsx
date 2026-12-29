@@ -1,7 +1,14 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
-import { expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { api } from "../lib/api";
 import { LandingPage } from "./LandingPage";
+
+vi.mock("../lib/api", () => ({ api: { auth: { oidcConfig: vi.fn() } } }));
+
+beforeEach(() => {
+  vi.mocked(api.auth.oidcConfig).mockReset().mockResolvedValue({ enabled: false, registration_enabled: true });
+});
 
 it("completes and reopens the release from the landing page controls", () => {
   render(<MemoryRouter><LandingPage marketingOnly /></MemoryRouter>);
@@ -28,4 +35,39 @@ it("keeps the hero workflow and board in sync when either moves the issue", () =
   fireEvent.click(stages.getByRole("button", { name: "To do" }));
   expect(stages.getByRole("button", { name: "To do" })).toHaveAttribute("aria-pressed", "true");
   expect(board.getByRole("button", { name: "Write release notes: advance to In progress" })).toBeInTheDocument();
+});
+
+describe("sign-up button", () => {
+  const signUp = { name: "Create an account" };
+  const hero = () => within(screen.getByRole("heading", { level: 1 }).parentElement as HTMLElement);
+
+  it("invites visitors to create an account when registration is open", async () => {
+    render(<MemoryRouter><LandingPage/></MemoryRouter>);
+    expect(await hero().findByRole("link", signUp)).toHaveAttribute("href", "/register");
+  });
+
+  it("offers sign-in instead when registration is closed", async () => {
+    vi.mocked(api.auth.oidcConfig).mockResolvedValue({ enabled: false, registration_enabled: false });
+    render(<MemoryRouter><LandingPage/></MemoryRouter>);
+    expect(await hero().findByRole("link", { name: "Sign in" })).toHaveAttribute("href", "/login");
+    expect(screen.queryByRole("link", signUp)).not.toBeInTheDocument();
+  });
+
+  it("does not show the button before the setting is known", async () => {
+    vi.mocked(api.auth.oidcConfig).mockReturnValue(new Promise(() => undefined));
+    render(<MemoryRouter><LandingPage/></MemoryRouter>);
+    expect(hero().queryByRole("link", signUp)).not.toBeInTheDocument();
+  });
+
+  it("falls back to the sign-up button when the setting cannot be read", async () => {
+    vi.mocked(api.auth.oidcConfig).mockRejectedValue(new Error("offline"));
+    render(<MemoryRouter><LandingPage/></MemoryRouter>);
+    expect(await hero().findByRole("link", signUp)).toBeInTheDocument();
+  });
+
+  it("does not call the API on the marketing site", () => {
+    render(<MemoryRouter><LandingPage marketingOnly/></MemoryRouter>);
+    expect(api.auth.oidcConfig).not.toHaveBeenCalled();
+    expect(screen.queryByRole("link", signUp)).not.toBeInTheDocument();
+  });
 });

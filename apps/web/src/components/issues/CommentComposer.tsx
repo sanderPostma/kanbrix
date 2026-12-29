@@ -18,6 +18,8 @@ interface CommentComposerProps {
   onChange: (value: string) => void;
   onSubmit: () => Promise<void>;
   submitting: boolean;
+  uploadPending: boolean;
+  onUploadPendingChange: (pending: boolean) => void;
   userName: string;
   userAvatarUrl?: string | null;
   members: WorkspaceMember[];
@@ -31,6 +33,8 @@ export function CommentComposer({
   onChange,
   onSubmit,
   submitting,
+  uploadPending,
+  onUploadPendingChange,
   userName,
   userAvatarUrl,
   members,
@@ -101,10 +105,11 @@ export function CommentComposer({
             mentionMembers={members}
             mentionDocs={docs}
             showMentionShortcuts
+            onPendingChange={onUploadPendingChange}
           />
 
           <div className="flex items-center gap-2">
-            <Button size="sm" type="button" onClick={onSubmit} isLoading={submitting} disabled={!value.trim()}>
+            <Button size="sm" type="button" onClick={onSubmit} isLoading={submitting} disabled={!value.trim() || uploadPending}>
               Save
             </Button>
             <Button

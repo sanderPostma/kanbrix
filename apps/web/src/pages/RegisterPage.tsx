@@ -1,6 +1,6 @@
 import type React from "react";
 import { useEffect, useState } from "react";
-import { Link, useLocation, useNavigate } from "react-router-dom";
+import { Link, Navigate, useLocation, useNavigate } from "react-router-dom";
 import { Input } from "../components/ui/Input";
 import { Button } from "../components/ui/Button";
 import { useAuth } from "../context/AuthContext";
@@ -27,8 +27,10 @@ export function RegisterPage() {
     enabled: boolean;
     provider_name?: string;
     local_login_enabled?: boolean;
+    registration_enabled?: boolean;
   }>({ enabled: false, local_login_enabled: true });
   const localLoginEnabled = !sso.enabled || sso.local_login_enabled !== false;
+  const registrationClosed = localLoginEnabled && sso.registration_enabled === false && !invitationToken;
 
   useEffect(() => {
     let active = true;
@@ -57,6 +59,10 @@ export function RegisterPage() {
       setIsLoading(false);
     }
   };
+
+  if (registrationClosed) {
+    return <Navigate to={{ pathname: "/login", hash, search }} state={state} replace />;
+  }
 
   return (
     <div className="min-h-dvh bg-gradient-to-b from-primary/[0.05] via-background to-background flex flex-col items-center justify-center p-4">

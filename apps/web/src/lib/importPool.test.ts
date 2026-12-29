@@ -54,6 +54,25 @@ describe("runPool", () => {
     expect(progress).toEqual([[0, 3], [1, 3], [2, 3], [3, 3]]);
   });
 
+  it("starts no new item once the signal is aborted", async () => {
+    const controller = new AbortController();
+    const started: string[] = [];
+    const failures = await runPool(["a", "b", "c", "d"], 1, async item => {
+      started.push(item);
+      if (item === "b") controller.abort();
+    }, () => {}, controller.signal);
+    expect(started).toEqual(["a", "b"]);
+    expect(failures).toEqual([]);
+  });
+
+  it("starts nothing when the signal is already aborted", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const started: string[] = [];
+    await runPool(["a", "b"], 2, async item => { started.push(item); }, () => {}, controller.signal);
+    expect(started).toEqual([]);
+  });
+
   it("handles an empty list", async () => {
     const progress: [number, number][] = [];
     expect(await runPool([], 4, async () => {}, (d, t) => progress.push([d, t]))).toEqual([]);
@@ -136,5 +155,44 @@ describe("retryRateLimited", () => {
     }, { sleep: async () => {} })).rejects.toMatchObject({ status: 500 });
     await expect(retryRateLimited(async () => { throw new Error("plain"); })).rejects.toThrow("plain");
     expect(calls).toBe(1);
+  });
+
+  describe("with an AbortSignal", () => {
+    it("makes no request when already aborted", async () => {
+      const controller = new AbortController();
+      controller.abort();
+      let calls = 0;
+      await expect(retryRateLimited(async () => { calls += 1; }, { signal: controller.signal }))
+        .rejects.toMatchObject({ name: "AbortError" });
+      expect(calls).toBe(0);
+    });
+
+    it("ends a retry wait at once and does not retry", async () => {
+      const controller = new AbortController();
+      let calls = 0;
+      let waiting: () => void = () => {};
+      const sleep = () => new Promise<void>(resolve => { waiting = resolve; });
+      const run = retryRateLimited(async () => {
+        calls += 1;
+        throw limited(30);
+      }, { sleep, signal: controller.signal });
+      await new Promise(resolve => setTimeout(resolve, 0));
+      controller.abort();
+      await expect(run).rejects.toMatchObject({ name: "AbortError" });
+      waiting();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(calls).toBe(1);
+    });
+
+    it("does not retry a request that failed because it was aborted", async () => {
+      const controller = new AbortController();
+      let calls = 0;
+      await expect(retryRateLimited(async () => {
+        calls += 1;
+        controller.abort();
+        throw limited(1);
+      }, { sleep: async () => {}, signal: controller.signal })).rejects.toMatchObject({ name: "AbortError" });
+      expect(calls).toBe(1);
+    });
   });
 });

@@ -7,6 +7,9 @@ use crate::domain::workspaces::import_people::{
     self, jira_person, originally_line, Member, SourcePerson,
 };
 use crate::domain::workspaces::jira_adf;
+use crate::domain::workspaces::jira_attachments::{
+    commit_and_delete_copies, fetch_issue_attachments, revoke_restricted_copies,
+};
 use crate::domain::workspaces::sync::{approved_jira_url, jira_base, pinned_jira_client};
 use axum::{
     extract::{Path, State},
@@ -16,7 +19,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{PgPool, Postgres, Transaction};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use uuid::Uuid;
 
 /// Limits of one issue's comment read. Production uses [`ReadLimits::default`];
@@ -98,6 +101,7 @@ const RATE_LIMIT_TOTAL_WAIT_SECS: u64 = 20;
 fn retained_bytes(comment: &JiraComment) -> usize {
     comment.id.len()
         + comment.body_html.as_deref().map_or(0, str::len)
+        + comment.media.iter().map(String::len).sum::<usize>()
         + comment.author.as_ref().map_or(0, |author| {
             author.account_id.len()
                 + author.display_name.len()
@@ -123,11 +127,19 @@ pub struct JiraComment {
     pub updated: DateTime<Utc>,
     /// Jira restricts the comment to a role or group (any `visibility` object).
     pub restricted: bool,
+    /// Names of the files the comment embeds (media `alt`), also for a restricted
+    /// comment whose text is not kept.
+    pub media: Vec<String>,
+    /// The comment embeds a file that carries no usable name.
+    pub media_unnamed: bool,
 }
 
+/// Public so integration tests can simulate download failures.
 #[derive(Debug)]
-pub(crate) enum JiraFetchError {
-    RateLimited { retry_after_secs: Option<u64> },
+pub enum JiraFetchError {
+    RateLimited {
+        retry_after_secs: Option<u64>,
+    },
     Http(u16, String),
     Network(String),
     Timeout,
@@ -135,6 +147,8 @@ pub(crate) enum JiraFetchError {
     CommentTooLarge,
     TextTooLarge,
     Incomplete,
+    /// The issue answers under another key than the one it was imported under.
+    IssueMoved,
 }
 
 impl From<JiraFetchError> for AppError {
@@ -164,6 +178,9 @@ impl From<JiraFetchError> for AppError {
             JiraFetchError::TextTooLarge => AppError::BadRequest(
                 "The comments of this issue contain more text than Kanbrix copies; none of its comments were copied".into(),
             ),
+            JiraFetchError::IssueMoved => AppError::BadRequest(
+                "This issue was moved or renamed in Jira after it was imported; fetch the preview and import it again".into(),
+            ),
             JiraFetchError::Incomplete => AppError::BadRequest(
                 "Jira did not return all comments of this issue (it repeated comments or returned fewer than it reported); none of its comments were copied. Run the import again".into(),
             ),
@@ -172,13 +189,22 @@ impl From<JiraFetchError> for AppError {
 }
 
 /// Starts a GET request to Jira with authentication and `Accept: application/json`.
-/// Callers can override the `Accept` header on the returned builder.
 pub(crate) fn jira_get(
     client: &reqwest::Client,
     url: &str,
     auth: &JiraAuth,
 ) -> reqwest::RequestBuilder {
-    let builder = client.get(url).header("Accept", "application/json");
+    jira_get_accepting(client, url, auth, "application/json")
+}
+
+/// Like `jira_get`, with a different single `Accept` header.
+pub(crate) fn jira_get_accepting(
+    client: &reqwest::Client,
+    url: &str,
+    auth: &JiraAuth,
+    accept: &str,
+) -> reqwest::RequestBuilder {
+    let builder = client.get(url).header("Accept", accept);
     match auth.email.map(str::trim).filter(|s| !s.is_empty()) {
         Some(mail) => builder.basic_auth(mail, Some(auth.token)),
         None => builder.bearer_auth(auth.token),
@@ -205,6 +231,25 @@ pub struct CommentCounts {
     pub restricted: usize,
     pub empty: usize,
     pub removed: usize,
+    /// Names of files embedded in restricted comments and in no public comment
+    /// nor in the issue's description: their files are not copied.
+    pub restricted_files: Vec<String>,
+    /// Names of files embedded in restricted comments that a public comment or
+    /// the description uses as well. Files with such a name are left out only
+    /// when several files of the issue share it, because a name cannot tell
+    /// them apart.
+    pub restricted_files_also_public: Vec<String>,
+    /// A restricted comment embeds a file without a usable name, so which files
+    /// belong to restricted comments is unknown.
+    pub restricted_unnamed: bool,
+    /// Names the description and public comments use, whenever a restricted
+    /// comment embeds a file (otherwise empty): when a name of a restricted
+    /// comment matches no file of the issue, these are the files that may still
+    /// be copied.
+    pub public_files: Vec<String>,
+    /// Filenames, sorted, of files copied by an earlier run that were removed
+    /// because they may be embedded in a restricted comment.
+    pub removed_files: Vec<String>,
 }
 
 /// Name used in the "Originally by" line when Jira gives no comment author.
@@ -316,14 +361,13 @@ pub(crate) fn ensure_imported_from(
     }
 }
 
-/// Imports the Jira comments of one issue that was imported earlier.
-pub async fn import_comments(
-    user: AuthenticatedUser,
-    State(state): State<AppState>,
-    Path(ws): Path<Uuid>,
-    Json(req): Json<ImportJiraContentRequest>,
-) -> Result<Json<CommentCounts>, AppError> {
-    let role = verify_workspace_membership(&state.pool, ws, user.id).await?;
+/// The caller must administer the workspace and may manage integrations.
+pub(crate) async fn require_integration_admin(
+    state: &AppState,
+    ws: Uuid,
+    user_id: Uuid,
+) -> Result<(), AppError> {
+    let role = verify_workspace_membership(&state.pool, ws, user_id).await?;
     if !role.can_manage_workspace() {
         return Err(AppError::Forbidden("Administrator access required".into()));
     }
@@ -333,7 +377,17 @@ pub async fn import_comments(
         role.to_str(),
         "manage_integrations",
     )
-    .await?;
+    .await
+}
+
+/// Imports the Jira comments of one issue that was imported earlier.
+pub async fn import_comments(
+    user: AuthenticatedUser,
+    State(state): State<AppState>,
+    Path(ws): Path<Uuid>,
+    Json(req): Json<ImportJiraContentRequest>,
+) -> Result<Json<CommentCounts>, AppError> {
+    require_integration_admin(&state, ws, user.id).await?;
 
     let token = req.token.trim();
     let issue_key = req.issue_key.trim();
@@ -376,6 +430,11 @@ pub async fn import_comments(
 
 /// Reads all comments of a Jira issue and stores them on `issue_id`. Nothing is
 /// written unless the whole thread was read.
+///
+/// Files copied earlier that may now be embedded in a restricted comment are
+/// removed in the same transaction. Telling which needs Jira's list of the
+/// issue's files; it is only asked for when a restricted comment embeds a file
+/// and the issue has a copied one, and when it cannot be read nothing is written.
 #[allow(clippy::too_many_arguments)]
 pub async fn copy_comments(
     pool: &PgPool,
@@ -389,12 +448,53 @@ pub async fn copy_comments(
     limits: &ReadLimits,
 ) -> Result<CommentCounts, AppError> {
     let comments = fetch_comments_with_limits(client, base, auth, issue_key, limits).await?;
+    let embeds_restricted_file = comments
+        .iter()
+        .any(|comment| comment.restricted && (comment.media_unnamed || !comment.media.is_empty()));
+    let has_copies: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM attachments WHERE issue_id = $1 AND external_id IS NOT NULL)",
+    )
+    .bind(issue_id)
+    .fetch_one(pool)
+    .await?;
+    // Asked before the transaction: no request to Jira while the issue is locked.
+    let listed = if embeds_restricted_file && has_copies {
+        Some(fetch_issue_attachments(client, base, auth, issue_key).await?)
+    } else {
+        None
+    };
     let members = import_people::workspace_members(pool, ws).await?;
     let mut tx = pool.begin().await?;
     lock_active_issue(&mut tx, ws, issue_id).await?;
-    let counts = upsert_comments(&mut tx, issue_id, importer, &members, &comments).await?;
-    tx.commit().await?;
+    let mut counts = upsert_comments(&mut tx, issue_id, importer, &members, &comments).await?;
+    let revoked =
+        revoke_restricted_copies(&mut tx, issue_id, listed.as_deref(), &mut counts).await?;
+    commit_and_delete_copies(tx, revoked).await?;
     Ok(counts)
+}
+
+/// Folds a second occurrence of a comment id into the first. A restriction wins:
+/// the comment becomes restricted, its text and author are dropped, and the
+/// names of every restricted occurrence are kept (a later snapshot may embed
+/// other files than an earlier one). A public occurrence changes nothing.
+fn merge_duplicate(existing: &mut JiraComment, duplicate: &JiraComment) {
+    if !duplicate.restricted {
+        return;
+    }
+    if !existing.restricted {
+        existing.restricted = true;
+        existing.body_html = None;
+        existing.author = None;
+        existing.media = duplicate.media.clone();
+        existing.media_unnamed = duplicate.media_unnamed;
+        return;
+    }
+    for name in &duplicate.media {
+        if !existing.media.contains(name) {
+            existing.media.push(name.clone());
+        }
+    }
+    existing.media_unnamed |= duplicate.media_unnamed;
 }
 
 /// Folds repeated ids into one comment each, in first-seen order. A restricted
@@ -404,23 +504,126 @@ fn distinct_comments(comments: &[JiraComment]) -> Vec<JiraComment> {
     let mut index: HashMap<&str, usize> = HashMap::new();
     for comment in comments {
         match index.get(comment.id.as_str()) {
-            Some(&at) => {
-                if comment.restricted && !out[at].restricted {
-                    out[at].restricted = true;
-                    out[at].body_html = None;
-                }
-            }
+            Some(&at) => merge_duplicate(&mut out[at], comment),
             None => {
                 index.insert(comment.id.as_str(), out.len());
                 let mut first = comment.clone();
                 if first.restricted {
                     first.body_html = None;
+                    first.author = None;
                 }
                 out.push(first);
             }
         }
     }
     out
+}
+
+/// What the comments say about files, for the file copy that follows.
+struct FileNames {
+    /// Names embedded in restricted comments and used nowhere else.
+    only_restricted: Vec<String>,
+    /// Names embedded in restricted comments that something public uses as well.
+    also_public: Vec<String>,
+    /// A restricted comment embeds a file with no usable name.
+    unnamed: bool,
+    /// Every name used publicly; only when a restricted comment embeds a file.
+    public: Vec<String>,
+}
+
+/// Names of the files embedded in restricted comments, split into those used
+/// nowhere else and those a public comment or the description uses as well (as
+/// a placeholder, or as a link an earlier run made to one of this issue's
+/// files). Both lists are sorted. External images are no files.
+async fn file_names(
+    tx: &mut Transaction<'_, Postgres>,
+    comments: &[JiraComment],
+    description: Option<&str>,
+    issue_id: Uuid,
+) -> Result<FileNames, AppError> {
+    let restricted: BTreeSet<&str> = comments
+        .iter()
+        .filter(|comment| comment.restricted)
+        .flat_map(|comment| comment.media.iter().map(String::as_str))
+        .collect();
+    let unnamed = comments
+        .iter()
+        .any(|comment| comment.restricted && comment.media_unnamed);
+    // The files that may still be copied are the ones known to be public. The
+    // file copy needs that whenever a restricted comment embeds any file, because
+    // the name it uses may match none of the issue's files.
+    let embeds_a_file = unnamed || !restricted.is_empty();
+    let mut public: BTreeSet<String> = comments
+        .iter()
+        .filter(|comment| !comment.restricted)
+        .flat_map(|comment| comment.media.iter().cloned())
+        .collect();
+    if let Some(html) = description {
+        public.extend(placeholder_names(html));
+        let linked: Vec<Uuid> = linked_attachment_ids(html, issue_id);
+        if !linked.is_empty() {
+            let filenames: Vec<String> = sqlx::query_scalar(
+                "SELECT filename FROM attachments WHERE issue_id = $1 AND id = ANY($2)",
+            )
+            .bind(issue_id)
+            .bind(&linked)
+            .fetch_all(&mut **tx)
+            .await?;
+            for filename in filenames {
+                // Jira's text names a renamed file by its original name.
+                public.insert(super::jira_attachments::original_filename(&filename));
+                public.insert(filename);
+            }
+        }
+    }
+    let (mut only_restricted, mut also_public) = (Vec::new(), Vec::new());
+    for name in restricted {
+        if public.contains(name) {
+            also_public.push(name.to_owned());
+        } else {
+            only_restricted.push(name.to_owned());
+        }
+    }
+    Ok(FileNames {
+        only_restricted,
+        also_public,
+        unnamed,
+        public: if embeds_a_file {
+            public.into_iter().collect()
+        } else {
+            Vec::new()
+        },
+    })
+}
+
+/// The names of the placeholders in a description: `<em>[Attachment in Jira: name]</em>`.
+fn placeholder_names(html: &str) -> Vec<String> {
+    const OPEN: &str = "<em>[Attachment in Jira: ";
+    const CLOSE: &str = "]</em>";
+    let mut names = Vec::new();
+    let mut rest = html;
+    while let Some(at) = rest.find(OPEN) {
+        rest = &rest[at + OPEN.len()..];
+        let Some(end) = rest.find(CLOSE) else {
+            break;
+        };
+        names.push(jira_adf::unescape_html(&rest[..end]));
+        rest = &rest[end + CLOSE.len()..];
+    }
+    names
+}
+
+/// Ids of this issue's attachments that the text links to, whatever kind of
+/// link it is (image, file link or video): every
+/// `/api/v1/issues/{issue}/attachments/{id}`.
+fn linked_attachment_ids(html: &str, issue_id: Uuid) -> Vec<Uuid> {
+    let prefix = format!("/api/v1/issues/{issue_id}/attachments/");
+    html.match_indices(&prefix)
+        .filter_map(|(at, _)| {
+            let id = html.get(at + prefix.len()..at + prefix.len() + 36)?;
+            Uuid::try_parse(id).ok()
+        })
+        .collect()
 }
 
 /// Makes the issue's imported comments mirror a complete Jira read, keyed by
@@ -528,6 +731,17 @@ pub async fn upsert_comments(
     .execute(&mut **tx)
     .await?;
     counts.removed = usize::try_from(removed.rows_affected()).unwrap_or(usize::MAX);
+    let description: Option<String> =
+        sqlx::query_scalar("SELECT description FROM issues WHERE id = $1")
+            .bind(issue_id)
+            .fetch_optional(&mut **tx)
+            .await?
+            .flatten();
+    let names = file_names(tx, &comments, description.as_deref(), issue_id).await?;
+    counts.restricted_files = names.only_restricted;
+    counts.restricted_files_also_public = names.also_public;
+    counts.restricted_unnamed = names.unnamed;
+    counts.public_files = names.public;
     Ok(counts)
 }
 
@@ -649,14 +863,10 @@ pub(crate) async fn fetch_comments_with_limits(
             let comment = parse_comment(item)?;
             match index.get(&comment.id) {
                 Some(&at) => {
-                    // The same id again: a restriction wins, and its text and author are dropped.
-                    if comment.restricted && !comments[at].restricted {
-                        text_bytes -= retained_bytes(&comments[at]);
-                        comments[at].restricted = true;
-                        comments[at].body_html = None;
-                        comments[at].author = None;
-                        text_bytes += retained_bytes(&comments[at]);
-                    }
+                    // The same id again: a restriction wins (see `merge_duplicate`).
+                    text_bytes -= retained_bytes(&comments[at]);
+                    merge_duplicate(&mut comments[at], &comment);
+                    text_bytes += retained_bytes(&comments[at]);
                 }
                 None => {
                     text_bytes += retained_bytes(&comment);
@@ -691,7 +901,7 @@ pub(crate) async fn fetch_comments_with_limits(
     }
 }
 
-fn transport_error(err: reqwest::Error) -> JiraFetchError {
+pub(crate) fn transport_error(err: reqwest::Error) -> JiraFetchError {
     if err.is_timeout() {
         JiraFetchError::Timeout
     } else {
@@ -699,7 +909,7 @@ fn transport_error(err: reqwest::Error) -> JiraFetchError {
     }
 }
 
-fn retry_after(response: &reqwest::Response) -> Option<u64> {
+pub(crate) fn retry_after(response: &reqwest::Response) -> Option<u64> {
     response
         .headers()
         .get(reqwest::header::RETRY_AFTER)
@@ -709,7 +919,7 @@ fn retry_after(response: &reqwest::Response) -> Option<u64> {
 
 /// Reads a response body up to `cap` bytes, also without a `Content-Length`.
 /// `None` when it is larger; the rest is not read.
-async fn read_capped(
+pub(crate) async fn read_capped(
     mut response: reqwest::Response,
     cap: usize,
 ) -> Result<Option<Vec<u8>>, JiraFetchError> {
@@ -767,6 +977,11 @@ fn parse_comment(item: &Value) -> Result<JiraComment, JiraFetchError> {
         created,
         updated,
         restricted,
+        media: item
+            .get("body")
+            .map(jira_adf::media_names)
+            .unwrap_or_default(),
+        media_unnamed: item.get("body").is_some_and(jira_adf::has_unnamed_file),
     })
 }
 
@@ -1520,6 +1735,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ids.len(), 10);
+    }
+
+    #[tokio::test]
+    async fn media_names_of_restricted_comments_count_towards_the_text_limit() {
+        let restricted = |n: usize| {
+            let mut c = comment(n);
+            c["visibility"] = json!({"type": "role", "value": "Developers"});
+            c["body"] = json!({"type": "doc", "version": 1, "content": [
+                {"type": "mediaSingle", "content": [
+                    {"type": "media", "attrs": {"type": "file", "id": "m", "alt": format!("{n}-{}", "n".repeat(500))}}
+                ]}
+            ]});
+            c
+        };
+        let pages = |ids: std::ops::Range<usize>| {
+            Answer::Page(json!({"total": 8, "comments": ids.map(restricted).collect::<Vec<_>>()}))
+        };
+        let limits = ReadLimits {
+            page_size: 2,
+            text_bytes: 2_500,
+            ..ReadLimits::default()
+        };
+        let err = read(
+            vec![pages(0..2), pages(2..4), pages(4..6), pages(6..8)],
+            &limits,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, JiraFetchError::TextTooLarge), "{err:?}");
+        let limits = ReadLimits {
+            text_bytes: 100_000,
+            ..limits
+        };
+        assert_eq!(
+            read(vec![pages(0..4), pages(4..8)], &limits)
+                .await
+                .unwrap()
+                .len(),
+            8
+        );
     }
 
     #[test]

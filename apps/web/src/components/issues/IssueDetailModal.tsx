@@ -23,6 +23,8 @@ import { useAuth } from "../../context/AuthContext";
 import { Attachments } from "./Attachments";
 import { CompactRichEditor, Markdown } from "../MarkdownEditor";
 import React, { useMemo, useState, useEffect, useRef } from "react";
+import { flushSync } from "react-dom";
+import { createIssueMediaUploader, MediaUploadContext, useUploadPending } from "../../lib/mediaUpload";
 import { useIssueForm } from "../../context/useIssueForm";
 import { useConfiguration } from "../../context/useConfiguration";
 import { useWorkspace } from "../../context/WorkspaceContext";
@@ -223,6 +225,10 @@ export function IssueDetailModal({
   const [saveError, setSaveError] = useState("");
   const [descriptionDraft, setDescriptionDraft] = useState<string | null>(null);
   const [descriptionError, setDescriptionError] = useState("");
+  // Saving a text waits for the media of its editor; otherwise the text is saved without the link.
+  const descriptionUpload = useUploadPending();
+  const commentUpload = useUploadPending();
+  const commentEditUpload = useUploadPending();
   const [layoutMode, setLayoutMode] = useState<"modal" | "drawer">(() => {
     try {
       return localStorage.getItem("kanbrix-issue-layout") === "drawer" ? "drawer" : "modal";
@@ -313,6 +319,14 @@ export function IssueDetailModal({
     });
     return () => { active = false; };
   }, [isOpen, issueId]);
+
+  const uploadMedia = useMemo(
+    () => issueId
+      ? createIssueMediaUploader(issueId, () =>
+          void client.invalidateQueries({ queryKey: ["get", "/api/v1/issues/{issue}/attachments"] }))
+      : null,
+    [issueId, client],
+  );
 
   if (!issue) return null;
 
@@ -448,7 +462,7 @@ export function IssueDetailModal({
 
   const handleSave = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!editor || isUpdating) return;
+    if (!editor || isUpdating || descriptionUpload.isPending()) return;
     const { original, draft: next } = editor;
     if (!next.title.trim()) {
       setSaveError("Enter an issue title.");
@@ -481,7 +495,7 @@ export function IssueDetailModal({
   };
 
   const handleSaveDescription = async () => {
-    if (!canEditIssues || descriptionDraft === null || isUpdating) return;
+    if (!canEditIssues || descriptionDraft === null || isUpdating || descriptionUpload.isPending()) return;
     if (descriptionDraft === (issue.description ?? "")) {
       cancelDescriptionEdit();
       return;
@@ -503,7 +517,7 @@ export function IssueDetailModal({
   };
 
   const handleAddComment = async () => {
-    if (!canComment || isSubmittingComment || !newComment.trim()) return;
+    if (!canComment || isSubmittingComment || !newComment.trim() || commentUpload.isPending()) return;
 
     try {
       setIsSubmittingComment(true);
@@ -521,7 +535,7 @@ export function IssueDetailModal({
 
   const handleSaveCommentEdit = async (commentId: string) => {
     const trimmed = editingCommentBody.trim();
-    if (!trimmed || isSavingCommentEdit) return;
+    if (!trimmed || isSavingCommentEdit || commentEditUpload.isPending()) return;
 
     try {
       setIsSavingCommentEdit(true);
@@ -639,7 +653,7 @@ export function IssueDetailModal({
     }
   };
 
-  return (
+  const modal = (
     <Modal
       isOpen={isOpen}
       onClose={() => {
@@ -667,8 +681,12 @@ export function IssueDetailModal({
         }
         if (canComment && event.key.toLowerCase() === "m") {
           event.preventDefault();
-          setActivityView("comments");
-          setCommentOpen(true);
+          flushSync(() => {
+            setActivityView("comments");
+            setCommentOpen(true);
+          });
+          // A composer that was already open does not focus itself again; a new one does.
+          event.currentTarget.querySelector<HTMLElement>('[role="textbox"][aria-label="Write a comment"]')?.focus();
           return;
         }
         if (draft && user && event.key === "l") {
@@ -957,7 +975,7 @@ export function IssueDetailModal({
               <div className={cn("flex flex-wrap items-center gap-1.5", layoutMode === "drawer" ? "justify-start" : "justify-end")}>
                 {draft ? (
                   <React.Fragment key="editing-actions">
-                    <Button key="save-issue" type="submit" size="sm" isLoading={isUpdating}>
+                    <Button key="save-issue" type="submit" size="sm" isLoading={isUpdating} disabled={descriptionUpload.pending}>
                       {"Save"}
                     </Button>
                     <Button key="cancel-edit" type="button" variant="outline" size="sm" onClick={cancelEditing}>
@@ -1237,12 +1255,13 @@ export function IssueDetailModal({
                       mentionDocs={docs.data ?? []}
                       autoFocus={!draft}
                       disabled={isUpdating}
+                      onPendingChange={descriptionUpload.onPendingChange}
                     />
                     {!draft && (
                       <>
                         {descriptionError && <p role="alert" className="text-sm text-destructive">{descriptionError}</p>}
                         <div className="flex items-center gap-2">
-                          <Button type="button" size="sm" onClick={handleSaveDescription} isLoading={isUpdating}>Save</Button>
+                          <Button type="button" size="sm" onClick={handleSaveDescription} isLoading={isUpdating} disabled={descriptionUpload.pending}>Save</Button>
                           <Button type="button" size="sm" variant="ghost" onClick={cancelDescriptionEdit}>Cancel</Button>
                         </div>
                       </>
@@ -1310,6 +1329,10 @@ export function IssueDetailModal({
                 onNewCommentChange={setNewComment}
                 onAddComment={handleAddComment}
                 isSubmittingComment={isSubmittingComment}
+                isCommentUploadPending={commentUpload.pending}
+                onCommentUploadPendingChange={commentUpload.onPendingChange}
+                isCommentEditUploadPending={commentEditUpload.pending}
+                onCommentEditUploadPendingChange={commentEditUpload.onPendingChange}
                 members={members.data ?? []}
                 docs={docs.data ?? []}
                 historyPending={history.isPending}
@@ -1655,13 +1678,15 @@ export function IssueDetailModal({
         {draft && (
           <div className="sticky bottom-0 -mx-1 flex flex-wrap items-center justify-between gap-3 border-t border-border/70 bg-card/95 px-1 py-3 backdrop-blur supports-[backdrop-filter]:bg-card/80">
             <p className="text-xs text-muted-foreground">
-              {isDirty ? "You have unsaved changes." : "No changes yet."}
+              {descriptionUpload.pending
+                ? "Waiting for the upload to finish before saving."
+                : isDirty ? "You have unsaved changes." : "No changes yet."}
             </p>
             <div className="flex flex-wrap gap-2">
               <Button type="button" variant="outline" size="sm" onClick={cancelEditing} disabled={isUpdating}>
                 {"Cancel"}
               </Button>
-              <Button type="submit" size="sm" isLoading={isUpdating} disabled={!isDirty}>
+              <Button type="submit" size="sm" isLoading={isUpdating} disabled={!isDirty || descriptionUpload.pending}>
                 {"Save"}
               </Button>
             </div>
@@ -1710,5 +1735,12 @@ export function IssueDetailModal({
         />
       )}
     </Modal>
+  );
+
+  // Rich text inside the issue uploads pasted or dropped media as attachments of this issue.
+  return (
+    <MediaUploadContext.Provider value={canEditIssues ? uploadMedia : null}>
+      {modal}
+    </MediaUploadContext.Provider>
   );
 }

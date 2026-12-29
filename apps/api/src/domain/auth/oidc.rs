@@ -327,6 +327,7 @@ pub struct OidcPublicConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_name: Option<String>,
     pub local_login_enabled: bool,
+    pub registration_enabled: bool,
 }
 
 #[utoipa::path(
@@ -339,10 +340,12 @@ pub struct OidcPublicConfig {
 pub async fn config(State(state): State<AppState>) -> Json<OidcPublicConfig> {
     let cfg = OidcConfig::from_env(&state.config);
     let enabled = cfg.is_some();
+    let local_login_enabled = state.config.allow_local_login || !enabled;
     Json(OidcPublicConfig {
         enabled,
         provider_name: cfg.and_then(|cfg| cfg.provider_name),
-        local_login_enabled: state.config.allow_local_login || !enabled,
+        local_login_enabled,
+        registration_enabled: local_login_enabled && state.config.allow_registration,
     })
 }
 

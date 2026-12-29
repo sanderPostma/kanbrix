@@ -45,6 +45,10 @@ describe("IssueActivitySection", () => {
         onNewCommentChange={vi.fn()}
         onAddComment={async () => {}}
         isSubmittingComment={false}
+        isCommentUploadPending={false}
+        onCommentUploadPendingChange={vi.fn()}
+        isCommentEditUploadPending={false}
+        onCommentEditUploadPendingChange={vi.fn()}
         members={[]}
         docs={[]}
         historyPending={false}
@@ -88,6 +92,10 @@ describe("IssueActivitySection", () => {
         onNewCommentChange={vi.fn()}
         onAddComment={async () => {}}
         isSubmittingComment={false}
+        isCommentUploadPending={false}
+        onCommentUploadPendingChange={vi.fn()}
+        isCommentEditUploadPending={false}
+        onCommentEditUploadPendingChange={vi.fn()}
         members={[]}
         docs={[]}
         historyPending={false}

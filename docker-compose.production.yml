@@ -72,6 +72,7 @@ services:
       OIDC_ROLE_SYNC_WORKSPACE_SLUG: ${OIDC_ROLE_SYNC_WORKSPACE_SLUG:-}
       OIDC_ROLE_CLAIM: ${OIDC_ROLE_CLAIM:-}
       AUTH_ALLOW_LOCAL_LOGIN: ${AUTH_ALLOW_LOCAL_LOGIN:-true}
+      AUTH_ALLOW_REGISTRATION: ${AUTH_ALLOW_REGISTRATION-true}
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/ready"]
       interval: 5s

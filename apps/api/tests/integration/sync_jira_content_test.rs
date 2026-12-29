@@ -1,5 +1,6 @@
 use super::support::{
-    cleanup, fixture, json_request, test_pool, test_router, wait_until_blocked_by, Fixture,
+    approve_sites, cleanup, fixture, json_request, mark_imported, test_pool, test_router,
+    wait_until_blocked_by, Fixture,
 };
 use axum::http::{Method, StatusCode};
 use chrono::{DateTime, Utc};
@@ -29,6 +30,8 @@ fn comment(id: &str, author: Option<SourcePerson>, body: Option<&str>) -> JiraCo
         created: ts("2024-03-05T10:15:30Z"),
         updated: ts("2024-03-06T11:16:31Z"),
         restricted: false,
+        media: Vec::new(),
+        media_unnamed: false,
     }
 }
 
@@ -81,6 +84,7 @@ fn full_counts(
         restricted,
         empty,
         removed,
+        ..CommentCounts::default()
     }
 }
 
@@ -394,28 +398,6 @@ async fn route_requires_manage_integrations() {
 
 const SITE: &str = "https://example.atlassian.net";
 const OTHER_SITE: &str = "https://other.atlassian.net";
-
-async fn approve_sites(pool: &PgPool, fx: &Fixture, sites: &[&str]) {
-    let sites: Vec<String> = sites.iter().map(|site| site.to_string()).collect();
-    sqlx::query(
-        "INSERT INTO integration_settings (workspace_id, jira_allowed_origins) VALUES ($1, $2)",
-    )
-    .bind(fx.workspace_id)
-    .bind(&sites)
-    .execute(pool)
-    .await
-    .unwrap();
-}
-
-async fn mark_imported(pool: &PgPool, fx: &Fixture, key: Option<&str>, source: Option<&str>) {
-    sqlx::query("UPDATE issues SET external_id = $2, external_source = $3 WHERE id = $1")
-        .bind(fx.issue_id)
-        .bind(key)
-        .bind(source)
-        .execute(pool)
-        .await
-        .unwrap();
-}
 
 async fn copy_comments_is_refused(pool: &PgPool, fx: &Fixture) {
     let app = test_router(pool.clone());
@@ -1255,4 +1237,348 @@ async fn a_comment_edited_to_empty_in_jira_loses_its_copy_and_counts_as_empty() 
     );
     cleanup(&pool, &[fx]).await;
     drop_reader(&pool, &who).await;
+}
+
+// ---- Files embedded in restricted comments ----
+
+fn with_media(mut comment: JiraComment, names: &[&str]) -> JiraComment {
+    comment.media = names.iter().map(|name| name.to_string()).collect();
+    comment
+}
+
+fn with_media_restricted(id: &str, names: &[&str]) -> JiraComment {
+    with_media(restricted_comment(id, None), names)
+}
+
+#[tokio::test]
+async fn files_named_only_in_restricted_comments_are_reported_apart_from_shared_ones() {
+    let pool = test_pool().await;
+    let fx = fixture(&pool, "Owner").await;
+    sqlx::query("UPDATE issues SET description = $2 WHERE id = $1")
+        .bind(fx.issue_id)
+        .bind(format!(
+            "<p>{}</p>",
+            kanbrix_api::domain::workspaces::jira_adf::attachment_placeholder("in-description.png")
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let result = run(
+        &pool,
+        &fx,
+        &[],
+        &[
+            with_media(public("1", "Shown"), &["in-public.png"]),
+            with_media_restricted("2", &["plan.pdf", "in-public.png", "in-description.png"]),
+            with_media_restricted("3", &["plan.pdf", "other.png"]),
+        ],
+    )
+    .await;
+    assert_eq!(result.restricted_files, ["other.png", "plan.pdf"]);
+    assert_eq!(
+        result.restricted_files_also_public,
+        ["in-description.png", "in-public.png"]
+    );
+    cleanup(&pool, &[fx]).await;
+}
+
+#[tokio::test]
+async fn a_comment_both_public_and_restricted_names_its_files_as_restricted() {
+    let pool = test_pool().await;
+    let fx = fixture(&pool, "Owner").await;
+    let result = run(
+        &pool,
+        &fx,
+        &[],
+        &[
+            with_media(public("1", "Shown"), &["x.png"]),
+            with_media_restricted("1", &["y.png"]),
+        ],
+    )
+    .await;
+    assert_eq!(result.restricted_files, ["y.png"]);
+    assert!(result.restricted_files_also_public.is_empty());
+    cleanup(&pool, &[fx]).await;
+}
+
+#[tokio::test]
+async fn embedded_file_names_come_from_the_adf_of_restricted_and_public_comments() {
+    let pool = test_pool().await;
+    let fx = fixture(&pool, "Owner").await;
+    let media = |name: &str| {
+        json!({"type": "mediaSingle", "content": [
+            {"type": "media", "attrs": {"type": "file", "id": "m", "alt": name}}
+        ]})
+    };
+    let mut secret = jira_comment(1, "secret");
+    secret["visibility"] = json!({"type": "role", "value": "Developers"});
+    secret["body"] =
+        json!({"type": "doc", "version": 1, "content": [media("plan.pdf"), media("both.png")]});
+    let mut open = jira_comment(2, "open");
+    open["body"] = json!({"type": "doc", "version": 1, "content": [media("both.png")]});
+    let (base, _) = serve_mock(Mock {
+        comments: vec![secret, open],
+        ..Mock::default()
+    })
+    .await;
+    let result = copy(&pool, &fx, &base, &ReadLimits::default())
+        .await
+        .unwrap();
+    assert_eq!(result.restricted_files, ["plan.pdf"]);
+    assert_eq!(result.restricted_files_also_public, ["both.png"]);
+    cleanup(&pool, &[fx]).await;
+}
+
+// ---- Names of restricted files ----
+
+fn file_node(attrs: serde_json::Value) -> serde_json::Value {
+    json!({"type": "mediaSingle", "content": [{"type": "media", "attrs": attrs}]})
+}
+
+fn named_file(name: &str) -> serde_json::Value {
+    file_node(json!({"type": "file", "id": "f", "alt": name}))
+}
+
+fn with_body(mut comment: serde_json::Value, nodes: Vec<serde_json::Value>) -> serde_json::Value {
+    comment["body"] = json!({"type": "doc", "version": 1, "content": nodes});
+    comment
+}
+
+fn restricted_json(mut comment: serde_json::Value) -> serde_json::Value {
+    comment["visibility"] = json!({"type": "role", "value": "Developers"});
+    comment
+}
+
+#[tokio::test]
+async fn every_occurrence_of_a_restricted_id_contributes_its_file_names() {
+    let pool = test_pool().await;
+    let fx = fixture(&pool, "Owner").await;
+    // Folding a list that already holds the comment twice, restricted both times.
+    let result = run(
+        &pool,
+        &fx,
+        &[],
+        &[
+            with_media_restricted("1", &["a.pdf"]),
+            with_media_restricted("1", &["b.pdf"]),
+            with_media(public("1", "shown"), &["c.pdf"]),
+        ],
+    )
+    .await;
+    assert_eq!(result.restricted_files, ["a.pdf", "b.pdf"]);
+    cleanup(&pool, &[fx]).await;
+
+    // The same read, page by page: the id is restricted once with A, later with B.
+    let fx = fixture(&pool, "Owner").await;
+    let limits = ReadLimits {
+        page_size: 1,
+        ..ReadLimits::default()
+    };
+    let first = restricted_json(with_body(jira_comment(1, "x"), vec![named_file("a.pdf")]));
+    let again = restricted_json(with_body(jira_comment(1, "x"), vec![named_file("b.pdf")]));
+    let (base, _) = serve_mock(Mock {
+        pages: vec![
+            json!({"total": 2, "comments": [first]}),
+            json!({"total": 2, "comments": [again, jira_comment(2, "other")]}),
+        ],
+        ..Mock::default()
+    })
+    .await;
+    let result = copy(&pool, &fx, &base, &limits).await.unwrap();
+    assert_eq!(result.restricted_files, ["a.pdf", "b.pdf"]);
+    cleanup(&pool, &[fx]).await;
+}
+
+#[tokio::test]
+async fn an_external_image_is_no_evidence_that_a_file_is_public() {
+    let pool = test_pool().await;
+    let fx = fixture(&pool, "Owner").await;
+    let external = file_node(
+        json!({"type": "external", "url": "https://example.test/x.png", "alt": "plan.pdf"}),
+    );
+    let secret = restricted_json(with_body(
+        jira_comment(1, "x"),
+        vec![named_file("plan.pdf")],
+    ));
+    let open = with_body(jira_comment(2, "x"), vec![external]);
+    let (base, _) = serve_mock(Mock {
+        comments: vec![secret, open],
+        ..Mock::default()
+    })
+    .await;
+    let result = copy(&pool, &fx, &base, &ReadLimits::default())
+        .await
+        .unwrap();
+    assert_eq!(result.restricted_files, ["plan.pdf"]);
+    assert!(result.restricted_files_also_public.is_empty());
+    cleanup(&pool, &[fx]).await;
+}
+
+#[tokio::test]
+async fn a_restricted_file_without_a_name_is_reported_with_the_names_used_publicly() {
+    let pool = test_pool().await;
+    let fx = fixture(&pool, "Owner").await;
+    sqlx::query("UPDATE issues SET description = $2 WHERE id = $1")
+        .bind(fx.issue_id)
+        .bind(format!(
+            "<p>{}</p>",
+            kanbrix_api::domain::workspaces::jira_adf::attachment_placeholder("in-description.png")
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let nameless = restricted_json(with_body(
+        jira_comment(1, "x"),
+        vec![file_node(json!({"type": "file", "id": "no-name"}))],
+    ));
+    let open = with_body(jira_comment(2, "x"), vec![named_file("in-public.png")]);
+    let (base, _) = serve_mock(Mock {
+        comments: vec![nameless, open],
+        ..Mock::default()
+    })
+    .await;
+    let result = copy(&pool, &fx, &base, &ReadLimits::default())
+        .await
+        .unwrap();
+    assert!(result.restricted_unnamed);
+    assert!(result.restricted_files.is_empty());
+    assert_eq!(result.public_files, ["in-description.png", "in-public.png"]);
+
+    // An external image without a name is no file; a nameless file in a public
+    // comment is not a restricted one. Neither raises the flag.
+    let external = restricted_json(with_body(
+        jira_comment(1, "x"),
+        vec![file_node(
+            json!({"type": "external", "url": "https://example.test/x.png"}),
+        )],
+    ));
+    let public_nameless = with_body(
+        jira_comment(2, "x"),
+        vec![file_node(json!({"type": "file", "id": "no-name"}))],
+    );
+    let (base, _) = serve_mock(Mock {
+        comments: vec![external, public_nameless],
+        ..Mock::default()
+    })
+    .await;
+    let result = copy(&pool, &fx, &base, &ReadLimits::default())
+        .await
+        .unwrap();
+    assert!(!result.restricted_unnamed);
+    assert!(result.public_files.is_empty());
+    cleanup(&pool, &[fx]).await;
+}
+
+#[tokio::test]
+async fn the_names_used_publicly_are_reported_whenever_a_restricted_comment_embeds_a_file() {
+    let pool = test_pool().await;
+    let fx = fixture(&pool, "Owner").await;
+    let secret = restricted_json(with_body(
+        jira_comment(1, "x"),
+        vec![named_file("Quarterly numbers")],
+    ));
+    let open = with_body(jira_comment(2, "x"), vec![named_file("in-public.png")]);
+    let (base, _) = serve_mock(Mock {
+        comments: vec![secret, open],
+        ..Mock::default()
+    })
+    .await;
+    let result = copy(&pool, &fx, &base, &ReadLimits::default())
+        .await
+        .unwrap();
+    assert!(!result.restricted_unnamed);
+    assert_eq!(result.restricted_files, ["Quarterly numbers"]);
+    assert_eq!(result.public_files, ["in-public.png"]);
+
+    // Without a file in a restricted comment there is nothing to tell apart.
+    let plain = restricted_json(with_body(jira_comment(1, "x"), vec![]));
+    let open = with_body(jira_comment(2, "x"), vec![named_file("in-public.png")]);
+    let (base, _) = serve_mock(Mock {
+        comments: vec![plain, open],
+        ..Mock::default()
+    })
+    .await;
+    let result = copy(&pool, &fx, &base, &ReadLimits::default())
+        .await
+        .unwrap();
+    assert!(result.public_files.is_empty());
+    cleanup(&pool, &[fx]).await;
+}
+
+/// Every kind of link an earlier run made is recognised by the attachment it
+/// points to, whatever the visible name or alt says.
+#[tokio::test]
+async fn links_made_earlier_are_recognised_by_attachment_id_for_images_files_and_videos() {
+    let pool = test_pool().await;
+    let fx = fixture(&pool, "Owner").await;
+    let mut ids = Vec::new();
+    for name in ["shot.png", "spec.pdf", "clip.mp4", "other-issue.png"] {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO attachments(id,issue_id,uploader_id,storage_key,filename,content_type,size,external_id)
+             VALUES($1,$2,$3,$4,$5,'application/octet-stream',1,$6)",
+        )
+        .bind(id)
+        .bind(fx.issue_id)
+        .bind(fx.user_id)
+        .bind(id.to_string())
+        .bind(name)
+        .bind(format!("ext-{name}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        ids.push(id);
+    }
+    let url = |id: Uuid| {
+        format!(
+            "/api/v1/issues/{}/attachments/{id}?inline=true",
+            fx.issue_id
+        )
+    };
+    let elsewhere = format!(
+        "/api/v1/issues/{}/attachments/{}?inline=true",
+        Uuid::new_v4(),
+        ids[3]
+    );
+    sqlx::query("UPDATE issues SET description = $2 WHERE id = $1")
+        .bind(fx.issue_id)
+        .bind(format!(
+            "<p><img src=\"{}\" alt=\"a different alt\"></p>\
+             <p><a href=\"{}\">a different label</a></p>\
+             <p><video controls src=\"{}\"></video></p>\
+             <p><video controls src=\"{elsewhere}\"></video></p>\
+             <p><img src=\"https://example.test/x.png\" alt=\"external.png\"></p>",
+            url(ids[0]),
+            url(ids[1]),
+            url(ids[2]),
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let result = run(
+        &pool,
+        &fx,
+        &[],
+        &[with_media_restricted(
+            "1",
+            &[
+                "shot.png",
+                "spec.pdf",
+                "clip.mp4",
+                "other-issue.png",
+                "plan.pdf",
+                "external.png",
+            ],
+        )],
+    )
+    .await;
+    assert_eq!(
+        result.restricted_files,
+        ["external.png", "other-issue.png", "plan.pdf"]
+    );
+    assert_eq!(
+        result.restricted_files_also_public,
+        ["clip.mp4", "shot.png", "spec.pdf"]
+    );
+    cleanup(&pool, &[fx]).await;
 }

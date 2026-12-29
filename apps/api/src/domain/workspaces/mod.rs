@@ -9,10 +9,13 @@ pub mod import_numbers;
 pub mod import_people;
 pub mod integrations;
 pub mod jira_adf;
+pub mod jira_attachments;
 pub mod jira_content;
 pub mod jira_sprints;
 pub mod my_work;
 pub mod portfolio;
+pub mod renumber;
+pub mod renumber_plan;
 pub mod search;
 pub mod sync;
 pub mod teams;
@@ -109,7 +112,15 @@ pub fn routes() -> Router<AppState> {
             "/{workspace_id}/sync/jira/comments",
             post(jira_content::import_comments),
         )
+        .route(
+            "/{workspace_id}/sync/jira/attachments",
+            post(jira_attachments::import_attachments),
+        )
         .route("/{workspace_id}/sync/seed-demo", post(sync::seed_demo))
+        .route(
+            "/{workspace_id}/projects/{project}/renumber",
+            get(renumber::preview).post(renumber::apply),
+        )
         .route(
             "/{workspace_id}/teams",
             get(teams::list_teams).post(teams::create_team),

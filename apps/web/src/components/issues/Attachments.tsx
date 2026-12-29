@@ -2,6 +2,7 @@ import { Download, Eye, FileText, Film, Paperclip, Trash2, Upload } from "lucide
 import { useEffect, useMemo, useRef, useState } from "react";
 import { apiHooks } from "../../lib/generated-api";
 import { request } from "../../lib/api";
+import { attachmentUrl, uploadAttachment } from "../../lib/attachments";
 import { useToast } from "../ui/Toast";
 import { ConfirmAction } from "../ui/ActionDialogs";
 import { Button } from "../ui/Button";
@@ -12,8 +13,6 @@ import type { components } from "../../lib/api-schema";
 type Attachment = components["schemas"]["Attachment"] & { content_type?: string | null };
 
 type PreviewKind = "image" | "video" | "pdf" | "markdown" | "text" | "unsupported";
-
-const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024;
 
 function extensionOf(filename: string) {
   const parts = filename.toLowerCase().split(".");
@@ -74,11 +73,6 @@ function previewKind(file: Attachment): PreviewKind {
   if (type === "text/markdown" || ext === "md" || ext === "markdown") return "markdown";
   if (type.startsWith("text/") || type === "application/json") return "text";
   return "unsupported";
-}
-
-function attachmentUrl(issue: string, id: string, inline = false) {
-  const base = `/api/v1/issues/${issue}/attachments/${id}`;
-  return inline ? `${base}?inline=true` : base;
 }
 
 function formatSize(size: number) {
@@ -187,12 +181,7 @@ export function Attachments({ issue, readOnly = false }: { issue: string; readOn
     setBusy(true);
     try {
       for (const file of files) {
-        if (!file.size || file.size > MAX_ATTACHMENT_BYTES) {
-          throw Error("Select nonempty files up to 100 MiB each");
-        }
-        const body = new FormData();
-        body.append("file", file);
-        await request(base, { method: "POST", body });
+        await uploadAttachment(issue, file);
       }
     } catch (e) {
       toast(e instanceof Error ? e.message : "Upload failed", "error");

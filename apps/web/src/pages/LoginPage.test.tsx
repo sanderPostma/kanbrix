@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 import { LoginPage } from "./LoginPage";
-import { ApiError } from "../lib/api";
+import { ApiError, api } from "../lib/api";
 
 const loginMock = vi.fn();
 const toastMock = vi.fn();
@@ -54,5 +54,31 @@ describe("LoginPage MFA challenge", () => {
     await waitFor(() => {
       expect(loginMock).toHaveBeenLastCalledWith("ada@example.com", "secret123", undefined, "654321");
     });
+  });
+});
+
+describe("LoginPage registration link", () => {
+  const closed = { enabled: false, local_login_enabled: true, registration_enabled: false };
+
+  it("hides the sign-up link when the instance closed registration", async () => {
+    vi.mocked(api.auth.oidcConfig).mockResolvedValueOnce(closed);
+    render(
+      <MemoryRouter initialEntries={["/login"]}>
+        <LoginPage />
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(api.auth.oidcConfig).toHaveBeenCalled());
+    await waitFor(() => expect(screen.queryByRole("link", { name: "Create an account" })).not.toBeInTheDocument());
+  });
+
+  it("keeps the sign-up link for people following an invitation", async () => {
+    vi.mocked(api.auth.oidcConfig).mockResolvedValueOnce(closed);
+    render(
+      <MemoryRouter initialEntries={["/login#invite=abc123"]}>
+        <LoginPage />
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(api.auth.oidcConfig).toHaveBeenCalled());
+    expect(await screen.findByRole("link", { name: "Create an account" })).toBeInTheDocument();
   });
 });

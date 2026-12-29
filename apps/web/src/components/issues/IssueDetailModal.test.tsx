@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { IssueDetailModal } from "./IssueDetailModal";
@@ -31,12 +31,12 @@ const member: WorkspaceMember = {
   user_id: "member", name: "Ada Lee", email: "ada@example.com", role: "Member", joined_at: date,
 };
 
-function renderIssue(linkedCommentId?: string) {
+function renderIssue(linkedCommentId?: string, shown: Issue = issue) {
   const onIssueUpdated = vi.fn();
   render(
     <MemoryRouter>
       <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
-        <IssueDetailModal isOpen issue={issue} linkedCommentId={linkedCommentId} statuses={[]} onClose={vi.fn()}
+        <IssueDetailModal isOpen issue={shown} linkedCommentId={linkedCommentId} statuses={[]} onClose={vi.fn()}
           onIssueUpdated={onIssueUpdated} onIssueDeleted={vi.fn()} />
       </QueryClientProvider>
     </MemoryRouter>,
@@ -267,4 +267,344 @@ describe("issue detail editors", () => {
     expect(screen.getByRole("button", { name: "Copy issue link" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "More actions" })).toBeInTheDocument();
   });
+});
+
+const mediaUrl = "/api/v1/issues/issue/attachments/media?inline=true";
+const comment = {
+  id: "comment", issue_id: issue.id, body: "<p>Old comment</p>", author_id: "author",
+  author_name: "Author", created_at: date, updated_at: date,
+};
+
+/** Holds every attachment upload open until the test finishes or fails it. */
+function holdUploads() {
+  const held: Array<(response: Response) => void> = [];
+  vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+    if (init?.method === "POST" && String(input).endsWith("/attachments")) {
+      return new Promise<Response>(resolve => held.push(resolve));
+    }
+    return Promise.reject(new TypeError("offline"));
+  });
+  const respond = (body: unknown, status: number) => act(async () => {
+    held.shift()!(new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } }));
+  });
+  return {
+    finish: () => respond({ id: "media" }, 201),
+    fail: () => respond({ error: { message: "Edit access required" } }, 403),
+  };
+}
+
+function pasteScreenshot(target: HTMLElement) {
+  const event = new Event("paste", { bubbles: true, cancelable: true });
+  const files = [new File([new Uint8Array([137, 80, 78, 71])], "image.png", { type: "image/png" })];
+  Object.defineProperty(event, "clipboardData", { value: { files, types: ["Files"], items: [], getData: () => "" } });
+  fireEvent(target, event);
+}
+
+const textbox = (name: string) => screen.findByRole("textbox", { name }, { timeout: 10_000 });
+const occurrences = (html: string | undefined | null) => (html ?? "").split(mediaUrl).length - 1;
+const uploading = () => screen.queryByText("Uploading attachment…");
+
+describe("issue detail saves while media is uploading", () => {
+  const described: Issue = { ...issue, description: "<p>Keep me</p>" };
+
+  beforeAll(() => {
+    HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+    HTMLDialogElement.prototype.close = function () { this.open = false; };
+  });
+
+  beforeEach(() => {
+    // Drops the spies of the tests above, together with the calls they recorded.
+    vi.restoreAllMocks();
+    mockRole = "Member";
+    vi.spyOn(api.sprints, "list").mockResolvedValue([]);
+    vi.spyOn(api.workspaces, "members").mockResolvedValue([member]);
+    vi.spyOn(api.projects.docs, "list").mockResolvedValue([]);
+    vi.spyOn(api.comments, "list").mockResolvedValue([]);
+  });
+
+  const spyUpdate = () => vi.spyOn(api.issues, "update").mockImplementation(async (_id, fields) => ({
+    ...described, description: fields.description,
+  }));
+  const spyCreate = () => vi.spyOn(api.comments, "create").mockImplementation(async (_id, { body }) => ({ ...comment, body }));
+  const spyCommentUpdate = () => vi.spyOn(api.comments, "update").mockImplementation(async (_i, _c, { body }) => ({ ...comment, body }));
+
+  async function openFullForm() {
+    renderIssue(undefined, described);
+    fireEvent.click(screen.getByRole("button", { name: "Edit issue" }));
+    return textbox("Edit description");
+  }
+
+  async function openDescription() {
+    renderIssue(undefined, described);
+    fireEvent.click(screen.getByRole("button", { name: "Edit description" }));
+    return textbox("Edit description");
+  }
+
+  async function openComposer() {
+    fireEvent.click(screen.getByRole("button", { name: "Thanks…" }));
+    return textbox("Write a comment");
+  }
+
+  async function openCommentEdit() {
+    vi.spyOn(api.comments, "list").mockResolvedValue([comment]);
+    renderIssue();
+    fireEvent.click(await screen.findByRole("button", { name: "Edit comment" }));
+    return textbox("Edit comment");
+  }
+
+  it("blocks the full edit form until the link is in the description", async () => {
+    const uploads = holdUploads();
+    const update = spyUpdate();
+    const editor = await openFullForm();
+    const form = editor.closest("form")!;
+
+    // Submitted in the same tick as the paste, before anything has rendered again.
+    act(() => {
+      pasteScreenshot(editor);
+      fireEvent.submit(form);
+    });
+    expect(screen.getByLabelText("Title")).toBeInTheDocument();
+
+    const saves = screen.getAllByRole("button", { name: "Save" });
+    expect(saves).toHaveLength(2);
+    for (const save of saves) {
+      expect(save).toBeDisabled();
+      fireEvent.click(save);
+    }
+    fireEvent.submit(form);
+    expect(screen.getByText("Waiting for the upload to finish before saving.")).toBeInTheDocument();
+    expect(screen.queryByText("You have unsaved changes.")).not.toBeInTheDocument();
+    expect(update).not.toHaveBeenCalled();
+    expect(editor.isConnected).toBe(true);
+
+    await uploads.finish();
+    await waitFor(() => expect(uploading()).not.toBeInTheDocument());
+    expect(screen.getByText("You have unsaved changes.")).toBeInTheDocument();
+    expect(update).not.toHaveBeenCalled();
+    fireEvent.click(screen.getAllByRole("button", { name: "Save" })[0]);
+
+    await waitFor(() => expect(update).toHaveBeenCalledOnce());
+    expect(update.mock.calls[0][1].description).toContain("Keep me");
+    expect(occurrences(update.mock.calls[0][1].description)).toBe(1);
+  }, 15_000);
+
+  it("blocks the inline description until the link is in it", async () => {
+    const uploads = holdUploads();
+    const update = spyUpdate();
+    const editor = await openDescription();
+
+    // Without a change, saving only closes the editor.
+    fireEvent.change(screen.getByRole("combobox", { name: "Text style" }), { target: { value: "2" } });
+    const save = screen.getByRole("button", { name: "Save" });
+    // Clicked in the same tick as the paste, so the handler runs before the button is disabled.
+    act(() => {
+      pasteScreenshot(editor);
+      fireEvent.click(save);
+    });
+    expect(save).toBeDisabled();
+    fireEvent.click(save);
+    expect(update).not.toHaveBeenCalled();
+    expect(editor.isConnected).toBe(true);
+
+    await uploads.finish();
+    await waitFor(() => expect(save).toBeEnabled());
+    expect(update).not.toHaveBeenCalled();
+    fireEvent.click(save);
+
+    await waitFor(() => expect(update).toHaveBeenCalledOnce());
+    expect(update.mock.calls[0][1].description).toContain("Keep me");
+    expect(occurrences(update.mock.calls[0][1].description)).toBe(1);
+  }, 15_000);
+
+  it("blocks a new comment until the link is in it", async () => {
+    const uploads = holdUploads();
+    const create = spyCreate();
+    renderIssue();
+    const editor = await openComposer();
+
+    const save = screen.getByRole("button", { name: "Save" });
+    // Clicked in the same tick as the paste, so the handler runs before the button is disabled.
+    act(() => {
+      pasteScreenshot(editor);
+      fireEvent.click(save);
+    });
+    expect(save).toBeDisabled();
+    fireEvent.click(save);
+    expect(create).not.toHaveBeenCalled();
+    expect(editor.isConnected).toBe(true);
+
+    await uploads.finish();
+    await waitFor(() => expect(save).toBeEnabled());
+    expect(create).not.toHaveBeenCalled();
+    fireEvent.click(save);
+
+    await waitFor(() => expect(create).toHaveBeenCalledOnce());
+    expect(create.mock.calls[0][1].body).toContain("Thanks!");
+    expect(occurrences(create.mock.calls[0][1].body)).toBe(1);
+  }, 15_000);
+
+  it("blocks an edited comment until the link is in it", async () => {
+    const uploads = holdUploads();
+    const update = spyCommentUpdate();
+    const editor = await openCommentEdit();
+
+    const save = screen.getByRole("button", { name: "Save" });
+    // Clicked in the same tick as the paste, so the handler runs before the button is disabled.
+    act(() => {
+      pasteScreenshot(editor);
+      fireEvent.click(save);
+    });
+    expect(save).toBeDisabled();
+    fireEvent.click(save);
+    expect(update).not.toHaveBeenCalled();
+    expect(editor.isConnected).toBe(true);
+
+    await uploads.finish();
+    await waitFor(() => expect(save).toBeEnabled());
+    expect(update).not.toHaveBeenCalled();
+    fireEvent.click(save);
+
+    await waitFor(() => expect(update).toHaveBeenCalledOnce());
+    expect(update.mock.calls[0][2].body).toContain("Old comment");
+    expect(occurrences(update.mock.calls[0][2].body)).toBe(1);
+  }, 15_000);
+
+  it("keeps the draft and the error after a failed upload and saves without the media", async () => {
+    const uploads = holdUploads();
+    const update = spyUpdate();
+    const editor = await openDescription();
+
+    pasteScreenshot(editor);
+    await uploads.fail();
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Edit access required");
+    expect(editor).toHaveTextContent("Keep me");
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeEnabled());
+    expect(update).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByRole("combobox", { name: "Text style" }), { target: { value: "2" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(update).toHaveBeenCalledWith(issue.id, { description: expect.stringContaining("<h2>Keep me</h2>") }));
+  }, 15_000);
+
+  it("saves the description while a comment upload is pending", async () => {
+    holdUploads();
+    const update = spyUpdate();
+    renderIssue(undefined, described);
+    pasteScreenshot(await openComposer());
+    fireEvent.click(screen.getByRole("button", { name: "Edit description" }));
+    await textbox("Edit description");
+    const section = screen.getByRole("heading", { name: "Description" }).closest("section")!;
+    fireEvent.change(within(section).getByRole("combobox", { name: "Text style" }), { target: { value: "2" } });
+    fireEvent.click(within(section).getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(update).toHaveBeenCalledWith(issue.id, { description: expect.stringContaining("<h2>Keep me</h2>") }));
+  }, 15_000);
+
+  it("carries a pending description upload into the full edit form", async () => {
+    const uploads = holdUploads();
+    const update = spyUpdate();
+    const editor = await openDescription();
+
+    pasteScreenshot(editor);
+    fireEvent.click(screen.getByRole("button", { name: "Edit issue" }));
+    expect(screen.getByRole("textbox", { name: "Edit description" })).toBe(editor);
+    for (const save of screen.getAllByRole("button", { name: "Save" })) expect(save).toBeDisabled();
+    fireEvent.submit(editor.closest("form")!);
+    expect(screen.getByLabelText("Title")).toBeInTheDocument();
+
+    await uploads.finish();
+    await waitFor(() => expect(uploading()).not.toBeInTheDocument());
+    fireEvent.click(screen.getAllByRole("button", { name: "Save" })[0]);
+
+    await waitFor(() => expect(update).toHaveBeenCalledOnce());
+    expect(occurrences(update.mock.calls[0][1].description)).toBe(1);
+  }, 15_000);
+
+  it("can cancel during an upload and is not stuck afterwards", async () => {
+    holdUploads();
+    const update = spyUpdate();
+    pasteScreenshot(await openDescription());
+
+    const cancel = screen.getByRole("button", { name: "Cancel" });
+    expect(cancel).toBeEnabled();
+    fireEvent.click(cancel);
+    expect(screen.queryByRole("textbox", { name: "Edit description" })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit description" }));
+    await textbox("Edit description");
+    fireEvent.change(screen.getByRole("combobox", { name: "Text style" }), { target: { value: "2" } });
+    const save = screen.getByRole("button", { name: "Save" });
+    expect(save).toBeEnabled();
+    fireEvent.click(save);
+    await waitFor(() => expect(update).toHaveBeenCalledOnce());
+  }, 15_000);
+
+  it("accepts no new media while an edited comment is being saved", async () => {
+    holdUploads();
+    vi.spyOn(api.comments, "update").mockReturnValue(new Promise(() => undefined));
+    const editor = await openCommentEdit();
+
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(editor).toHaveAttribute("contenteditable", "false"));
+    pasteScreenshot(editor);
+
+    expect(uploading()).not.toBeInTheDocument();
+  }, 15_000);
+
+  async function visitHistoryDuringUpload(uploads: ReturnType<typeof holdUploads>, editor: HTMLElement) {
+    vi.spyOn(api.workspaces, "activity").mockResolvedValue([]);
+    pasteScreenshot(editor);
+    fireEvent.click(screen.getByRole("button", { name: "History" }));
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    // An editor that left the page is destroyed on a timer; let it pass, as it would for a person.
+    await act(() => new Promise(resolve => setTimeout(resolve, 20)));
+    await uploads.finish();
+    await waitFor(() => expect(uploading()).not.toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: /^Comments/ }));
+  }
+
+  it("finishes a new comment's upload while the history is shown", async () => {
+    const uploads = holdUploads();
+    const create = spyCreate();
+    renderIssue();
+    await visitHistoryDuringUpload(uploads, await openComposer());
+
+    await textbox("Write a comment");
+    const save = screen.getByRole("button", { name: "Save" });
+    expect(save).toBeEnabled();
+    fireEvent.click(save);
+
+    await waitFor(() => expect(create).toHaveBeenCalledOnce());
+    expect(occurrences(create.mock.calls[0][1].body)).toBe(1);
+  }, 15_000);
+
+  it("finishes an edited comment's upload while the history is shown", async () => {
+    const uploads = holdUploads();
+    const update = spyCommentUpdate();
+    await visitHistoryDuringUpload(uploads, await openCommentEdit());
+
+    await textbox("Edit comment");
+    const save = screen.getByRole("button", { name: "Save" });
+    expect(save).toBeEnabled();
+    fireEvent.click(save);
+
+    await waitFor(() => expect(update).toHaveBeenCalledOnce());
+    expect(update.mock.calls[0][2].body).toContain("Old comment");
+    expect(occurrences(update.mock.calls[0][2].body)).toBe(1);
+  }, 15_000);
+
+  it("focuses the open comment when M leads back from the history", async () => {
+    vi.spyOn(api.workspaces, "activity").mockResolvedValue([]);
+    renderIssue();
+    const composer = await openComposer();
+    await waitFor(() => expect(composer).toHaveFocus());
+    const history = screen.getByRole("button", { name: "History" });
+    history.focus();
+    fireEvent.click(history);
+    fireEvent.keyDown(history, { key: "m" });
+
+    const editor = await textbox("Write a comment");
+    await waitFor(() => expect(editor).toHaveFocus());
+  }, 15_000);
 });
