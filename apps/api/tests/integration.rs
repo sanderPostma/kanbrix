@@ -16,6 +16,8 @@ mod project_boards_test;
 mod project_features_test;
 #[path = "integration/renumber_test.rs"]
 mod renumber_test;
+#[path = "integration/secrets_start_test.rs"]
+mod secrets_start_test;
 #[path = "integration/security_endpoints_test.rs"]
 mod security_endpoints_test;
 #[path = "integration/support/mod.rs"]

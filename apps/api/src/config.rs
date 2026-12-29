@@ -1,3 +1,4 @@
+use crate::common::secrets::SecretsKey;
 use std::env;
 use uuid::Uuid;
 
@@ -31,6 +32,8 @@ pub struct AppConfig {
     pub system_email_from: Option<String>,
     pub system_email_api_url: Option<String>,
     pub system_email_domain: Option<String>,
+    /// Encrypts secrets stored in the database. Without it none can be stored or read.
+    pub secrets_key: Option<SecretsKey>,
 }
 
 /// Reads a switch whose value must not be guessed: only an unset one gets the default, and
@@ -56,6 +59,22 @@ fn strict_bool(
     }
 }
 
+/// Unset or blank means no key. The message of an error shows nothing of the value.
+fn optional_secrets_key(
+    value: Result<String, env::VarError>,
+) -> Result<Option<SecretsKey>, String> {
+    let raw = match value {
+        Ok(raw) => raw,
+        Err(env::VarError::NotPresent) => return Ok(None),
+        // Replacement characters are not base64, so this is refused like any other bad value.
+        Err(env::VarError::NotUnicode(raw)) => raw.to_string_lossy().into_owned(),
+    };
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    SecretsKey::parse(&raw).map(Some)
+}
+
 impl AppConfig {
     pub fn can_manage_instance_backups(&self, user_id: Uuid) -> bool {
         self.backup_admin_user_id == Some(user_id)
@@ -74,6 +93,15 @@ impl AppConfig {
                 "The .env file cannot be read completely, so AUTH_ALLOW_REGISTRATION is unknown. \
                  Correct the file or its permissions, or set AUTH_ALLOW_REGISTRATION in the \
                  environment."
+            );
+        }
+
+        if env_file_broken && env::var_os("SECRETS_ENCRYPTION_KEY").is_none() {
+            // Not through tracing, which starts after the configuration is read.
+            eprintln!(
+                "Warning: the .env file cannot be read completely and SECRETS_ENCRYPTION_KEY is \
+                 not set, so no stored secret can be read. Correct the file or its permissions, \
+                 or set SECRETS_ENCRYPTION_KEY in the environment."
             );
         }
 
@@ -197,14 +225,54 @@ impl AppConfig {
                 .ok()
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty()),
+            secrets_key: optional_secrets_key(env::var("SECRETS_ENCRYPTION_KEY"))
+                .unwrap_or_else(|message| panic!("{message}")),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::strict_bool;
+    use super::{optional_secrets_key, strict_bool};
     use std::env::VarError;
+
+    const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
+    fn secrets_key(value: Option<&str>) -> Result<bool, String> {
+        let value = value.map(str::to_owned).ok_or(VarError::NotPresent);
+        optional_secrets_key(value).map(|key| key.is_some())
+    }
+
+    #[test]
+    fn an_unset_or_blank_secrets_key_is_none() {
+        for value in [None, Some(""), Some(" "), Some("\n")] {
+            assert_eq!(secrets_key(value), Ok(false), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_secrets_key_is_read() {
+        assert_eq!(secrets_key(Some(KEY)), Ok(true));
+    }
+
+    #[test]
+    fn a_malformed_secrets_key_is_refused_without_showing_it() {
+        for value in [&KEY[..40], "hunter2\nOTHER_KEY=hunter2"] {
+            let message = secrets_key(Some(value)).unwrap_err();
+            assert!(message.starts_with("SECRETS_ENCRYPTION_KEY"), "{message}");
+            assert!(!message.contains(&value[..6]), "{message}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_secrets_key_that_is_not_text_is_refused() {
+        use std::os::unix::ffi::OsStringExt;
+        let raw = std::ffi::OsString::from_vec(b"hunter2\xff".to_vec());
+        let message = optional_secrets_key(Err(VarError::NotUnicode(raw))).unwrap_err();
+        assert!(message.starts_with("SECRETS_ENCRYPTION_KEY"), "{message}");
+        assert!(!message.contains("hunter2"), "{message}");
+    }
 
     fn registration(value: Option<&str>) -> Result<bool, String> {
         let value = value.map(str::to_owned).ok_or(VarError::NotPresent);

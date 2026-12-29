@@ -3,7 +3,11 @@ use axum::{
     http::{header, Method, Request, StatusCode},
     Router,
 };
-use kanbrix_api::{common::state::AppState, config::AppConfig, routes::create_router};
+use kanbrix_api::{
+    common::{secrets::SecretsKey, state::AppState},
+    config::AppConfig,
+    routes::create_router,
+};
 use serde_json::Value;
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use tower::ServiceExt;
@@ -94,7 +98,40 @@ pub fn test_config() -> AppConfig {
         system_email_from: None,
         system_email_api_url: None,
         system_email_domain: None,
+        secrets_key: Some(
+            SecretsKey::parse("dGVzdC1vbmx5LXNlY3JldHMta2V5LTMyLWJ5dGVzISE=").unwrap(),
+        ),
     }
+}
+
+/// The configuration was accepted: the API got as far as the database.
+pub const REACHED_DATABASE: &str = "PoolTimedOut";
+
+/// Starts the real API in an empty directory, with these settings and this `.env` file, and
+/// returns what it printed. The database is unreachable, so it stops either way.
+pub async fn start_api_with(settings: &[(&str, &str)], env_file: Option<&str>) -> String {
+    let directory = std::env::temp_dir().join(format!("kanbrix-start-{}", Uuid::new_v4()));
+    std::fs::create_dir(&directory).unwrap();
+    if let Some(content) = env_file {
+        std::fs::write(directory.join(".env"), content).unwrap();
+    }
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_kanbrix-api"));
+    command
+        .current_dir(&directory)
+        .env(
+            "DATABASE_URL",
+            "postgres://postgres@127.0.0.1:1/unreachable",
+        )
+        .env("SERVER_PORT", "0")
+        .env_remove("AUTH_ALLOW_REGISTRATION")
+        .env_remove("SECRETS_ENCRYPTION_KEY")
+        .envs(settings.iter().copied())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(60), command.output()).await;
+    std::fs::remove_dir_all(&directory).unwrap();
+    let output = output.expect("the API stops by itself").unwrap();
+    assert!(!output.status.success());
+    String::from_utf8(output.stderr).unwrap()
 }
 
 pub async fn json_request(
