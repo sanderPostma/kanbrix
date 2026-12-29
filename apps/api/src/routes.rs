@@ -95,6 +95,7 @@ pub struct ApiDoc;
 pub fn create_router(state: AppState) -> Router {
     let client_origin = state.config.client_origin.clone();
     let development = state.config.app_env.eq_ignore_ascii_case("development");
+    let frontend_static_dir = state.config.frontend_static_dir.clone();
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(move |origin, _request_parts| {
             origin.to_str().is_ok_and(|value| {
@@ -178,10 +179,14 @@ pub fn create_router(state: AppState) -> Router {
         .merge(packages::oci_v2_routes())
         .merge(federation::well_known_routes())
         .nest("/ap", federation::activitypub_routes())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::common::security::rate_limit_protocol,
+        ))
         .layer(middleware::from_fn(security_headers))
         .layer(TraceLayer::new_for_http());
 
-    Router::new()
+    let router = Router::new()
         .route("/health", get(health_check))
         .route("/ready", get(ready_check))
         .route("/metrics", get(system::status::get_metrics))
@@ -196,7 +201,30 @@ pub fn create_router(state: AppState) -> Router {
         .layer(cors)
         .merge(well_known_oauth)
         .merge(git_smart_http)
-        .with_state(state)
+        .with_state(state);
+
+    if let Some(static_dir) = frontend_static_dir {
+        let index_path = std::path::PathBuf::from(&static_dir).join("index.html");
+        let static_router = Router::new()
+            .fallback_service(
+                tower_http::services::ServeDir::new(static_dir)
+                    .fallback(tower_http::services::ServeFile::new(index_path)),
+            )
+            .layer(middleware::from_fn(reject_unknown_api_paths))
+            .layer(middleware::from_fn(security_headers));
+        router.fallback_service(static_router)
+    } else {
+        router
+    }
+}
+
+async fn reject_unknown_api_paths(request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    if path == "/api" || path.starts_with("/api/") {
+        return crate::common::error::AppError::NotFound("API endpoint not found".into())
+            .into_response();
+    }
+    next.run(request).await
 }
 
 async fn security_headers(request: Request, next: Next) -> Response {

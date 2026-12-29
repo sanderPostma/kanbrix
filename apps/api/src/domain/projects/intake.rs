@@ -89,7 +89,16 @@ async fn project_access(
         SELECT p.workspace_id, wm.role
         FROM projects p
         JOIN workspace_members wm ON wm.workspace_id = p.workspace_id
-        WHERE p.id = $1 AND wm.user_id = $2
+        WHERE p.id = $1
+          AND wm.user_id = $2
+          AND (
+              NOT p.is_private
+              OR wm.role IN ('Owner', 'Admin')
+              OR EXISTS (
+                  SELECT 1 FROM project_members pm
+                  WHERE pm.project_id = p.id AND pm.user_id = $2
+              )
+          )
         "#,
     )
     .bind(project_id)

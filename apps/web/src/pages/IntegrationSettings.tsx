@@ -40,13 +40,14 @@ export function IntegrationSettings({ focusJiraImport = false }: { focusJiraImpo
   const { user } = useAuth();
   const ws = currentWorkspace?.id;
   const { hash } = useLocation();
+  const [pollHistory, setPollHistory] = useState(false);
   const admin =
     !!currentWorkspace && ["Owner", "Admin"].includes(currentWorkspace.role);
   const q = useQuery({
     queryKey: ["integrations", user?.id, ws],
     queryFn: () => request<Integration>(`/workspaces/${ws}/integrations`),
     enabled: admin && !focusJiraImport,
-    refetchInterval: 30000,
+    refetchInterval: pollHistory ? 30_000 : false,
   });
   useEffect(() => {
     if (q.isSuccess && !focusJiraImport && hash === "#jira-import-origins") {
@@ -73,6 +74,7 @@ export function IntegrationSettings({ focusJiraImport = false }: { focusJiraImpo
         integration={q.data}
         base={`/workspaces/${ws}/integrations`}
         refresh={() => q.refetch()}
+        onHistoryToggle={setPollHistory}
       />
     </div>
   );
@@ -81,10 +83,12 @@ function Editor({
   integration,
   base,
   refresh,
+  onHistoryToggle,
 }: {
   integration: Integration;
   base: string;
   refresh: () => void;
+  onHistoryToggle: (open: boolean) => void;
 }) {
   const [draft, set] = useState(integration.settings);
   const [tokenAction, setTokenAction] = useState<boolean | null>(null);
@@ -236,7 +240,10 @@ function Editor({
             </label>
           )}
         </div>
-        <details className="border-t border-border/60 pt-3">
+        <details
+          className="border-t border-border/60 pt-3"
+          onToggle={(e) => onHistoryToggle(e.currentTarget.open)}
+        >
           <summary className="cursor-pointer text-sm font-medium text-foreground">
             Recent events ({integration.history.length})
           </summary>

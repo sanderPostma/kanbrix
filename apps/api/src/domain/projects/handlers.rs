@@ -393,7 +393,8 @@ pub async fn update_project(
     .await
     .map_err(AppError::DatabaseError)?;
 
-    state.cache.del(&format!("project:{project_id}")).await;
+    let prefix = format!("kanbrix:v1:project:{project_id}:");
+    state.cache.del_prefix(&prefix).await;
 
     Ok(Json(ProjectResponse {
         id: updated.id,
@@ -444,7 +445,8 @@ pub async fn delete_project(
         .await
         .map_err(AppError::DatabaseError)?;
 
-    state.cache.del(&format!("project:{project_id}")).await;
+    let prefix = format!("kanbrix:v1:project:{project_id}:");
+    state.cache.del_prefix(&prefix).await;
 
     Ok(axum::http::StatusCode::NO_CONTENT)
 }

@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "kanbrix-mariadb-bridge"
+version = "1.4.0"
+edition = "2021"
+description = "PostgreSQL v3 wire-protocol compatibility bridge for running Kanbrix on MariaDB 10.11+ / 11.x"
+license = "AGPL-3.0-only"
+
+[dependencies]
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+dotenvy = "0.15"
+serde_json = "1.0"
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "mysql", "chrono", "json"] }
+tokio = { version = "1.38", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

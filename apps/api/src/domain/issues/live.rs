@@ -20,9 +20,20 @@ pub async fn board(
         state.config.app_env == "development",
     )?;
     let allowed: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM projects p
-         JOIN workspace_members m ON p.workspace_id = m.workspace_id
-         WHERE p.id = $1 AND m.user_id = $2)",
+        "SELECT EXISTS(
+             SELECT 1 FROM projects p
+             JOIN workspace_members m ON p.workspace_id = m.workspace_id
+             WHERE p.id = $1
+               AND m.user_id = $2
+               AND (
+                   NOT p.is_private
+                   OR m.role IN ('Owner', 'Admin')
+                   OR EXISTS (
+                       SELECT 1 FROM project_members pm
+                       WHERE pm.project_id = p.id AND pm.user_id = $2
+                   )
+               )
+         )",
     )
     .bind(project)
     .bind(user.id)

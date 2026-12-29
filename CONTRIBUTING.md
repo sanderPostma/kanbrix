@@ -16,7 +16,7 @@ Report ordinary bugs through [GitHub Issues](https://github.com/toozuuu/kanbrix/
 
 ## Pull Request Guidelines
 
-- Kanbrix v1.3.0 is licensed under **AGPL-3.0** and enforces **zero warnings** in both Rust and frontend CI.
+- Kanbrix v1.4.0 is licensed under **AGPL-3.0** and enforces **zero warnings** in both Rust and frontend CI.
 - Optionally install Git hooks via `lefthook install` (configured in `lefthook.yml`) to run formatting and lint checks locally before pushing.
 - Ensure backend passes `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, and `cargo test --locked`.
 - Ensure frontend passes `npm run lint`, `npm test`, and `npm run build` (which also prerenders `docs/*.md` pages via `scripts/render-home.mjs`).

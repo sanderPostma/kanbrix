@@ -57,7 +57,17 @@ async fn ensure_issue_access(
         FROM issues i
         JOIN projects p ON p.id = i.project_id
         JOIN workspace_members wm ON wm.workspace_id = p.workspace_id
-        WHERE i.id = $1 AND wm.user_id = $2 AND i.archived_at IS NULL
+        WHERE i.id = $1
+          AND wm.user_id = $2
+          AND i.archived_at IS NULL
+          AND (
+              NOT p.is_private
+              OR wm.role IN ('Owner', 'Admin')
+              OR EXISTS (
+                  SELECT 1 FROM project_members pm
+                  WHERE pm.project_id = p.id AND pm.user_id = $2
+              )
+          )
         "#,
     )
     .bind(issue_id)
@@ -299,32 +309,63 @@ pub async fn clone_issue(
         .await
         .map_err(AppError::DatabaseError)?;
 
-        for (idx, (st_title, st_type, st_priority, st_status)) in subtasks.into_iter().enumerate() {
-            let st_num: i32 = sqlx::query_scalar(
-                "UPDATE projects SET issue_counter = issue_counter + 1 WHERE id = $1 RETURNING issue_counter",
+        if !subtasks.is_empty() {
+            let count = subtasks.len() as i32;
+            let end_num: i32 = sqlx::query_scalar(
+                "UPDATE projects SET issue_counter = issue_counter + $1 WHERE id = $2 RETURNING issue_counter",
             )
+            .bind(count)
             .bind(project_id)
             .fetch_one(&mut *tx)
             .await
             .map_err(AppError::DatabaseError)?;
+            let start_num = end_num - count + 1;
+
+            let mut nums = Vec::with_capacity(subtasks.len());
+            let mut titles = Vec::with_capacity(subtasks.len());
+            let mut types = Vec::with_capacity(subtasks.len());
+            let mut priorities = Vec::with_capacity(subtasks.len());
+            let mut status_ids = Vec::with_capacity(subtasks.len());
+            let mut positions = Vec::with_capacity(subtasks.len());
+
+            for (idx, (st_title, st_type, st_priority, st_status)) in
+                subtasks.into_iter().enumerate()
+            {
+                nums.push(start_num + idx as i32);
+                titles.push(st_title);
+                types.push(st_type);
+                priorities.push(st_priority);
+                status_ids.push(st_status);
+                positions.push(((idx + 1) as f64) * 1000.0);
+            }
+
             sqlx::query(
                 r#"
                 INSERT INTO issues (
                     project_id, issue_number, title, type, priority, status_id,
                     reporter_id, parent_issue_id, position
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                SELECT $1, u.issue_number, u.title, u.type, u.priority, u.status_id,
+                       $2, $3, u.position
+                FROM unnest(
+                    $4::int4[],
+                    $5::text[],
+                    $6::text[],
+                    $7::text[],
+                    $8::uuid[],
+                    $9::float8[]
+                ) AS u(issue_number, title, type, priority, status_id, position)
                 "#,
             )
             .bind(project_id)
-            .bind(st_num)
-            .bind(st_title)
-            .bind(st_type)
-            .bind(st_priority)
-            .bind(st_status)
             .bind(user.id)
             .bind(new_id)
-            .bind(((idx + 1) as f64) * 1000.0)
+            .bind(&nums)
+            .bind(&titles)
+            .bind(&types)
+            .bind(&priorities)
+            .bind(&status_ids)
+            .bind(&positions)
             .execute(&mut *tx)
             .await
             .map_err(AppError::DatabaseError)?;
@@ -394,17 +435,29 @@ pub async fn move_issue(
         .map(|(_, key, number)| (key, number))
         .ok_or_else(|| AppError::Conflict("Issue was changed meanwhile; try again".into()))?;
 
-    // Verify target project is in the same workspace and not archived
+    // Verify target project is in the same workspace, accessible, and not archived
     let target_ok: Option<(String, i32)> = sqlx::query_as(
         r#"
         UPDATE projects
         SET issue_counter = issue_counter + 1
-        WHERE id = $1 AND workspace_id = $2 AND archived_at IS NULL
+        WHERE id = $1
+          AND workspace_id = $2
+          AND archived_at IS NULL
+          AND (
+              NOT is_private
+              OR $3 IN ('Owner', 'Admin')
+              OR EXISTS (
+                  SELECT 1 FROM project_members pm
+                  WHERE pm.project_id = projects.id AND pm.user_id = $4
+              )
+          )
         RETURNING project_key, issue_counter
         "#,
     )
     .bind(req.target_project_id)
     .bind(workspace_id)
+    .bind(&role)
+    .bind(user.id)
     .fetch_optional(&mut *tx)
     .await
     .map_err(AppError::DatabaseError)?;

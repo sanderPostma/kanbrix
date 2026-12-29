@@ -3,6 +3,10 @@ resolver = "2"
 members = [
     "apps/api",
 ]
+exclude = [
+    "apps/web-wasm",
+    "apps/mariadb-bridge",
+]
 
 [profile.release]
 lto = "thin"

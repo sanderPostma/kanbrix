@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -62,15 +62,30 @@ pub struct ScimCreateUserRequest {
     pub active: Option<bool>,
 }
 
-fn origin_from_headers(headers: &HeaderMap, fallback: &str) -> String {
-    let proto = headers
-        .get("x-forwarded-proto")
+fn origin_from_headers(headers: &HeaderMap, fallback: &str, trust_proxy: bool) -> String {
+    let proto = if trust_proxy {
+        headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .map(str::trim)
+            .filter(|v| matches!(*v, "http" | "https"))
+            .unwrap_or("https")
+    } else {
+        "https"
+    };
+    let host_header = if trust_proxy {
+        headers
+            .get("x-forwarded-host")
+            .or_else(|| headers.get(header::HOST))
+    } else {
+        headers.get(header::HOST)
+    };
+    if let Some(host) = host_header
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("https");
-    if let Some(host) = headers
-        .get("x-forwarded-host")
-        .or_else(|| headers.get(header::HOST))
-        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
     {
         return format!("{proto}://{host}");
     }
@@ -82,6 +97,9 @@ fn origin_from_headers(headers: &HeaderMap, fallback: &str) -> String {
         .to_string()
 }
 
+const MAX_INBOX_BODY_BYTES: usize = 64 * 1024;
+const ALLOWED_INBOX_TYPES: &[&str] = &["Follow", "Undo", "Create", "Like", "Announce", "Offer"];
+
 pub fn well_known_routes() -> Router<AppState> {
     Router::new().route("/.well-known/webfinger", get(webfinger))
 }
@@ -91,7 +109,7 @@ pub fn activitypub_routes() -> Router<AppState> {
         .route("/repos/{workspace_slug}/{repo_slug}", get(repo_actor))
         .route(
             "/repos/{workspace_slug}/{repo_slug}/inbox",
-            post(repo_inbox),
+            post(repo_inbox).layer(DefaultBodyLimit::max(MAX_INBOX_BODY_BYTES)),
         )
         .route(
             "/repos/{workspace_slug}/{repo_slug}/outbox",
@@ -147,7 +165,11 @@ pub async fn webfinger(
     .map_err(AppError::DatabaseError)?
     .ok_or_else(|| AppError::NotFound("Public federated repository not found".into()))?;
 
-    let origin = origin_from_headers(&headers, &state.config.client_origin);
+    let origin = origin_from_headers(
+        &headers,
+        &state.config.client_origin,
+        state.config.trust_proxy,
+    );
     let actor_url = format!("{origin}/ap/repos/{}/{}", repo.workspace_slug, repo.slug);
 
     let payload = json!({
@@ -190,7 +212,11 @@ pub async fn repo_actor(
     .map_err(AppError::DatabaseError)?
     .ok_or_else(|| AppError::NotFound("Public repository actor not found".into()))?;
 
-    let origin = origin_from_headers(&headers, &state.config.client_origin);
+    let origin = origin_from_headers(
+        &headers,
+        &state.config.client_origin,
+        state.config.trust_proxy,
+    );
     let base = format!("{origin}/ap/repos/{}/{}", repo.workspace_slug, repo.slug);
     let actor = json!({
         "@context": [
@@ -240,7 +266,9 @@ pub async fn repo_inbox(
     let activity_type = activity
         .get("type")
         .and_then(Value::as_str)
-        .unwrap_or("Unknown")
+        .map(str::trim)
+        .filter(|t| ALLOWED_INBOX_TYPES.contains(t))
+        .ok_or_else(|| AppError::BadRequest("Unsupported ActivityPub activity type".into()))?
         .to_string();
     let actor_uri = activity
         .get("actor")
@@ -249,7 +277,20 @@ pub async fn repo_inbox(
         .trim()
         .to_string();
 
-    if !actor_uri.starts_with("https://") && !actor_uri.starts_with("http://") {
+    if actor_uri.len() > 512 {
+        return Err(AppError::BadRequest("Actor URI is too long".into()));
+    }
+    let parsed_actor = reqwest::Url::parse(&actor_uri)
+        .map_err(|_| AppError::BadRequest("Invalid actor URI".into()))?;
+    let allow_http =
+        state.config.is_test() || state.config.app_env.eq_ignore_ascii_case("development");
+    let scheme_ok =
+        parsed_actor.scheme() == "https" || (allow_http && parsed_actor.scheme() == "http");
+    if !scheme_ok
+        || parsed_actor.host_str().is_none()
+        || !parsed_actor.username().is_empty()
+        || parsed_actor.password().is_some()
+    {
         return Err(AppError::BadRequest("Invalid actor URI".into()));
     }
 
@@ -329,7 +370,11 @@ pub async fn repo_outbox(
     .await
     .map_err(AppError::DatabaseError)?;
 
-    let origin = origin_from_headers(&headers, &state.config.client_origin);
+    let origin = origin_from_headers(
+        &headers,
+        &state.config.client_origin,
+        state.config.trust_proxy,
+    );
     let outbox = json!({
         "@context": "https://www.w3.org/ns/activitystreams",
         "id": format!("{origin}/ap/repos/{workspace_slug}/{repo_slug}/outbox"),

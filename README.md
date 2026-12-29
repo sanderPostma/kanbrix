@@ -12,7 +12,7 @@
 
 Run Kanban & Scrum boards, shareable docs, native Git hosting, AI-reviewed pull requests, self-hosted CI/CD runners, an OCI/npm/Cargo registry, Keycloak SSO, SCIM 2.0, and an MCP server on a $4/mo VPS or Kubernetes—with **zero per-seat fees** and **no enterprise paywall** under AGPL-3.0.
 
-[Live Demo](https://toozuuu.github.io/kanbrix/#demo) · [15s Quick Start](#quick-start) · [Compare vs Jira & Linear](docs/COMPARE.md) · [Import from Jira](docs/IMPORT-FROM-JIRA.md) · [MCP for AI Agents](docs/MCP.md) · [Roadmap](docs/ROADMAP.md)
+[Live Demo](https://toozuuu.github.io/kanbrix/#demo) · [15s Quick Start](#quick-start) · [Manual Install (No Docker)](docs/MANUAL-INSTALL.md) · [WASM UI (Zero npm)](docs/WASM-FRONTEND.md) · [MariaDB Bridge](docs/MARIADB.md) · [Caching](docs/CACHING.md) · [Compare vs Jira & Linear](docs/COMPARE.md) · [Import from Jira](docs/IMPORT-FROM-JIRA.md) · [MCP for AI Agents](docs/MCP.md) · [Roadmap](docs/ROADMAP.md)
 
 </div>
 
@@ -59,11 +59,11 @@ docker compose up --build --wait
 | API readiness & Prometheus metrics | http://localhost:8080/ready · http://localhost:8080/metrics |
 | Swagger UI | http://localhost:8080/swagger-ui |
 
-## Why Kanbrix v1.3.0?
+## Why Kanbrix v1.4.0?
 
 Everything—including **Keycloak SSO, SCIM 2.0, Private Projects, AI Bot, and MCP**—ships in the AGPL-3.0 open-source build with no feature paywalls.
 
-| Capability | Kanbrix v1.3.0 | Jira Cloud | Linear | Plane (CE) | Forgejo |
+| Capability | Kanbrix v1.4.0 | Jira Cloud | Linear | Plane (CE) | Forgejo |
 | --- | :---: | :---: | :---: | :---: | :---: |
 | Self-hosted single Docker Compose & Helm | Yes | No | No | Yes | Yes |
 | Lightweight Rust + React stack | Yes | — | — | Python/Next | Go |
@@ -206,7 +206,7 @@ Boards refresh when teammates change issues. Dashboard reports cover up to 90 da
 - **OIDC SSO & Keycloak** — Set `OIDC_ISSUER` and `OIDC_CLIENT_ID` (see `.env.example`), or run `docker compose -f docker-compose.yml -f docker-compose.keycloak.yml up --build` for a pre-configured Keycloak stack with Single Logout and optional role sync ([Keycloak guide](docs/KEYCLOAK.md))
 - **Attachments** — Local volume by default; set `STORAGE_BACKEND=s3` for S3-compatible storage
 
-Details: [Deployment](docs/DEPLOYMENT.md) · [Keycloak](docs/KEYCLOAK.md) · [Architecture](docs/ARCHITECTURE.md) · [API](docs/API.md)
+Details: [Deployment](docs/DEPLOYMENT.md) · [Manual Install (No Docker)](docs/MANUAL-INSTALL.md) · [Caching (In-Memory + Redis)](docs/CACHING.md) · [MariaDB Bridge](docs/MARIADB.md) · [WASM Frontend (Zero npm)](docs/WASM-FRONTEND.md) · [Keycloak](docs/KEYCLOAK.md) · [Architecture](docs/ARCHITECTURE.md) · [API](docs/API.md)
 
 ## Development
 
@@ -227,10 +227,12 @@ npm run generate:api
 
 | Path | Role |
 | --- | --- |
-| `apps/api` | Rust / Axum API and migrations |
-| `apps/web` | React / Vite frontend |
+| `apps/api` | Rust / Axum API, native `RwLock<HashMap>` + Redis cache, and migrations |
+| `apps/web` | Full React / Vite frontend |
+| `apps/web-wasm` | Zero-npm, zero-external-crate pure Rust WebAssembly frontend |
+| `apps/mariadb-bridge` | PostgreSQL v3 wire-protocol compatibility bridge for MariaDB 10.11+ / 11.x |
 | `apps/mcp` | MCP ticket connector |
-| `deploy` | Dockerfiles, Nginx, Caddy |
+| `deploy` | Dockerfiles, Nginx, Caddy, Helm, and MariaDB schema (`deploy/mariadb/schema.sql`) |
 
 More: [Development guide](docs/DEVELOPMENT.md) · [Contributing](CONTRIBUTING.md)
 

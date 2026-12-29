@@ -1,3 +1,4 @@
+use crate::common::cache::Cache;
 use crate::common::quiet::Writes;
 use crate::common::storage::{self, Storage, StorageError};
 use crate::common::{
@@ -12,6 +13,7 @@ use axum::{
     response::Response,
     Json,
 };
+use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::time::Duration;
@@ -47,8 +49,27 @@ where
 }
 
 async fn access(s: &AppState, issue: Uuid, user: Uuid) -> Result<(Uuid, String), AppError> {
-    sqlx::query_as("SELECT p.workspace_id,m.role FROM issues i JOIN projects p ON p.id=i.project_id JOIN workspace_members m ON m.workspace_id=p.workspace_id AND m.user_id=$2 WHERE i.id=$1 AND i.archived_at IS NULL")
-        .bind(issue).bind(user).fetch_optional(&s.pool).await?.ok_or_else(||AppError::NotFound("Issue unavailable".into()))
+    sqlx::query_as(
+        "SELECT p.workspace_id, m.role
+         FROM issues i
+         JOIN projects p ON p.id = i.project_id
+         JOIN workspace_members m ON m.workspace_id = p.workspace_id AND m.user_id = $2
+         WHERE i.id = $1
+           AND i.archived_at IS NULL
+           AND (
+               NOT p.is_private
+               OR m.role IN ('Owner', 'Admin')
+               OR EXISTS (
+                   SELECT 1 FROM project_members pm
+                   WHERE pm.project_id = p.id AND pm.user_id = $2
+               )
+           )",
+    )
+    .bind(issue)
+    .bind(user)
+    .fetch_optional(&s.pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Issue unavailable".into()))
 }
 fn storage_error(e: StorageError) -> AppError {
     tracing::error!("Attachment storage: {e}");
@@ -429,34 +450,83 @@ pub async fn remove(
         .delete(&key)
         .await
         .map_err(storage_error)?;
+    let meta_key = format!("kanbrix:v1:attachment:meta:{issue}:{id}");
+    let blob_prefix = format!("kanbrix:v1:attachment:blob:{key}:");
+    s.cache.del(&meta_key).await;
+    s.cache.del_prefix(&blob_prefix).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// Serve a stored file, or the part of it that the request asks for. Browsers need parts to
 /// seek in media, and to play MP4 files whose index is at the end.
 async fn file_response(
+    cache: &Cache,
     key: &str,
     method: &Method,
     request_headers: &HeaderMap,
 ) -> Result<Response, StorageError> {
     let store = storage::from_env()?;
-    let total = store.size(key).await?;
+    let (total, mtime_nanos) = if let Some(path) = store.local_path(key) {
+        let meta = tokio::fs::metadata(&path).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                StorageError::NotFound
+            } else {
+                StorageError::Io(e)
+            }
+        })?;
+        let nanos = match meta.modified() {
+            Ok(modified) => modified
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+            Err(_) => 0,
+        };
+        (meta.len(), nanos)
+    } else {
+        (store.size(key).await?, 0)
+    };
     // HTTP defines ranges for GET only.
     let range = if method == Method::GET {
         ByteRange::from_headers(request_headers, total)
     } else {
         ByteRange::Full
     };
+    let blob_key = format!("kanbrix:v1:attachment:blob:{key}:{total}:{mtime_nanos}");
+    let cached = if total <= cache.max_file_bytes() as u64 {
+        cache
+            .get_bytes(&blob_key)
+            .await
+            .filter(|data| data.len() as u64 == total)
+    } else {
+        None
+    };
     let (status, content_range, length, body) = match range {
         ByteRange::Full if method == Method::HEAD => (StatusCode::OK, None, total, Body::empty()),
         ByteRange::Full => {
-            let body = Body::from_stream(store.get_stream(key).await?.stream);
-            (StatusCode::OK, None, total, body)
+            if let Some(data) = cached {
+                (StatusCode::OK, None, total, Body::from(data))
+            } else if total <= cache.max_file_bytes() as u64 {
+                let mut stream = store.get_stream(key).await?.stream;
+                let mut buf = Vec::with_capacity(total as usize);
+                while let Some(chunk) = stream.try_next().await? {
+                    buf.extend_from_slice(&chunk);
+                }
+                let data = bytes::Bytes::from(buf);
+                cache.put_bytes(&blob_key, data.clone()).await;
+                (StatusCode::OK, None, total, Body::from(data))
+            } else {
+                let body = Body::from_stream(store.get_stream(key).await?.stream);
+                (StatusCode::OK, None, total, body)
+            }
         }
         ByteRange::Partial(range) => {
             let content_range = format!("bytes {}-{}/{total}", range.start, range.end - 1);
             let length = range.end - range.start;
-            let body = Body::from_stream(store.get_range_stream(key, range).await?.stream);
+            let body = if let Some(data) = cached {
+                Body::from(data.slice(range.start as usize..range.end as usize))
+            } else {
+                Body::from_stream(store.get_range_stream(key, range).await?.stream)
+            };
             (
                 StatusCode::PARTIAL_CONTENT,
                 Some(content_range),
@@ -508,17 +578,24 @@ pub async fn download(
     request_headers: HeaderMap,
 ) -> Result<Response, AppError> {
     access(&s, issue, u.id).await?;
-    let row: (String, Option<String>) = sqlx::query_as(
-        "SELECT filename, content_type FROM attachments WHERE id=$1 AND issue_id=$2",
-    )
-    .bind(id)
-    .bind(issue)
-    .fetch_optional(&s.pool)
-    .await?
-    .ok_or_else(|| AppError::NotFound("Attachment unavailable".into()))?;
+    let meta_key = format!("kanbrix:v1:attachment:meta:{issue}:{id}");
+    let row: (String, Option<String>) = if let Some(cached) = s.cache.get(&meta_key).await {
+        cached
+    } else {
+        let fetched: (String, Option<String>) = sqlx::query_as(
+            "SELECT filename, content_type FROM attachments WHERE id=$1 AND issue_id=$2",
+        )
+        .bind(id)
+        .bind(issue)
+        .fetch_optional(&s.pool)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Attachment unavailable".into()))?;
+        s.cache.put(&meta_key, &fetched).await;
+        fetched
+    };
     let (name, stored_type) = row;
     let content_type = guess_content_type(&name, stored_type.as_deref());
-    let mut response = file_response(&id.to_string(), &method, &request_headers)
+    let mut response = file_response(&s.cache, &id.to_string(), &method, &request_headers)
         .await
         .map_err(read_error)?;
     let encoded: String = name.bytes().map(|b| format!("%{b:02X}")).collect();

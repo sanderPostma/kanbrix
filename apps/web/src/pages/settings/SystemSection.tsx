@@ -82,7 +82,7 @@ export function SystemSection({ active }: { active: boolean }) {
     <>
       <SettingsPanel
         title="System status"
-        description="Live health checks for the API server, PostgreSQL database, Redis cache, and realtime broker."
+        description="Live health checks for the API server, database backend, in-memory/Redis cache, and realtime broker."
         action={
           <Button
             type="button"
@@ -150,7 +150,7 @@ export function SystemSection({ active }: { active: boolean }) {
               <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
                   <Database className="h-3.5 w-3.5" aria-hidden="true" />
-                  PostgreSQL
+                  {data?.database.backend === "mariadb-bridge" ? "MariaDB (Bridge)" : "PostgreSQL"}
                 </span>
                 <span className="inline-flex items-center gap-1.5 text-xs font-medium capitalize">
                   <StatusDot tone={dbTone} />
@@ -168,7 +168,11 @@ export function SystemSection({ active }: { active: boolean }) {
               <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
                   <Activity className="h-3.5 w-3.5" aria-hidden="true" />
-                  Redis Cache
+                  {data?.cache.backend === "memory"
+                    ? "In-Memory Cache"
+                    : data?.cache.backend === "tiered"
+                      ? "Cache (L1 Memory + L2 Redis)"
+                      : "Redis Cache"}
                 </span>
                 <span className="inline-flex items-center gap-1.5 text-xs font-medium capitalize">
                   <StatusDot tone={cacheTone} />
@@ -179,7 +183,9 @@ export function SystemSection({ active }: { active: boolean }) {
                 {!data
                   ? "Waiting for response…"
                   : data.cache.status === "connected"
-                    ? "Metadata cache active"
+                    ? data.cache.memory_entries !== undefined
+                      ? `${data.cache.memory_entries} entries · ${data.cache.file_entries ?? 0} files · ${data.cache.hits ?? 0} hits / ${data.cache.misses ?? 0} misses`
+                      : "Metadata cache active"
                     : data.cache.status === "disabled"
                       ? "Not configured (optional)"
                       : "Configured but unreachable"}

@@ -59,9 +59,18 @@ pub async fn list(
                i.title, p.name AS project_name, s.name AS status_name, i.due_date
         FROM issues i
         JOIN projects p ON p.id = i.project_id
+        JOIN workspace_members wm ON wm.workspace_id = p.workspace_id AND wm.user_id = $2
         JOIN issue_statuses s ON s.id = i.status_id
         WHERE p.workspace_id = $1 AND i.assignee_id = $2
           AND p.archived_at IS NULL AND i.archived_at IS NULL
+          AND (
+              NOT p.is_private
+              OR wm.role IN ('Owner', 'Admin')
+              OR EXISTS (
+                  SELECT 1 FROM project_members pm
+                  WHERE pm.project_id = p.id AND pm.user_id = $2
+              )
+          )
           AND workflow_category_bucket(i.project_id, s.category) <> 'Done'
         ORDER BY i.due_date ASC NULLS LAST, i.id
         LIMIT $3 OFFSET $4

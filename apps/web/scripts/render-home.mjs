@@ -87,7 +87,7 @@ try {
     "",
     "> Open-source, self-hosted Jira alternative and software forge built with Rust (Axum), PostgreSQL, and React (AGPL-3.0).",
     "",
-    "Kanbrix v1.3.0 gives engineering teams multi-board Kanban and Scrum, sprints, milestones, downloadable release assets, project docs with public sharing and highlight comments, native Git hosting (Smart HTTP, SSH keys, branch protection), Pull Requests with AI code review, self-hosted Kanbrix Actions CI/CD, a built-in OCI/npm/Cargo/generic package registry, ForgeFed federation, Enterprise SCIM 2.0, Keycloak OIDC SSO, a built-in AI Bot, and an OAuth 2.1 / stdio MCP connector.",
+    "Kanbrix v1.4.0 gives engineering teams multi-board Kanban and Scrum, sprints, milestones, downloadable release assets, project docs with public sharing and highlight comments, native Git hosting (Smart HTTP, SSH keys, branch protection), Pull Requests with AI code review, self-hosted Kanbrix Actions CI/CD, a built-in OCI/npm/Cargo/generic package registry, ForgeFed federation, Enterprise SCIM 2.0, Keycloak OIDC SSO, a built-in AI Bot, an OAuth 2.1 / stdio MCP connector, a native Rust in-memory + Redis cache, a MariaDB compatibility bridge, and a zero-npm Rust WebAssembly frontend.",
     "",
     "## Hardware Requirements",
     "- Minimum (Starter / 1-15 users, prebuilt GHCR images): 1 vCPU (amd64 or arm64), 1 GB RAM, 10 GB SSD.",

@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod byte_range;
 pub mod cache;
+pub mod db;
 pub mod error;
 pub mod live;
 pub mod outbound;

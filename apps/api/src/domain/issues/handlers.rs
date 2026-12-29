@@ -96,13 +96,15 @@ async fn replace_issue_assignees(
         .await
         .map_err(AppError::DatabaseError)?;
 
-    for (pos, uid) in deduped.iter().enumerate() {
+    if !deduped.is_empty() {
         sqlx::query(
-            "INSERT INTO issue_assignees (issue_id, user_id, position) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+            "INSERT INTO issue_assignees (issue_id, user_id, position)
+             SELECT $1, u.user_id, (u.ord - 1)::int
+             FROM unnest($2::uuid[]) WITH ORDINALITY AS u(user_id, ord)
+             ON CONFLICT DO NOTHING",
         )
         .bind(issue_id)
-        .bind(uid)
-        .bind(pos as i32)
+        .bind(&deduped)
         .execute(&mut **tx)
         .await
         .map_err(AppError::DatabaseError)?;
@@ -122,16 +124,25 @@ pub async fn list_project_issues(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<IssueResponse>>, AppError> {
     // Tenant check
-    let has_access = sqlx::query!(
+    let has_access = sqlx::query_scalar::<_, i32>(
         r#"
-        SELECT 1 as ok
+        SELECT 1
         FROM projects p
         JOIN workspace_members wm ON p.workspace_id = wm.workspace_id
-        WHERE p.id = $1 AND wm.user_id = $2
+        WHERE p.id = $1
+          AND wm.user_id = $2
+          AND (
+              NOT p.is_private
+              OR wm.role IN ('Owner', 'Admin')
+              OR EXISTS (
+                  SELECT 1 FROM project_members pm
+                  WHERE pm.project_id = p.id AND pm.user_id = $2
+              )
+          )
         "#,
-        project_id,
-        auth_user.id
     )
+    .bind(project_id)
+    .bind(auth_user.id)
     .fetch_optional(&state.pool)
     .await
     .map_err(AppError::DatabaseError)?
@@ -275,8 +286,10 @@ pub async fn list_project_issues(
 
     let issue_ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
     let mut labels_map: HashMap<Uuid, Vec<Label>> = HashMap::new();
+    let mut assignees_map: HashMap<Uuid, Vec<IssueAssignee>> = HashMap::new();
+    let mut subtask_counts: HashMap<Uuid, (i64, i64)> = HashMap::new();
     if !issue_ids.is_empty() {
-        let all_labels = sqlx::query_as::<_, (Uuid, Uuid, Uuid, String, String)>(
+        let labels_fut = sqlx::query_as::<_, (Uuid, Uuid, Uuid, String, String)>(
             r#"
             SELECT il.issue_id, l.id, l.workspace_id, l.name, l.color
             FROM issue_labels il
@@ -286,22 +299,9 @@ pub async fn list_project_issues(
             "#,
         )
         .bind(&issue_ids)
-        .fetch_all(&state.pool)
-        .await
-        .map_err(AppError::DatabaseError)?;
-        for (issue_id, id, workspace_id, name, color) in all_labels {
-            labels_map.entry(issue_id).or_default().push(Label {
-                id,
-                workspace_id,
-                name,
-                color,
-            });
-        }
-    }
+        .fetch_all(&state.pool);
 
-    let mut assignees_map: HashMap<Uuid, Vec<IssueAssignee>> = HashMap::new();
-    if !issue_ids.is_empty() {
-        let all_assignees = sqlx::query_as::<_, (Uuid, Uuid, String, Option<String>)>(
+        let assignees_fut = sqlx::query_as::<_, (Uuid, Uuid, String, Option<String>)>(
             r#"
             SELECT ia.issue_id, u.id AS user_id, u.name, u.avatar_url
             FROM issue_assignees ia
@@ -311,25 +311,9 @@ pub async fn list_project_issues(
             "#,
         )
         .bind(&issue_ids)
-        .fetch_all(&state.pool)
-        .await
-        .map_err(AppError::DatabaseError)?;
+        .fetch_all(&state.pool);
 
-        for (issue_id, user_id, name, avatar_url) in all_assignees {
-            assignees_map
-                .entry(issue_id)
-                .or_default()
-                .push(IssueAssignee {
-                    user_id,
-                    name,
-                    avatar_url,
-                });
-        }
-    }
-
-    let mut subtask_counts: HashMap<Uuid, (i64, i64)> = HashMap::new();
-    if !issue_ids.is_empty() {
-        let counts: Vec<(Uuid, i64, i64)> = sqlx::query_as(
+        let subtasks_fut = sqlx::query_as::<_, (Uuid, i64, i64)>(
             r#"
             SELECT c.parent_issue_id,
                    COUNT(*)::bigint AS total,
@@ -343,9 +327,30 @@ pub async fn list_project_issues(
             "#,
         )
         .bind(&issue_ids)
-        .fetch_all(&state.pool)
-        .await
-        .map_err(AppError::DatabaseError)?;
+        .fetch_all(&state.pool);
+
+        let (all_labels, all_assignees, counts) =
+            tokio::try_join!(labels_fut, assignees_fut, subtasks_fut)
+                .map_err(AppError::DatabaseError)?;
+
+        for (issue_id, id, workspace_id, name, color) in all_labels {
+            labels_map.entry(issue_id).or_default().push(Label {
+                id,
+                workspace_id,
+                name,
+                color,
+            });
+        }
+        for (issue_id, user_id, name, avatar_url) in all_assignees {
+            assignees_map
+                .entry(issue_id)
+                .or_default()
+                .push(IssueAssignee {
+                    user_id,
+                    name,
+                    avatar_url,
+                });
+        }
         for (parent_id, total, done) in counts {
             subtask_counts.insert(parent_id, (total, done));
         }
@@ -473,16 +478,25 @@ pub async fn create_issue(
         .map_err(|e| AppError::ValidationError(e.to_string()))?;
 
     // Check project and workspace membership
-    let proj = sqlx::query!(
+    let (workspace_id, project_key, role): (Uuid, String, String) = sqlx::query_as(
         r#"
         SELECT p.workspace_id, p.project_key, wm.role
         FROM projects p
         JOIN workspace_members wm ON p.workspace_id = wm.workspace_id
-        WHERE p.id = $1 AND wm.user_id = $2
+        WHERE p.id = $1
+          AND wm.user_id = $2
+          AND (
+              NOT p.is_private
+              OR wm.role IN ('Owner', 'Admin')
+              OR EXISTS (
+                  SELECT 1 FROM project_members pm
+                  WHERE pm.project_id = p.id AND pm.user_id = $2
+              )
+          )
         "#,
-        project_id,
-        auth_user.id
     )
+    .bind(project_id)
+    .bind(auth_user.id)
     .fetch_optional(&state.pool)
     .await
     .map_err(AppError::DatabaseError)?
@@ -490,18 +504,18 @@ pub async fn create_issue(
 
     crate::domain::workspaces::configuration::permit(
         &state.pool,
-        proj.workspace_id,
-        &proj.role,
+        workspace_id,
+        &role,
         "edit_issues",
     )
     .await?;
-    if proj.role == "Viewer" {
+    if role == "Viewer" {
         return Err(AppError::Forbidden("Viewers cannot create issues".into()));
     }
 
     let mut tx = state.pool.begin().await?;
     let cfg =
-        crate::domain::workspaces::configuration::effective(&mut tx, proj.workspace_id, project_id)
+        crate::domain::workspaces::configuration::effective(&mut tx, workspace_id, project_id)
             .await?;
     let subtasks = std::mem::take(&mut payload.subtasks);
     let links = std::mem::take(&mut payload.links);
@@ -509,15 +523,15 @@ pub async fn create_issue(
         &mut tx,
         &auth_user,
         project_id,
-        proj.workspace_id,
-        &proj.project_key,
+        workspace_id,
+        &project_key,
         &cfg,
         payload,
     )
     .await?;
 
     for link in links {
-        super::relations::insert_link(&mut tx, proj.workspace_id, parent.id, link).await?;
+        super::relations::insert_link(&mut tx, workspace_id, parent.id, link).await?;
     }
 
     let default_subtask_type = cfg
@@ -534,8 +548,8 @@ pub async fn create_issue(
             &mut tx,
             &auth_user,
             project_id,
-            proj.workspace_id,
-            &proj.project_key,
+            workspace_id,
+            &project_key,
             &cfg,
             CreateIssueRequest {
                 title: subtask.title,
@@ -830,34 +844,116 @@ pub async fn get_issue(
     Path(issue_id): Path<Uuid>,
     State(state): State<AppState>,
 ) -> Result<Json<IssueResponse>, AppError> {
-    let r = sqlx::query!(
+    #[derive(sqlx::FromRow)]
+    struct IssueDetailRow {
+        id: Uuid,
+        project_id: Uuid,
+        project_key: String,
+        issue_number: i32,
+        title: String,
+        description: Option<String>,
+        r#type: String,
+        priority: String,
+        status_id: Uuid,
+        status_name: String,
+        status_category: String,
+        board_id: Option<Uuid>,
+        assignee_id: Option<Uuid>,
+        assignee_name: Option<String>,
+        assignee_avatar_url: Option<String>,
+        reporter_id: Uuid,
+        reporter_name: String,
+        reporter_avatar_url: Option<String>,
+        custom_values: serde_json::Value,
+        parent_issue_id: Option<Uuid>,
+        sprint_id: Option<Uuid>,
+        release_id: Option<Uuid>,
+        component_id: Option<Uuid>,
+        resolution: Option<String>,
+        security_level: String,
+        flagged: bool,
+        flag_reason: Option<String>,
+        story_points: Option<i32>,
+        position: f64,
+        start_date: Option<chrono::DateTime<chrono::Utc>>,
+        due_date: Option<chrono::DateTime<chrono::Utc>>,
+        created_at: chrono::DateTime<chrono::Utc>,
+        updated_at: chrono::DateTime<chrono::Utc>,
+        viewer_role: String,
+    }
+
+    let r = sqlx::query_as::<_, IssueDetailRow>(
         r#"
         SELECT i.id, i.project_id, p.project_key, i.issue_number, i.title, i.description,
-               i.type, i.priority, i.status_id, s.name as status_name, s.category as status_category,
-               i.assignee_id, u_assignee.name as "assignee_name?",
-               u_assignee.avatar_url as "assignee_avatar_url?",
-               i.reporter_id, u_reporter.name as reporter_name,
-               u_reporter.avatar_url as "reporter_avatar_url?",
-               i.custom_values, i.parent_issue_id, i.sprint_id, i.story_points, i.position, i.due_date,
-               i.created_at, i.updated_at
+               i.type, i.priority, i.status_id, s.name AS status_name,
+               s.category AS status_category, i.board_id,
+               i.assignee_id, u_assignee.name AS assignee_name,
+               u_assignee.avatar_url AS assignee_avatar_url,
+               i.reporter_id, u_reporter.name AS reporter_name,
+               u_reporter.avatar_url AS reporter_avatar_url,
+               i.custom_values, i.parent_issue_id, i.sprint_id,
+               i.release_id, i.component_id, i.resolution, i.security_level,
+               i.flagged, i.flag_reason, i.story_points, i.position,
+               i.start_date, i.due_date, i.created_at, i.updated_at,
+               wm.role AS viewer_role
         FROM issues i
         JOIN projects p ON i.project_id = p.id
         JOIN workspace_members wm ON p.workspace_id = wm.workspace_id
         JOIN issue_statuses s ON i.status_id = s.id
         LEFT JOIN users u_assignee ON i.assignee_id = u_assignee.id
         JOIN users u_reporter ON i.reporter_id = u_reporter.id
-        WHERE i.id = $1 AND wm.user_id = $2 AND i.archived_at IS NULL
+        WHERE i.id = $1
+          AND wm.user_id = $2
+          AND i.archived_at IS NULL
+          AND (
+              NOT p.is_private
+              OR wm.role IN ('Owner', 'Admin')
+              OR EXISTS (
+                  SELECT 1 FROM project_members pm
+                  WHERE pm.project_id = p.id AND pm.user_id = $2
+              )
+          )
         "#,
-        issue_id,
-        auth_user.id
     )
+    .bind(issue_id)
+    .bind(auth_user.id)
     .fetch_optional(&state.pool)
     .await
     .map_err(AppError::DatabaseError)?
     .ok_or_else(|| AppError::NotFound("Issue not found or access denied".into()))?;
 
-    let labels = fetch_issue_labels(r.id, &state.pool).await?;
-    let mut assignees = fetch_issue_assignees(r.id, &state.pool).await?;
+    if (r.security_level == "admins" && !matches!(r.viewer_role.as_str(), "Owner" | "Admin"))
+        || (r.security_level == "members" && r.viewer_role == "Viewer")
+    {
+        return Err(AppError::NotFound(
+            "Issue not found or access denied".into(),
+        ));
+    }
+
+    let subtasks_fut = async {
+        sqlx::query_as::<_, (i64, i64)>(
+            r#"
+            SELECT COUNT(*)::bigint,
+                   COUNT(*) FILTER (
+                       WHERE workflow_category_bucket(c.project_id, st.category) = 'Done'
+                   )::bigint
+            FROM issues c
+            JOIN issue_statuses st ON st.id = c.status_id
+            WHERE c.parent_issue_id = $1 AND c.archived_at IS NULL
+            "#,
+        )
+        .bind(r.id)
+        .fetch_one(&state.pool)
+        .await
+        .map_err(AppError::DatabaseError)
+    };
+
+    let (labels, mut assignees, (subtask_count, subtask_done_count)) = tokio::try_join!(
+        fetch_issue_labels(r.id, &state.pool),
+        fetch_issue_assignees(r.id, &state.pool),
+        subtasks_fut
+    )?;
+
     if assignees.is_empty() {
         if let (Some(user_id), Some(name)) = (r.assignee_id, r.assignee_name.clone()) {
             assignees.push(IssueAssignee {
@@ -867,56 +963,6 @@ pub async fn get_issue(
             });
         }
     }
-    type IssueMetaRow = (
-        Option<Uuid>,
-        Option<Uuid>,
-        Option<Uuid>,
-        Option<String>,
-        String,
-        Option<chrono::DateTime<chrono::Utc>>,
-        bool,
-        Option<String>,
-        String,
-    );
-    let (board_id, release_id, component_id, resolution, security_level, start_date, flagged, flag_reason, viewer_role): IssueMetaRow =
-        sqlx::query_as(
-        r#"
-        SELECT i.board_id, i.release_id, i.component_id, i.resolution, i.security_level, i.start_date, i.flagged, i.flag_reason, wm.role
-        FROM issues i
-        JOIN projects p ON p.id = i.project_id
-        JOIN workspace_members wm ON wm.workspace_id = p.workspace_id AND wm.user_id = $2
-        WHERE i.id = $1
-        "#,
-    )
-    .bind(r.id)
-    .bind(auth_user.id)
-    .fetch_one(&state.pool)
-    .await
-    .map_err(AppError::DatabaseError)?;
-
-    if (security_level == "admins" && !matches!(viewer_role.as_str(), "Owner" | "Admin"))
-        || (security_level == "members" && viewer_role == "Viewer")
-    {
-        return Err(AppError::NotFound(
-            "Issue not found or access denied".into(),
-        ));
-    }
-
-    let (subtask_count, subtask_done_count): (i64, i64) = sqlx::query_as(
-        r#"
-        SELECT COUNT(*)::bigint,
-               COUNT(*) FILTER (
-                   WHERE workflow_category_bucket(c.project_id, st.category) = 'Done'
-               )::bigint
-        FROM issues c
-        JOIN issue_statuses st ON st.id = c.status_id
-        WHERE c.parent_issue_id = $1 AND c.archived_at IS NULL
-        "#,
-    )
-    .bind(r.id)
-    .fetch_one(&state.pool)
-    .await
-    .map_err(AppError::DatabaseError)?;
 
     Ok(Json(IssueResponse {
         id: r.id,
@@ -931,7 +977,7 @@ pub async fn get_issue(
         status_id: r.status_id,
         status_name: r.status_name,
         status_category: r.status_category,
-        board_id,
+        board_id: r.board_id,
         assignee_id: r.assignee_id,
         assignee_name: r.assignee_name,
         assignee_avatar_url: r.assignee_avatar_url,
@@ -941,16 +987,16 @@ pub async fn get_issue(
         reporter_avatar_url: r.reporter_avatar_url,
         parent_issue_id: r.parent_issue_id,
         sprint_id: r.sprint_id,
-        release_id,
-        component_id,
-        resolution,
-        security_level,
-        flagged,
-        flag_reason,
+        release_id: r.release_id,
+        component_id: r.component_id,
+        resolution: r.resolution,
+        security_level: r.security_level,
+        flagged: r.flagged,
+        flag_reason: r.flag_reason,
         story_points: r.story_points,
         position: r.position,
         custom_values: r.custom_values,
-        start_date,
+        start_date: r.start_date,
         due_date: r.due_date,
         created_at: r.created_at,
         updated_at: r.updated_at,
@@ -978,7 +1024,17 @@ pub async fn update_issue(
         FROM issues i
         JOIN projects p ON i.project_id = p.id
         JOIN workspace_members wm ON p.workspace_id = wm.workspace_id
-        WHERE i.id = $1 AND wm.user_id = $2 AND i.archived_at IS NULL
+        WHERE i.id = $1
+          AND wm.user_id = $2
+          AND i.archived_at IS NULL
+          AND (
+              NOT p.is_private
+              OR wm.role IN ('Owner', 'Admin')
+              OR EXISTS (
+                  SELECT 1 FROM project_members pm
+                  WHERE pm.project_id = p.id AND pm.user_id = $2
+              )
+          )
         "#,
     )
     .bind(issue_id)
@@ -1243,7 +1299,17 @@ pub async fn reorder_issue(
         FROM issues i
         JOIN projects p ON i.project_id = p.id
         JOIN workspace_members wm ON p.workspace_id = wm.workspace_id
-        WHERE i.id = $1 AND wm.user_id = $2 AND i.archived_at IS NULL
+        WHERE i.id = $1
+          AND wm.user_id = $2
+          AND i.archived_at IS NULL
+          AND (
+              NOT p.is_private
+              OR wm.role IN ('Owner', 'Admin')
+              OR EXISTS (
+                  SELECT 1 FROM project_members pm
+                  WHERE pm.project_id = p.id AND pm.user_id = $2
+              )
+          )
         "#,
     )
     .bind(issue_id)
@@ -1289,23 +1355,32 @@ pub async fn delete_issue(
     Path(issue_id): Path<Uuid>,
     State(state): State<AppState>,
 ) -> Result<StatusCode, AppError> {
-    let existing = sqlx::query!(
+    let role = sqlx::query_scalar::<_, String>(
         r#"
-        SELECT p.workspace_id, wm.role
+        SELECT wm.role
         FROM issues i
         JOIN projects p ON i.project_id = p.id
         JOIN workspace_members wm ON p.workspace_id = wm.workspace_id
-        WHERE i.id = $1 AND wm.user_id = $2
+        WHERE i.id = $1
+          AND wm.user_id = $2
+          AND (
+              NOT p.is_private
+              OR wm.role IN ('Owner', 'Admin')
+              OR EXISTS (
+                  SELECT 1 FROM project_members pm
+                  WHERE pm.project_id = p.id AND pm.user_id = $2
+              )
+          )
         "#,
-        issue_id,
-        auth_user.id
     )
+    .bind(issue_id)
+    .bind(auth_user.id)
     .fetch_optional(&state.pool)
     .await
     .map_err(AppError::DatabaseError)?
     .ok_or_else(|| AppError::NotFound("Issue not found".into()))?;
 
-    if existing.role != "Owner" {
+    if role != "Owner" {
         return Err(AppError::Forbidden(
             "Only workspace owners can delete issues".into(),
         ));
@@ -1357,7 +1432,16 @@ pub async fn issue_counts(
          FROM projects p JOIN workspace_members m ON m.workspace_id = p.workspace_id AND m.user_id = $2
          LEFT JOIN issues i ON i.project_id = p.id AND i.archived_at IS NULL
          LEFT JOIN issue_statuses s ON s.id = i.status_id
-         WHERE p.id = $1 GROUP BY p.id"
+         WHERE p.id = $1
+           AND (
+               NOT p.is_private
+               OR m.role IN ('Owner', 'Admin')
+               OR EXISTS (
+                   SELECT 1 FROM project_members pm
+                   WHERE pm.project_id = p.id AND pm.user_id = $2
+               )
+           )
+         GROUP BY p.id"
     ).bind(project_id).bind(auth_user.id).bind(filters.sprint_id).fetch_optional(&state.pool).await?
      .ok_or_else(|| AppError::NotFound("Project not found".into()))?;
     Ok(Json(counts))

@@ -27,7 +27,28 @@ pub async fn report(
     Path(project): Path<Uuid>,
     Query(q): Query<Filter>,
 ) -> Result<Json<Vec<ReportDay>>, AppError> {
-    let permitted:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM projects p JOIN workspace_members m ON m.workspace_id=p.workspace_id WHERE p.id=$1 AND m.user_id=$2 AND ($3::uuid IS NULL OR EXISTS(SELECT 1 FROM sprints WHERE id=$3 AND project_id=p.id)))").bind(project).bind(user.id).bind(q.sprint_id).fetch_one(&s.pool).await?;
+    let permitted: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM projects p
+             JOIN workspace_members m ON m.workspace_id = p.workspace_id
+             WHERE p.id = $1
+               AND m.user_id = $2
+               AND (
+                   NOT p.is_private
+                   OR m.role IN ('Owner', 'Admin')
+                   OR EXISTS (
+                       SELECT 1 FROM project_members pm
+                       WHERE pm.project_id = p.id AND pm.user_id = $2
+                   )
+               )
+               AND ($3::uuid IS NULL OR EXISTS(SELECT 1 FROM sprints WHERE id = $3 AND project_id = p.id))
+         )",
+    )
+    .bind(project)
+    .bind(user.id)
+    .bind(q.sprint_id)
+    .fetch_one(&s.pool)
+    .await?;
     if !permitted {
         return Err(AppError::NotFound("Project or sprint unavailable".into()));
     }
@@ -57,7 +78,20 @@ pub async fn velocity(
     Path(project): Path<Uuid>,
 ) -> Result<Json<Vec<SprintVelocity>>, AppError> {
     let permitted: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM projects p JOIN workspace_members m ON m.workspace_id=p.workspace_id WHERE p.id=$1 AND m.user_id=$2)",
+        "SELECT EXISTS(
+             SELECT 1 FROM projects p
+             JOIN workspace_members m ON m.workspace_id = p.workspace_id
+             WHERE p.id = $1
+               AND m.user_id = $2
+               AND (
+                   NOT p.is_private
+                   OR m.role IN ('Owner', 'Admin')
+                   OR EXISTS (
+                       SELECT 1 FROM project_members pm
+                       WHERE pm.project_id = p.id AND pm.user_id = $2
+                   )
+               )
+         )",
     )
     .bind(project)
     .bind(user.id)
@@ -112,7 +146,20 @@ pub async fn created_vs_resolved(
     Path(project): Path<Uuid>,
 ) -> Result<Json<Vec<CreatedResolvedDay>>, AppError> {
     let permitted: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM projects p JOIN workspace_members m ON m.workspace_id=p.workspace_id WHERE p.id=$1 AND m.user_id=$2)",
+        "SELECT EXISTS(
+             SELECT 1 FROM projects p
+             JOIN workspace_members m ON m.workspace_id = p.workspace_id
+             WHERE p.id = $1
+               AND m.user_id = $2
+               AND (
+                   NOT p.is_private
+                   OR m.role IN ('Owner', 'Admin')
+                   OR EXISTS (
+                       SELECT 1 FROM project_members pm
+                       WHERE pm.project_id = p.id AND pm.user_id = $2
+                   )
+               )
+         )",
     )
     .bind(project)
     .bind(user.id)

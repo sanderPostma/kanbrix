@@ -28,7 +28,18 @@ async fn require_access(
          FROM issues issue
          JOIN projects project ON project.id = issue.project_id
          JOIN workspace_members member ON member.workspace_id = project.workspace_id
-         WHERE issue.id = $1 AND issue.archived_at IS NULL AND project.archived_at IS NULL AND member.user_id = $2",
+         WHERE issue.id = $1
+           AND issue.archived_at IS NULL
+           AND project.archived_at IS NULL
+           AND member.user_id = $2
+           AND (
+               NOT project.is_private
+               OR member.role IN ('Owner', 'Admin')
+               OR EXISTS (
+                   SELECT 1 FROM project_members pm
+                   WHERE pm.project_id = project.id AND pm.user_id = $2
+               )
+           )",
     )
     .bind(issue_id)
     .bind(user_id)

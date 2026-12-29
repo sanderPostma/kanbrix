@@ -139,6 +139,9 @@ pub async fn upload(
         return Err(e.into());
     }
 
+    let cache_key = format!("kanbrix:v1:avatar:user:{}", user.id);
+    state.cache.del_bytes(&cache_key).await;
+
     Ok(Json(user_response(&state, user.id).await?))
 }
 
@@ -161,6 +164,8 @@ pub async fn remove(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(storage_error(e)),
     }
+    let cache_key = format!("kanbrix:v1:avatar:user:{}", user.id);
+    state.cache.del_bytes(&cache_key).await;
     Ok(Json(user_response(&state, user.id).await?))
 }
 
@@ -198,12 +203,20 @@ pub async fn download(
             ));
         }
     }
-    let data = match tokio::fs::read(avatar_path(user_id)).await {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(AppError::NotFound("Avatar unavailable".into()));
-        }
-        Err(e) => return Err(storage_error(e)),
+    let cache_key = format!("kanbrix:v1:avatar:user:{user_id}");
+    let data = if let Some(cached) = state.cache.get_bytes(&cache_key).await {
+        cached
+    } else {
+        let raw = match tokio::fs::read(avatar_path(user_id)).await {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(AppError::NotFound("Avatar unavailable".into()));
+            }
+            Err(e) => return Err(storage_error(e)),
+        };
+        let bytes = bytes::Bytes::from(raw);
+        state.cache.put_bytes(&cache_key, bytes.clone()).await;
+        bytes
     };
     let content_type = detect_image(&data).unwrap_or("application/octet-stream");
     Ok((

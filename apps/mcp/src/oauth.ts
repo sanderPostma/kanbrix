@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { createRemoteJWKSet, jwtVerify } from "jose";
@@ -15,7 +16,20 @@ type Settings = {
   allowDirectPat?: boolean;
   /** Extra browser Origins allowed besides the MCP resource origin (e.g. ChatGPT, Claude). */
   allowedOrigins?: readonly string[];
+  /** TTL in ms for caching active native OAuth token-info lookups (default 15s; 0 disables). */
+  tokenInfoCacheTtlMs?: number;
 };
+
+type NativeTokenInfo = {
+  active?: boolean;
+  sub?: string;
+  scopes?: unknown;
+  resource?: string | null;
+  exp?: unknown;
+};
+
+const defaultTokenInfoCacheTtlMs = 15_000;
+const maxTokenInfoCacheEntries = 1_024;
 
 const patPattern = /^kbx_pat_[0-9a-f]{64}$/;
 const oatPattern = /^kbx_oat_[0-9a-f]{64}$/;
@@ -80,6 +94,44 @@ export function createOAuthMcpServer(settings: Settings) {
 
   const corsAllowHeaders = "Authorization, Content-Type, Mcp-Session-Id, Last-Event-ID";
   const corsExposeHeaders = "WWW-Authenticate, Mcp-Session-Id";
+  const tokenInfoCacheTtlMs = Math.max(0, settings.tokenInfoCacheTtlMs ?? defaultTokenInfoCacheTtlMs);
+  const tokenInfoCache = new Map<string, { info: NativeTokenInfo; expiresAt: number }>();
+
+  async function resolveNativeTokenInfo(bearer: string): Promise<NativeTokenInfo | undefined> {
+    const now = Date.now();
+    const cacheKey = tokenInfoCacheTtlMs > 0
+      ? createHash("sha256").update(bearer).digest("hex")
+      : undefined;
+    if (cacheKey) {
+      const cached = tokenInfoCache.get(cacheKey);
+      if (cached && cached.expiresAt > now) {
+        return cached.info;
+      }
+      if (cached) tokenInfoCache.delete(cacheKey);
+    }
+
+    const infoUrl = new URL("/api/v1/oauth/token-info", settings.kanbrixUrl);
+    const tokenInfo = await fetch(infoUrl, {
+      headers: { Authorization: `Bearer ${bearer}` },
+      signal: AbortSignal.timeout(5_000),
+    }).then(async (res) => {
+      if (!res.ok) return undefined;
+      return res.json() as Promise<NativeTokenInfo>;
+    }, () => undefined);
+
+    if (cacheKey && tokenInfo?.active && typeof tokenInfo.sub === "string" && tokenInfo.sub) {
+      const tokenExpMs = typeof tokenInfo.exp === "number" ? tokenInfo.exp * 1000 : Number.POSITIVE_INFINITY;
+      const expiresAt = Math.min(now + tokenInfoCacheTtlMs, tokenExpMs);
+      if (expiresAt > now) {
+        if (tokenInfoCache.size >= maxTokenInfoCacheEntries) {
+          const oldestKey = tokenInfoCache.keys().next().value;
+          if (oldestKey !== undefined) tokenInfoCache.delete(oldestKey);
+        }
+        tokenInfoCache.set(cacheKey, { info: tokenInfo, expiresAt });
+      }
+    }
+    return tokenInfo;
+  }
 
   async function handle(request: IncomingMessage, response: ServerResponse) {
     const origin = request.headers.origin;
@@ -134,19 +186,7 @@ export function createOAuthMcpServer(settings: Settings) {
     if (settings.allowDirectPat && patPattern.test(bearer)) {
       credential = bearer;
     } else if (nativeOAuthEnabled && oatPattern.test(bearer)) {
-      const infoUrl = new URL("/api/v1/oauth/token-info", settings.kanbrixUrl);
-      const tokenInfo = await fetch(infoUrl, {
-        headers: { Authorization: `Bearer ${bearer}` },
-        signal: AbortSignal.timeout(5_000),
-      }).then(async (res) => {
-        if (!res.ok) return undefined;
-        return res.json() as Promise<{
-          active?: boolean;
-          sub?: string;
-          scopes?: unknown;
-          resource?: string | null;
-        }>;
-      }, () => undefined);
+      const tokenInfo = await resolveNativeTokenInfo(bearer);
 
       if (!tokenInfo?.active || typeof tokenInfo.sub !== "string" || !tokenInfo.sub) {
         response.setHeader("WWW-Authenticate", challenge("invalid_token"));

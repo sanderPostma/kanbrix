@@ -4,4 +4,9 @@ ARG BASE_IMAGE=postgres:16.16-alpine
 FROM ${BASE_IMAGE}
 
 RUN --mount=type=bind,source=deploy/upgrade-alpine-openssl.sh,target=/tmp/upgrade-openssl.sh \
-    sh /tmp/upgrade-openssl.sh
+    sh /tmp/upgrade-openssl.sh && \
+    if [ -x /usr/local/bin/gosu ]; then \
+        apk add --no-cache su-exec && \
+        rm -f /usr/local/bin/gosu && \
+        ln -s "$(command -v su-exec)" /usr/local/bin/gosu; \
+    fi

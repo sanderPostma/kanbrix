@@ -1,5 +1,7 @@
 # Self-host Kanbrix
 
+> **No Docker / Podman / Kubernetes?** Follow the dedicated [step-by-step bare-metal & jail manual install guide](MANUAL-INSTALL.md) for **Arch Linux (`pacman`)** and **Debian / Ubuntu (`apt`)**, including optional **zero-npm Rust/WASM UI** ([WASM-FRONTEND.md](WASM-FRONTEND.md)), **in-memory Rust cache without Redis** ([CACHING.md](CACHING.md)), and **MariaDB 10.11+ / 11.x** ([MARIADB.md](MARIADB.md)).
+
 Use the local stack to try Kanbrix on one computer. Use the production stack for a team accessing a virtual server through a domain. Both build the Rust API and React frontend from this repository. Docker runs PostgreSQL and Redis alongside them.
 
 | | Local computer | Linux virtual server |
@@ -104,7 +106,7 @@ docker compose --env-file .env.production -f docker-compose.production.yml -f do
 
 ### 2D. Optional: run prebuilt images from GHCR
 
-Pushing a `v*` tag (or running the **Publish images** workflow manually) publishes multi-arch (`linux/amd64`, `linux/arm64`) images to `ghcr.io/<owner>/kanbrix-api`, `kanbrix-web`, `kanbrix-postgres` and `kanbrix-redis`. Tags are the version (for example `1.3.0`) and `latest`. Images are private by default; make the packages public or run `docker login ghcr.io`. Use a lowercase owner name.
+Pushing a `v*` tag (or running the **Publish images** workflow manually) publishes multi-arch (`linux/amd64`, `linux/arm64`) images to `ghcr.io/<owner>/kanbrix-api`, `kanbrix-web`, `kanbrix-postgres` and `kanbrix-redis`. Tags are the version (for example `1.4.0`) and `latest`. Images are private by default; make the packages public or run `docker login ghcr.io`. Use a lowercase owner name.
 
 ```sh
 export KANBRIX_IMAGE_OWNER=toozuuu KANBRIX_VERSION=latest
@@ -117,13 +119,17 @@ Add `-f docker-compose.caddy.yml` to combine this with 2C. Needs Docker Compose 
 
 ### 2E. Optional: Kubernetes (Helm) & Render Blueprint (v1.3.0)
 
-- **Kubernetes / Helm:** Kanbrix ships a production Helm chart in [`deploy/helm/kanbrix/`](../deploy/helm/kanbrix/) (`Chart.yaml` v1.3.0) with configurable persistent volume claims for PostgreSQL, `/app/uploads`, and `/app/repos` (`GIT_REPOS_PATH`), TLS ingress, liveness/readiness probes (`/health`, `/ready`), and Prometheus scraping annotations (`/metrics`).
+- **Kubernetes / Helm:** Kanbrix ships a production Helm chart in [`deploy/helm/kanbrix/`](../deploy/helm/kanbrix/) (`Chart.yaml` v1.4.0) with configurable persistent volume claims for PostgreSQL, `/app/uploads`, and `/app/repos` (`GIT_REPOS_PATH`), TLS ingress, liveness/readiness probes (`/health`, `/ready`), and Prometheus scraping annotations (`/metrics`).
 - **Render Blueprint:** One-click managed deployment is defined in [`render.yaml`](../render.yaml) (API web service, static web frontend, managed PostgreSQL, and Redis).
 
-### 2F. Monitoring & Live System Status (v1.3.0)
+### 2F. Bare-Metal / Jail Manual Install (No Docker, Podman, or Kubernetes)
 
-- Visit **Settings → System** (`/settings?view=system`) for live API uptime, PostgreSQL pool metrics, Redis status, storage backend health, and backup controls.
-- Point Prometheus or Grafana Agent at `/metrics` on the API service to scrape request counts, latency, and connection pool metrics.
+For security-focused operators compiling and installing directly on **Arch Linux (`pacman`)**, **Debian/Ubuntu (`apt`)**, or custom jails/chroots without any container runtime, see [`docs/MANUAL-INSTALL.md`](MANUAL-INSTALL.md).
+
+### 2G. Monitoring & Live System Status (v1.3.0)
+
+- Visit **Settings → System** (`/settings?view=system`) for live API uptime, database backend/pool metrics, native in-memory & Redis cache hit/miss stats, storage backend health, and backup controls.
+- Point Prometheus or Grafana Agent at `/metrics` on the API service to scrape request counts, latency, cache hit/miss/memory telemetry, and connection pool metrics.
 
 ## 3. Back up and restore
 

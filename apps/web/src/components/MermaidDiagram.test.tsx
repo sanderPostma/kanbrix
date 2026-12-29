@@ -42,4 +42,20 @@ describe("MermaidDiagram", () => {
     expect(await screen.findByText("Mermaid diagram error")).toBeInTheDocument();
     expect(screen.getByText("bad mermaid")).toBeInTheDocument();
   });
+
+  it("sanitizes unsafe scripts and event handlers from rendered SVG", async () => {
+    renderMock.mockResolvedValueOnce({
+      svg: '<svg onload="alert(1)"><script>alert(2)</script><text>Safe Node</text></svg>',
+    });
+
+    const { container } = render(
+      <ThemeProvider defaultTheme="light">
+        <MermaidDiagram chart="graph LR; A-->B;" />
+      </ThemeProvider>,
+    );
+
+    expect(await screen.findByText("Safe Node")).toBeInTheDocument();
+    expect(container.querySelector("script")).toBeNull();
+    expect(container.querySelector("svg")?.getAttribute("onload")).toBeNull();
+  });
 });

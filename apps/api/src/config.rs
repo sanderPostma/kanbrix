@@ -8,8 +8,12 @@ pub struct AppConfig {
     pub server_port: u16,
     pub client_origin: String,
     pub database_url: String,
+    pub database_backend: String,
+    pub mariadb_bridge_url: Option<String>,
     pub database_max_connections: u32,
     pub database_min_connections: u32,
+    pub frontend_static_dir: Option<String>,
+    pub metrics_token: Option<String>,
     pub session_ttl_hours: i64,
     pub cookie_secure: bool,
     pub cookie_same_site: String,
@@ -88,6 +92,16 @@ impl AppConfig {
             database_url: env::var("DATABASE_URL").unwrap_or_else(|_| {
                 "postgres://postgres:postgrespassword@localhost:5432/kanbrix".to_string()
             }),
+            database_backend: env::var("DB_BACKEND")
+                .or_else(|_| env::var("DATABASE_BACKEND"))
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_default(),
+            mariadb_bridge_url: env::var("MARIADB_BRIDGE_URL")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
             database_max_connections: env::var("DATABASE_MAX_CONNECTIONS")
                 .unwrap_or_else(|_| "20".to_string())
                 .parse()
@@ -98,6 +112,14 @@ impl AppConfig {
                 .parse()
                 .unwrap_or(2)
                 .max(1),
+            frontend_static_dir: env::var("FRONTEND_STATIC_DIR")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
+            metrics_token: env::var("METRICS_TOKEN")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
             session_ttl_hours: env::var("SESSION_TTL_HOURS")
                 .unwrap_or_else(|_| "168".to_string())
                 .parse()

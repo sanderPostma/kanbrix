@@ -233,11 +233,13 @@ test("handles CORS headers and OPTIONS preflight on /mcp and OAuth metadata endp
 test("supports native Kanbrix OAuth 2.1 tokens via /api/v1/oauth/token-info", async t => {
   const readOnlyOat = "kbx_oat_" + "a".repeat(64);
   const fullOat = "kbx_oat_" + "b".repeat(64);
+  let readOnlyInfoLookups = 0;
 
   const upstream = await listen(createServer(async (req, res) => {
     const auth = req.headers.authorization;
     if (req.url === "/api/v1/oauth/token-info") {
       if (auth === `Bearer ${readOnlyOat}`) {
+        readOnlyInfoLookups += 1;
         res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
           active: true,
           sub: "user-1",
@@ -320,4 +322,5 @@ test("supports native Kanbrix OAuth 2.1 tokens via /api/v1/oauth/token-info", as
   });
   assert.equal(deniedWrite.isError, true);
   assert.match(deniedWrite.content[0].text, /write access/i);
+  assert.equal(readOnlyInfoLookups, 1, "active token-info should be cached across consecutive MCP calls");
 });

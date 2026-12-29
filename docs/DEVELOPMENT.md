@@ -9,12 +9,16 @@ Welcome to local development on Kanbrix!
 
 ## Monorepo Layout
 
-- `apps/api`: Axum backend in Rust (issue tracking, native bare-Git engine, Smart HTTP, Pull Requests, Kanbrix Actions CI/CD, Package/OCI Registry, ForgeFed/SCIM 2.0).
+- `apps/api`: Axum backend in Rust (issue tracking, native bare-Git engine, Smart HTTP, Pull Requests, Kanbrix Actions CI/CD, Package/OCI Registry, ForgeFed/SCIM 2.0, tiered native `RwLock<HashMap>` + Redis cache, and optional static WASM serving via `FRONTEND_STATIC_DIR`).
 - `apps/web`: React + Vite + TypeScript frontend (also prerenders landing and docs pages via `scripts/render-home.mjs`).
+- `apps/web-wasm`: Zero-npm, zero-external-crate pure Rust WebAssembly frontend (see [WASM-FRONTEND.md](WASM-FRONTEND.md)).
+- `apps/mariadb-bridge`: Standalone PostgreSQL v3 wire-protocol compatibility bridge for MariaDB 10.11+ / 11.x (see [MARIADB.md](MARIADB.md)).
 - `apps/mcp`: Model Context Protocol (MCP) server for AI assistants (stdio and HTTPS OAuth 2.1).
 - `packages/api-contract`: OpenAPI specification and TypeScript interface generator.
-- `scripts`: Setup scripts, SQLx offline prepare scripts, and PostgreSQL seed scripts.
-- `deploy`: Dockerfiles, Nginx config, Caddyfile, and Helm chart (`deploy/helm/kanbrix/`).
+- `scripts`: Setup scripts, SQLx offline prepare scripts, PostgreSQL seed scripts, WASM build script (`build-wasm-web.sh`), and MariaDB schema generator (`generate-mariadb-schema.mjs`).
+- `deploy`: Dockerfiles, Nginx config, Caddyfile, MariaDB schema (`deploy/mariadb/schema.sql`), and Helm chart (`deploy/helm/kanbrix/`).
+
+> Developing without Docker? See [docs/MANUAL-INSTALL.md](MANUAL-INSTALL.md) for Arch Linux and Debian/Ubuntu native toolchain instructions.
 
 ## Windows PowerShell Setup
 
@@ -72,7 +76,7 @@ npm run generate:api        # fetches the live spec and rewrites src/lib/api-sch
 
 ## Running Tests & Quality Checks
 
-Kanbrix v1.3.0 enforces **zero-warning** formatting, linting, and static analysis across both Rust and TypeScript:
+Kanbrix v1.4.0 enforces **zero-warning** formatting, linting, and static analysis across both Rust and TypeScript:
 
 ```bash
 # Rust API formatting, strict Clippy, and unit/integration tests

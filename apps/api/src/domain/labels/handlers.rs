@@ -206,27 +206,35 @@ pub async fn add_labels_to_issue(
     Json(payload): Json<Vec<Uuid>>,
 ) -> Result<StatusCode, AppError> {
     // Check issue access
-    let row = sqlx::query!(
+    let (workspace_id, role): (Uuid, String) = sqlx::query_as(
         r#"
-        SELECT i.id, p.workspace_id, wm.role
+        SELECT p.workspace_id, wm.role
         FROM issues i
         JOIN projects p ON i.project_id = p.id
         JOIN workspace_members wm ON p.workspace_id = wm.workspace_id
-        WHERE i.id = $1 AND wm.user_id = $2 AND i.archived_at IS NULL
+        WHERE i.id = $1
+          AND wm.user_id = $2
+          AND i.archived_at IS NULL
+          AND (
+              NOT p.is_private
+              OR wm.role IN ('Owner', 'Admin')
+              OR EXISTS (
+                  SELECT 1 FROM project_members pm
+                  WHERE pm.project_id = p.id AND pm.user_id = $2
+              )
+          )
         "#,
-        issue_id,
-        auth_user.id
     )
+    .bind(issue_id)
+    .bind(auth_user.id)
     .fetch_optional(&state.pool)
     .await
     .map_err(AppError::DatabaseError)?
     .ok_or_else(|| AppError::NotFound("Issue not found or access denied".into()))?;
 
-    let role = row.role;
-
     crate::domain::workspaces::configuration::permit(
         &state.pool,
-        row.workspace_id,
+        workspace_id,
         &role,
         "edit_issues",
     )
@@ -236,7 +244,7 @@ pub async fn add_labels_to_issue(
     }
 
     let mut tx = state.pool.begin().await.map_err(AppError::DatabaseError)?;
-    replace_issue_labels(&mut tx, issue_id, row.workspace_id, &payload, true).await?;
+    replace_issue_labels(&mut tx, issue_id, workspace_id, &payload, true).await?;
     tx.commit().await.map_err(AppError::DatabaseError)?;
 
     Ok(StatusCode::OK)
@@ -306,17 +314,27 @@ pub async fn get_issue_labels(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<Label>>, AppError> {
     // Check issue access
-    let has_access = sqlx::query!(
+    let has_access = sqlx::query_scalar::<_, i32>(
         r#"
-        SELECT 1 as ok
+        SELECT 1
         FROM issues i
         JOIN projects p ON i.project_id = p.id
         JOIN workspace_members wm ON p.workspace_id = wm.workspace_id
-        WHERE i.id = $1 AND wm.user_id = $2 AND i.archived_at IS NULL
+        WHERE i.id = $1
+          AND wm.user_id = $2
+          AND i.archived_at IS NULL
+          AND (
+              NOT p.is_private
+              OR wm.role IN ('Owner', 'Admin')
+              OR EXISTS (
+                  SELECT 1 FROM project_members pm
+                  WHERE pm.project_id = p.id AND pm.user_id = $2
+              )
+          )
         "#,
-        issue_id,
-        auth_user.id
     )
+    .bind(issue_id)
+    .bind(auth_user.id)
     .fetch_optional(&state.pool)
     .await
     .map_err(AppError::DatabaseError)?

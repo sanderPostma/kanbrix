@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 use uuid::Uuid;
 
-#[derive(Debug, Serialize, FromRow)]
+#[derive(Debug, Serialize, Deserialize, FromRow)]
 pub struct DocPage {
     pub id: Uuid,
     pub project_id: Uuid,
@@ -213,7 +213,15 @@ async fn project_role(
         "SELECT m.role
          FROM projects p
          JOIN workspace_members m ON m.workspace_id = p.workspace_id AND m.user_id = $2
-         WHERE p.id = $1",
+         WHERE p.id = $1
+           AND (
+               NOT p.is_private
+               OR m.role IN ('Owner', 'Admin')
+               OR EXISTS (
+                   SELECT 1 FROM project_members pm
+                   WHERE pm.project_id = p.id AND pm.user_id = $2
+               )
+           )",
     )
     .bind(project_id)
     .bind(user_id)
@@ -292,6 +300,20 @@ pub async fn list(
 ) -> Result<Json<Vec<DocPage>>, AppError> {
     let mut conn = state.pool.acquire().await?;
     project_role(&mut conn, project_id, user.id).await?;
+    let stamp: (i64, Option<DateTime<Utc>>) =
+        sqlx::query_as("SELECT COUNT(*), MAX(updated_at) FROM project_docs WHERE project_id = $1")
+            .bind(project_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    let cache_key = format!(
+        "kanbrix:v1:docs:{}:{}:{}",
+        project_id,
+        stamp.0,
+        stamp.1.map(|ts| ts.timestamp_micros()).unwrap_or(0)
+    );
+    if let Some(cached) = state.cache.get::<Vec<DocPage>>(&cache_key).await {
+        return Ok(Json(cached));
+    }
     let docs = sqlx::query_as::<_, DocPage>(
         "SELECT d.id, d.project_id, d.parent_id, d.title, d.content, d.position,
                 d.share_enabled, d.share_token, d.share_access,
@@ -307,6 +329,7 @@ pub async fn list(
     .bind(project_id)
     .fetch_all(&mut *conn)
     .await?;
+    state.cache.put(&cache_key, &docs).await;
     Ok(Json(docs))
 }
 

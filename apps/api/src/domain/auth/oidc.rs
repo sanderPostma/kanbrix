@@ -647,12 +647,40 @@ fn validate_id_token(
         .map_err(fail("invalid_id_token"))?
         .claims;
 
+    // Enforce strict numeric types on `exp` and `nbf` (defense against CVE-2026-25537
+    // type-confusion where a malformed non-integer `nbf` could bypass validation).
+    validate_time_claims(&claims.extra, Utc::now().timestamp(), 60)?;
+
     // With several audiences the authorized party must be this client (OIDC Core 3.1.3.7).
     let multiple_audiences = claims.aud.as_array().is_some_and(|aud| aud.len() > 1);
     if multiple_audiences && claims.azp.as_deref() != Some(client_id) {
         return Err(("invalid_id_token", "azp does not match client id".into()));
     }
     Ok(claims)
+}
+
+fn validate_time_claims(
+    extra: &serde_json::Map<String, Value>,
+    now: i64,
+    leeway: i64,
+) -> Result<(), Fail> {
+    if let Some(exp_val) = extra.get("exp") {
+        let Some(exp) = exp_val.as_i64() else {
+            return Err(("invalid_id_token", "exp claim must be an integer".into()));
+        };
+        if now > exp.saturating_add(leeway) {
+            return Err(("invalid_id_token", "id_token is expired".into()));
+        }
+    }
+    if let Some(nbf_val) = extra.get("nbf") {
+        let Some(nbf) = nbf_val.as_i64() else {
+            return Err(("invalid_id_token", "nbf claim must be an integer".into()));
+        };
+        if nbf > now.saturating_add(leeway) {
+            return Err(("invalid_id_token", "id_token is not yet valid".into()));
+        }
+    }
+    Ok(())
 }
 
 fn display_name(claims: &IdClaims, email: &str) -> String {
@@ -981,6 +1009,30 @@ mod tests {
         let err = validate_id_token(&token, &jwks, "https://idp", "client").unwrap_err();
         assert_eq!(err.0, "invalid_id_token");
         assert!(err.1.contains("unsupported algorithm"));
+    }
+
+    #[test]
+    fn time_claims_reject_type_confusion_and_immature_nbf() {
+        let mut string_nbf = serde_json::Map::new();
+        string_nbf.insert("nbf".into(), Value::String("99999999999".into()));
+        let err = validate_time_claims(&string_nbf, 1_700_000_000, 60).unwrap_err();
+        assert_eq!(err.0, "invalid_id_token");
+        assert!(err.1.contains("nbf"));
+
+        let mut future_nbf = serde_json::Map::new();
+        future_nbf.insert("nbf".into(), serde_json::json!(1_700_000_500));
+        let err = validate_time_claims(&future_nbf, 1_700_000_000, 60).unwrap_err();
+        assert_eq!(err.0, "invalid_id_token");
+
+        let mut string_exp = serde_json::Map::new();
+        string_exp.insert("exp".into(), Value::String("never".into()));
+        let err = validate_time_claims(&string_exp, 1_700_000_000, 60).unwrap_err();
+        assert_eq!(err.0, "invalid_id_token");
+
+        let mut valid = serde_json::Map::new();
+        valid.insert("exp".into(), serde_json::json!(1_700_001_000));
+        valid.insert("nbf".into(), serde_json::json!(1_699_999_900));
+        assert!(validate_time_claims(&valid, 1_700_000_000, 60).is_ok());
     }
 
     #[test]

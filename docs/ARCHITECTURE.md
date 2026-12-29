@@ -28,8 +28,10 @@ Kanbrix is architected as a modular monolith balancing high developer velocity, 
 - **Routes / Handlers**: Thin Axum handlers deserializing input, applying auth extractors, invoking domain services, and returning structured responses.
 - **Extractors & Middleware**: Authenticated user extractor, workspace permission guard, rate limiting, request tracing, CORS, security headers.
 - **Domain Services**: Business logic, status state transitions, atomic issue number generation, notification dispatch.
-- **Repositories**: Direct SQLx queries using Postgres connection pools.
-- **Database Migrations**: Versioned SQL files managed by SQLx migrations.
+- **Repositories**: Direct SQLx queries using PostgreSQL connection pools (or MariaDB 10.11+ / 11.x via the `kanbrix-mariadb-bridge` wire-protocol compatibility layer in `apps/mariadb-bridge`; see [MARIADB.md](MARIADB.md)).
+- **Caching**: Configurable native Rust in-memory `std::sync::RwLock<HashMap>` metadata & zero-copy `Bytes` file cache (`CACHE_BACKEND=memory|redis|tiered|disabled`), operating standalone without external services or paired with Redis/Valkey L2 (see [CACHING.md](CACHING.md)).
+- **Frontends**: Full React/TypeScript SPA (`apps/web`) plus a zero-npm, zero-external-crate pure Rust WebAssembly frontend (`apps/web-wasm`, optionally served directly by `kanbrix-api` via `FRONTEND_STATIC_DIR`; see [WASM-FRONTEND.md](WASM-FRONTEND.md)).
+- **Database Migrations**: Versioned SQL files managed by SQLx migrations (with a generated MariaDB schema in `deploy/mariadb/schema.sql`).
 
 ## Database Schema Model
 
