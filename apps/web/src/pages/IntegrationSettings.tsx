@@ -1,6 +1,7 @@
 import { AiBotSettingsPanel } from "../components/AiBotSettingsPanel";
 import { EmailSettingsPanel } from "../components/EmailSettingsPanel";
 import { ExternalSyncPanel } from "../components/ExternalSyncPanel";
+import { GitHubPanel } from "../components/GitHubPanel";
 import { WebhookAutomationPanel } from "../components/WebhookAutomationPanel";
 import { ProjectSpinner } from "../components/ui/ProjectSpinner";
 import { ConfirmAction } from "../components/ui/ActionDialogs";
@@ -63,6 +64,7 @@ export function IntegrationSettings({ focusJiraImport = false }: { focusJiraImpo
       <AiBotSettingsPanel workspaceId={ws!} />
       <EmailSettingsPanel workspaceId={ws!} />
       {currentProject && <GitTransitions key={`git-${currentProject.id}`} base={`/workspaces/${ws}/projects/${currentProject.id}/git-transitions`} statuses={workflow.data?.columns ?? currentProject.statuses ?? []} />}
+      <GitHubPanel key={`github-${ws}`} workspaceId={ws!} />
       <ExternalSyncPanel key={`sync-${ws}`} workspaceId={ws!} />
       <WebhookAutomationPanel
         key={`webhooks-${ws}`}
