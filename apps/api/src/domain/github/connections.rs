@@ -97,7 +97,7 @@ fn connection_not_found() -> AppError {
 }
 
 /// The place a webhook secret is sealed for.
-fn secret_context(connection: Uuid) -> String {
+pub(super) fn secret_context(connection: Uuid) -> String {
     format!("github_connections:{connection}:webhook_secret")
 }
 

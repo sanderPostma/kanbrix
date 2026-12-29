@@ -6,6 +6,8 @@ mod auth_registration_test;
 mod forge_pull_requests_test;
 #[path = "integration/github_connections_test.rs"]
 mod github_connections_test;
+#[path = "integration/github_receive_test.rs"]
+mod github_receive_test;
 #[path = "integration/key_history_test.rs"]
 mod key_history_test;
 #[path = "integration/mention_notifications_test.rs"]
