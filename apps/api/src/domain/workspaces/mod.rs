@@ -21,9 +21,9 @@ pub mod sync;
 pub mod teams;
 pub mod webhooks;
 
-use crate::common::state::AppState;
+use crate::{common::state::AppState, domain::github::connections};
 use axum::{
-    routing::{get, post},
+    routing::{get, post, put},
     Router,
 };
 
@@ -73,6 +73,22 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/{workspace_id}/integrations/events/{id}/retry",
             post(integrations::retry),
+        )
+        .route(
+            "/{workspace_id}/integrations/github",
+            get(connections::list).post(connections::create),
+        )
+        .route(
+            "/{workspace_id}/integrations/github/{id}",
+            axum::routing::delete(connections::delete),
+        )
+        .route(
+            "/{workspace_id}/integrations/github/{id}/secret",
+            post(connections::renew_secret),
+        )
+        .route(
+            "/{workspace_id}/integrations/github/{id}/repositories/{repository_id}",
+            put(connections::choose_repository),
         )
         .route(
             "/{workspace_id}/webhooks",

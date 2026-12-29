@@ -1,6 +1,6 @@
 -- ============================================================================
 -- Kanbrix Complete MariaDB 10.11+ / 11.x Compatibility Schema
--- Auto-generated from 55 PostgreSQL migrations in apps/api/migrations/
+-- Auto-generated from 56 PostgreSQL migrations in apps/api/migrations/
 -- Regenerate with: node scripts/generate-mariadb-schema.mjs
 -- ============================================================================
 
@@ -10,7 +10,7 @@ SET foreign_key_checks = 0;
 SET sql_mode = 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION,ANSI_QUOTES';
 
 -- SQLx migrations ledger (pre-populated so kanbrix-api via kanbrix-mariadb-bridge
--- recognizes all 55 schema revisions as applied).
+-- recognizes all 56 schema revisions as applied).
 CREATE TABLE IF NOT EXISTS _sqlx_migrations (
     version BIGINT PRIMARY KEY,
     description TEXT NOT NULL,
@@ -1481,6 +1481,140 @@ CREATE INDEX IF NOT EXISTS issue_key_redirects_issue_id_idx
 ALTER TABLE issue_key_redirects
     ALTER reason DROP DEFAULT;
 
+-- Migration: 20261229100000_github_development.sql
+CREATE TABLE IF NOT EXISTS github_connections (
+    id CHAR(36) PRIMARY KEY DEFAULT (UUID()),
+    workspace_id CHAR(36) NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    name VARCHAR(100) NOT NULL,
+    
+    webhook_secret TEXT NOT NULL,
+    created_by CHAR(36) REFERENCES users(id) ON DELETE SET NULL,
+    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    last_event_at DATETIME(6)
+)
+  ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE INDEX IF NOT EXISTS github_connections_workspace_idx ON github_connections (workspace_id);
+
+CREATE INDEX IF NOT EXISTS github_connections_created_by_idx ON github_connections (created_by);
+
+CREATE TABLE IF NOT EXISTS github_repositories (
+    id CHAR(36) PRIMARY KEY DEFAULT (UUID()),
+    connection_id CHAR(36) NOT NULL REFERENCES github_connections(id) ON DELETE CASCADE,
+    workspace_id CHAR(36) NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    github_id BIGINT NOT NULL,
+    full_name VARCHAR(255) NOT NULL,
+    private TINYINT(1) NOT NULL DEFAULT 1,
+    default_branch VARCHAR(255) NOT NULL DEFAULT '',
+    url TEXT NOT NULL DEFAULT (''),
+    enabled TINYINT(1) NOT NULL DEFAULT 0,
+    UNIQUE (workspace_id, github_id)
+)
+  ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE INDEX IF NOT EXISTS github_repositories_connection_idx ON github_repositories (connection_id);
+
+CREATE TABLE IF NOT EXISTS github_pull_requests (
+    repository_id CHAR(36) NOT NULL REFERENCES github_repositories(id) ON DELETE CASCADE,
+    number BIGINT NOT NULL,
+    title TEXT NOT NULL,
+    state VARCHAR(16) NOT NULL CHECK (state IN ('open', 'merged', 'closed')),
+    draft TINYINT(1) NOT NULL DEFAULT 0,
+    source_branch VARCHAR(255) NOT NULL,
+    target_branch VARCHAR(255) NOT NULL,
+    author VARCHAR(255) NOT NULL DEFAULT '',
+    
+    
+    head_id VARCHAR(64),
+    head_repository_id BIGINT,
+    merge_commit_id VARCHAR(64),
+    reviews JSON NOT NULL DEFAULT '[]',
+    created_at DATETIME(6) NOT NULL,
+    updated_at DATETIME(6) NOT NULL,
+    merged_at DATETIME(6),
+    PRIMARY KEY (repository_id, number)
+)
+  ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE INDEX IF NOT EXISTS github_pull_requests_source_idx
+    ON github_pull_requests (repository_id, source_branch);
+
+CREATE TABLE IF NOT EXISTS github_branches (
+    repository_id CHAR(36) NOT NULL REFERENCES github_repositories(id) ON DELETE CASCADE,
+    name VARCHAR(255) NOT NULL,
+    commit_id VARCHAR(64),
+    commit_title TEXT,
+    commit_at DATETIME(6),
+    commit_author VARCHAR(255),
+    first_seen_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    deleted_at DATETIME(6),
+    
+    pushed_at DATETIME(6),
+    
+    applied_sequence BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (repository_id, name)
+)
+  ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS github_named_keys (
+    workspace_id CHAR(36) NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    project_key VARCHAR(16) NOT NULL,
+    number INTEGER NOT NULL,
+    repository_id CHAR(36) NOT NULL REFERENCES github_repositories(id) ON DELETE CASCADE,
+    kind VARCHAR(16) NOT NULL CHECK (kind IN ('pull_request', 'branch', 'commit')),
+    
+    item VARCHAR(255) NOT NULL,
+    place VARCHAR(16) NOT NULL CHECK (place IN ('branch', 'title', 'description', 'commit')),
+    
+    written_at DATETIME(6),
+    PRIMARY KEY (repository_id, kind, item, project_key, number)
+)
+  ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE INDEX IF NOT EXISTS github_named_keys_key_idx
+    ON github_named_keys (workspace_id, project_key, number);
+
+CREATE TABLE IF NOT EXISTS development_corrections (
+    workspace_id CHAR(36) NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    issue_id CHAR(36) NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+    source VARCHAR(16) NOT NULL CHECK (source IN ('github', 'kanbrix')),
+    
+    repository VARCHAR(64) NOT NULL,
+    kind VARCHAR(16) NOT NULL CHECK (kind IN ('pull_request', 'branch', 'commit')),
+    item VARCHAR(255) NOT NULL,
+    created_by CHAR(36) REFERENCES users(id) ON DELETE SET NULL,
+    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    PRIMARY KEY (issue_id, source, repository, kind, item)
+)
+  ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE INDEX IF NOT EXISTS development_corrections_workspace_idx ON development_corrections (workspace_id);
+
+CREATE INDEX IF NOT EXISTS development_corrections_created_by_idx ON development_corrections (created_by);
+
+CREATE TABLE IF NOT EXISTS github_deliveries (
+    connection_id CHAR(36) NOT NULL REFERENCES github_connections(id) ON DELETE CASCADE,
+    delivery_id VARCHAR(64) NOT NULL,
+    sequence BIGINT GENERATED ALWAYS AS IDENTITY,
+    event VARCHAR(64) NOT NULL,
+    
+    github_repository_id BIGINT,
+    payload JSON,
+    received_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    handled_at DATETIME(6),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    error TEXT,
+    PRIMARY KEY (connection_id, delivery_id)
+)
+  ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE INDEX IF NOT EXISTS github_deliveries_pending_idx
+    ON github_deliveries (sequence);
+
+CREATE INDEX IF NOT EXISTS github_deliveries_handled_idx
+    ON github_deliveries (handled_at);
+
 -- ============================================================================
 -- MariaDB Stored Functions (PostgreSQL compatibility equivalents)
 -- ============================================================================
@@ -1588,5 +1722,6 @@ INSERT IGNORE INTO _sqlx_migrations (version, description, success, checksum, ex
 INSERT IGNORE INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (20261217110000, 'attachment external ids', 1, UNHEX('3e505dc77df0153a10dedc82e9668414ab2cc40aa039bddb11cf180012e95d11d0d1fa779a7721f6280221121ecc739e'), 0);
 INSERT IGNORE INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (20261218110000, 'sprint external ids', 1, UNHEX('6fafce9cccbf7a61c074d3958e13f79f25dac3ed7eba364b6ff7b48d00cf741443c88cca5fe9aab38f208d09d8bc59b7'), 0);
 INSERT IGNORE INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (20261222000000, 'issue key history', 1, UNHEX('2a822911c707e0f54b5f07fe66f199e5e4494560469e847e56ddf1b22c17f169d252b332f2426bb5c7de04b7ff761026'), 0);
+INSERT IGNORE INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (20261229100000, 'github development', 1, UNHEX('d222093caf24a1a276fd68e9548b5088428d07e979bec48a205a5d861c1b89f3325b4847d3060f4f80e57708602e8e43'), 0);
 
 SET foreign_key_checks = 1;

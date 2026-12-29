@@ -5,6 +5,7 @@ pub mod comments;
 pub mod development;
 pub mod federation;
 pub mod git;
+pub mod github;
 pub mod issues;
 pub mod labels;
 pub mod notifications;

@@ -4,6 +4,8 @@ mod attachments_test;
 mod auth_registration_test;
 #[path = "integration/forge_pull_requests_test.rs"]
 mod forge_pull_requests_test;
+#[path = "integration/github_connections_test.rs"]
+mod github_connections_test;
 #[path = "integration/key_history_test.rs"]
 mod key_history_test;
 #[path = "integration/mention_notifications_test.rs"]

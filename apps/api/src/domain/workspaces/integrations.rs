@@ -36,7 +36,7 @@ async fn db_destination_names(pool: &sqlx::PgPool, ws: Uuid) -> Result<Vec<Strin
     .fetch_all(pool)
     .await?)
 }
-pub(super) async fn admin(s: &AppState, ws: Uuid, user: Uuid) -> Result<(), AppError> {
+pub(crate) async fn admin(s: &AppState, ws: Uuid, user: Uuid) -> Result<(), AppError> {
     let role = verify_workspace_membership(&s.pool, ws, user).await?;
     super::configuration::permit(&s.pool, ws, role.to_str(), "manage_integrations").await?;
     if role.can_manage_workspace() {
