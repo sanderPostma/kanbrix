@@ -548,8 +548,8 @@ pub async fn create_issue(
             &mut tx,
             &auth_user,
             project_id,
-            proj.workspace_id,
-            &proj.project_key,
+            workspace_id,
+            &project_key,
             &cfg,
             CreateIssueRequest {
                 title: subtask.title,
