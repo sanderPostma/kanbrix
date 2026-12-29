@@ -32,7 +32,10 @@ export type {
   WebhookDestination,
 } from "./api/workspaces";
 export type { BackupRecord, BackupSettingsResponse } from "./api/systemBackups";
-export type { GitHubConnection, GitHubConnections, GitHubRepository, GitHubWebhook } from "./api/github";
+export type {
+  GitHubConnection, GitHubConnectOptions, GitHubConnections, GitHubHistory, GitHubRepository, GitHubSync, GitHubToken,
+  GitHubWebhook,
+} from "./api/github";
 
 /** Issues per page when a request names no limit; matches DEFAULT_ISSUE_PAGE in the API. */
 const ISSUE_PAGE_SIZE = 500;

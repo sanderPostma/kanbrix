@@ -1,7 +1,7 @@
 import { AiBotSettingsPanel } from "../components/AiBotSettingsPanel";
 import { EmailSettingsPanel } from "../components/EmailSettingsPanel";
 import { ExternalSyncPanel } from "../components/ExternalSyncPanel";
-import { GitHubPanel } from "../components/GitHubPanel";
+import { GitHubPanel } from "../components/github/GitHubPanel";
 import { WebhookAutomationPanel } from "../components/WebhookAutomationPanel";
 import { ProjectSpinner } from "../components/ui/ProjectSpinner";
 import { ConfirmAction } from "../components/ui/ActionDialogs";

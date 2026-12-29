@@ -6,10 +6,12 @@ export interface InputProps extends InputHTMLAttributes<HTMLInputElement> {
   label?: string;
   error?: string;
   helperText?: string;
+  /** What a password field holds, as its show and hide button calls it. */
+  noun?: string;
 }
 
 export const Input = forwardRef<HTMLInputElement, InputProps>(
-  ({ className, label, error, helperText, id, type, ...props }, ref) => {
+  ({ className, label, error, helperText, noun = "password", id, type, ...props }, ref) => {
         const generatedId = useId();
     const inputId = id || generatedId;
     const isPassword = type === "password";
@@ -48,7 +50,7 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(
             {field}
             <button
               type="button"
-              aria-label={passwordVisible ? "Hide password" : "Show password"}
+              aria-label={passwordVisible ? `Hide ${noun}` : `Show ${noun}`}
               aria-controls={inputId}
               disabled={props.disabled}
               onClick={() => setPasswordVisible(visible => !visible)}
