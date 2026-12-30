@@ -87,6 +87,22 @@ pub fn routes() -> Router<AppState> {
             post(connections::renew_secret),
         )
         .route(
+            "/{workspace_id}/integrations/github/{id}/token",
+            put(connections::put_token).delete(connections::delete_token),
+        )
+        .route(
+            "/{workspace_id}/integrations/github/{id}/webhook",
+            axum::routing::delete(connections::delete_webhook),
+        )
+        .route(
+            "/{workspace_id}/integrations/github/{id}/repositories",
+            post(connections::refresh),
+        )
+        .route(
+            "/{workspace_id}/integrations/github/{id}/load",
+            post(connections::load),
+        )
+        .route(
             "/{workspace_id}/integrations/github/{id}/repositories/{repository_id}",
             put(connections::choose_repository),
         )

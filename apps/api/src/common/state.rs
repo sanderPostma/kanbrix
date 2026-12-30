@@ -14,6 +14,8 @@ pub struct AppState {
     pub presence: Arc<super::live::PresenceRegistry>,
     pub pool: PgPool,
     pub config: Arc<AppConfig>,
+    /// The HTTP client for GitHub's API; it follows no redirect.
+    pub github_http: reqwest::Client,
     pub rate_limiter: Arc<super::security::RateLimiter>,
     /// Places for listing the branches of a repository while an issue is read, for the whole
     /// server.
@@ -29,6 +31,8 @@ impl AppState {
             presence: Arc::new(super::live::PresenceRegistry::default()),
             pool,
             config: Arc::new(config),
+            github_http: crate::domain::github::client::http_client()
+                .expect("the HTTP client for GitHub can be built"),
             rate_limiter: Arc::new(super::security::RateLimiter::default()),
             branch_listings: Arc::new(Semaphore::new(BRANCH_LISTINGS)),
             started_at: Instant::now(),

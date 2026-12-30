@@ -177,11 +177,13 @@ pub async fn receive(
         }
     };
 
-    let found: Option<(Uuid, String)> =
+    // A connection without a webhook has no secret and is answered like an unknown one.
+    let found: Option<(Uuid, Option<String>)> =
         sqlx::query_as("SELECT workspace_id, webhook_secret FROM github_connections WHERE id = $1")
             .bind(connection)
             .fetch_optional(&state.pool)
             .await?;
+    let found = found.and_then(|(workspace, secret)| Some((workspace, secret?)));
     let context = secret_context(connection);
     let key = state.config.secrets_key.as_ref();
     let open = |sealed: &str| key.and_then(|key| key.open(sealed, &context).ok());
@@ -220,10 +222,13 @@ pub async fn receive(
         return Err(refused_signature(&state, &ip));
     };
 
-    let arrived = sqlx::query("UPDATE github_connections SET last_event_at = NOW() WHERE id = $1")
-        .bind(connection)
-        .execute(&state.pool)
-        .await?;
+    let arrived = sqlx::query(
+        "UPDATE github_connections SET last_event_at = NOW()
+         WHERE id = $1 AND webhook_secret IS NOT NULL",
+    )
+    .bind(connection)
+    .execute(&state.pool)
+    .await?;
     if arrived.rows_affected() == 0 {
         return Err(invalid_signature());
     }
@@ -336,8 +341,9 @@ fn invalid_signature() -> AppError {
 
 /// Takes over what the message says about its repository and, when the repository is ticked,
 /// stores the message. A repository of another connection of the workspace goes to this one
-/// while it is not ticked, and is left alone when it is. A delivery that is already stored
-/// changes nothing. False when the workspace or the connection no longer exists.
+/// while it is not ticked and the other's token does not read it, and is left alone else. A
+/// delivery that is already stored changes nothing. False when the workspace or the connection
+/// no longer exists.
 async fn store(
     state: &AppState,
     workspace: Uuid,
@@ -371,15 +377,18 @@ async fn store(
     // can bring back an older name until the next message.
     let enabled: Option<bool> = sqlx::query_scalar(
         "INSERT INTO github_repositories AS stored
-             (connection_id, workspace_id, github_id, full_name, private, default_branch, url)
-         VALUES ($1, $2, $3, $4, COALESCE($5, TRUE), COALESCE($6, ''), COALESCE($7, ''))
+             (connection_id, workspace_id, github_id, full_name, private, default_branch, url,
+              last_event_at)
+         VALUES ($1, $2, $3, $4, COALESCE($5, TRUE), COALESCE($6, ''), COALESCE($7, ''), NOW())
          ON CONFLICT (workspace_id, github_id) DO UPDATE SET
+             last_event_at = NOW(),
              connection_id = EXCLUDED.connection_id,
              full_name = EXCLUDED.full_name,
              private = COALESCE($5, stored.private),
              default_branch = COALESCE($6, stored.default_branch),
              url = COALESCE($7, stored.url)
-         WHERE stored.connection_id = EXCLUDED.connection_id OR NOT stored.enabled
+         WHERE stored.connection_id = EXCLUDED.connection_id
+             OR (NOT stored.enabled AND stored.node_id IS NULL)
          RETURNING enabled",
     )
     .bind(connection)

@@ -84,6 +84,7 @@ impl Query {
 }
 
 /// An answer in place of the usual one, to the next request or to the next one that fits.
+#[derive(Clone)]
 pub struct Answer {
     status: u16,
     headers: Vec<(&'static str, String)>,
@@ -94,6 +95,7 @@ pub struct Answer {
     query: Option<Query>,
 }
 
+#[derive(Clone)]
 enum AnswerBody {
     Text(String),
     /// This many bytes, sent in parts without a content length.
@@ -175,6 +177,8 @@ impl Answer {
 
 struct Held {
     repositories: Vec<Repository>,
+    /// Tokens that are accepted besides `TOKEN`.
+    tokens: Vec<String>,
     /// Limit, remaining and reset, as the headers of the usual answers say.
     limits: (i64, i64, i64),
     asked: Vec<Asked>,
@@ -194,6 +198,7 @@ impl FakeGitHub {
         let reset = chrono::Utc::now().timestamp() + 3600;
         let held = Arc::new(Mutex::new(Held {
             repositories: Vec::new(),
+            tokens: Vec::new(),
             limits: (5000, 4999, reset),
             asked: Vec::new(),
             next: VecDeque::new(),
@@ -206,6 +211,11 @@ impl FakeGitHub {
 
     fn held(&self) -> MutexGuard<'_, Held> {
         self.held.lock().unwrap()
+    }
+
+    /// Accepts another token as well.
+    pub fn accept(&self, token: &str) {
+        self.held().tokens.push(token.into());
     }
 
     pub fn add(&self, repository: Repository) {
@@ -270,13 +280,13 @@ async fn answer(State(held): State<Arc<Mutex<Held>>>, request: Request) -> Respo
 }
 
 fn usual(held: &Held, asked: &Asked) -> Response {
-    let bearer = format!("Bearer {TOKEN}");
-    if asked
+    let accepted = asked
         .headers
         .get(header::AUTHORIZATION)
-        .map(|v| v.as_bytes())
-        != Some(bearer.as_bytes())
-    {
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .is_some_and(|token| token == TOKEN || held.tokens.iter().any(|held| held == token));
+    if !accepted {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     match (asked.method.as_str(), asked.path.as_str()) {

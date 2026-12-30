@@ -519,6 +519,15 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     }
 
+    # Connecting GitHub with a token and refreshing its repositories can take minutes.
+    location ~ ^/api/v1/workspaces/[^/]+/integrations/github(/[^/]+/(token|repositories))?$ {
+        proxy_read_timeout 600s;
+        proxy_pass http://kanbrix_api;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+
     location /git/ {
         client_max_body_size 250m;
         proxy_pass http://kanbrix_api;

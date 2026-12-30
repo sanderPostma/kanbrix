@@ -51,6 +51,10 @@ pub enum AppError {
     #[error("Password hashing error")]
     PasswordHashError(String),
 
+    /// Something that Kanbrix asks does not answer now.
+    #[error("Unavailable: {0}")]
+    Unavailable(String),
+
     #[error("Rate limited")]
     /// `retry_after_secs` is `None` when the upstream sent no `Retry-After`; the
     /// response then carries no header so the client picks its own backoff.
@@ -100,6 +104,11 @@ impl IntoResponse for AppError {
             AppError::NotFound(msg) => (StatusCode::NOT_FOUND, "NOT_FOUND", msg.clone()),
             AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, "BAD_REQUEST", msg.clone()),
             AppError::Conflict(msg) => (StatusCode::CONFLICT, "CONFLICT", msg.clone()),
+            AppError::Unavailable(msg) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SERVICE_UNAVAILABLE",
+                msg.clone(),
+            ),
             AppError::ValidationError(msg) => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "VALIDATION_ERROR",
