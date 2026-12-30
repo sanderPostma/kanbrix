@@ -1,6 +1,6 @@
 //! Which branches and pull requests an issue shows, and the corrections people make.
 
-use super::support::*;
+use super::support::{log::Log, *};
 use axum::{
     http::{Method, StatusCode},
     Router,
@@ -24,6 +24,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
+use tracing::Level;
 use uuid::Uuid;
 
 /// A time `days` days before now.
@@ -2578,40 +2579,6 @@ async fn a_removed_item_that_names_the_issue_no_more_has_no_title() {
     world.finish().await;
 }
 
-/// The log of this thread, for as long as the guard lives.
-#[derive(Clone, Default)]
-struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl Log {
-    fn capture(&self) -> tracing::subscriber::DefaultGuard {
-        let log = self.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(move || log.clone())
-            .finish();
-        tracing::subscriber::set_default(subscriber)
-    }
-
-    fn lines_with(&self, text: &str) -> Vec<String> {
-        String::from_utf8_lossy(&self.0.lock().unwrap())
-            .lines()
-            .filter(|line| line.contains(text))
-            .map(String::from)
-            .collect()
-    }
-}
-
-impl std::io::Write for Log {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 #[tokio::test]
 async fn a_repository_on_which_git_fails_is_logged_once() {
     let world = World::new().await;
@@ -2634,7 +2601,7 @@ async fn a_repository_on_which_git_fails_is_logged_once() {
     std::fs::write(world.folder(damaged).join("packed-refs"), "nonsense\n").unwrap();
     let log = Log::default();
 
-    let guard = log.capture();
+    let guard = log.capture(Level::INFO);
     let answer = world.read(issue).await;
     // Read again within the hour: still unread, and not logged again.
     let again = world.read(issue).await;
@@ -2782,7 +2749,7 @@ async fn a_correction_reads_only_the_repository_it_names() {
     world.hang(other);
     let log = Log::default();
 
-    let guard = log.capture();
+    let guard = log.capture(Level::INFO);
     world
         .remove(issue, "github", 100, "pull_request", "1")
         .await;
