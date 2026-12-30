@@ -162,7 +162,7 @@ try {
           file: "GITHUB.md",
           title: "Link GitHub branches and pull requests to Kanbrix issues",
           description:
-            "Connect a GitHub webhook and see the branches and pull requests of every Kanbrix issue.",
+            "Connect GitHub with an access token or a webhook and see the branches and pull requests of every Kanbrix issue.",
           priority: "0.8",
         },
         {
