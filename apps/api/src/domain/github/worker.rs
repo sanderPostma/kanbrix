@@ -307,7 +307,7 @@ async fn try_apply(
 
 /// Tells the open windows about the issues of the keys when the transaction commits. A failure
 /// is logged and costs only that: it happens inside a savepoint, so the message stays applied.
-async fn tell(
+pub(super) async fn tell(
     transaction: &mut Transaction<'_, Postgres>,
     workspace: Uuid,
     keys: &[IssueKey],
@@ -318,7 +318,7 @@ async fn tell(
         Err(error) => {
             savepoint.rollback().await?;
             tracing::warn!(
-                "Telling open windows about a GitHub message failed: {}",
+                "Telling open windows about a change on GitHub failed: {}",
                 describe(&error)
             );
         }
@@ -328,7 +328,7 @@ async fn tell(
 
 /// What is stored and logged about a failure. It names the kind of failure and never holds
 /// text of a message, which a database error could quote.
-fn describe(error: &AppError) -> String {
+pub(super) fn describe(error: &AppError) -> String {
     match error {
         // `apply` words these from the names of fields only.
         AppError::BadRequest(kind) => kind.clone(),

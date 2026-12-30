@@ -97,6 +97,8 @@ pub struct Answer {
 
 #[derive(Clone)]
 enum AnswerBody {
+    /// What the fake answers anyway.
+    Usual,
     Text(String),
     /// This many bytes, sent in parts without a content length.
     Stream(usize),
@@ -113,6 +115,13 @@ impl Answer {
             path: None,
             query: None,
         }
+    }
+
+    /// The answer that the fake gives anyway, for one that is to be late.
+    pub fn usual() -> Self {
+        let mut answer = Self::status(200);
+        answer.body = AnswerBody::Usual;
+        answer
     }
 
     /// Only for a query about this node.
@@ -264,7 +273,9 @@ async fn answer(State(held): State<Arc<Mutex<Held>>>, request: Request) -> Respo
     };
     if let Some(next) = next {
         tokio::time::sleep(next.delay).await;
-        return scripted(next);
+        if !matches!(next.body, AnswerBody::Usual) {
+            return scripted(next);
+        }
     }
     let held = held.lock().unwrap();
     let mut response = usual(&held, &asked);
@@ -299,6 +310,7 @@ fn usual(held: &Held, asked: &Asked) -> Response {
 
 fn scripted(answer: Answer) -> Response {
     let body = match answer.body {
+        AnswerBody::Usual => unreachable!("answered like any other request"),
         AnswerBody::Text(text) => Body::from(text),
         AnswerBody::Stream(bytes) => {
             let part = Bytes::from(vec![b' '; 64 * 1024]);
