@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { developmentApi, type IssueDevelopmentData } from "../../lib/api/development";
 import { ToastProvider } from "../ui/Toast";
 import { DevelopmentSummary } from "./DevelopmentSummary";
-import { branch, development, kanbrixPullId, kanbrixRepository, pull, removed } from "./developmentFixtures";
+import { branch, build, development, kanbrixPullId, kanbrixRepository, pull, removed } from "./developmentFixtures";
 
 vi.mock("../../context/AuthContext", () => ({ useAuth: () => ({ user: { id: "viewer" } }) }));
 vi.mock("../../context/useLiveDevelopment", () => ({ useLiveDevelopment: vi.fn() }));
@@ -45,11 +45,33 @@ const mixed = () => development({
   ],
 });
 
+describe("repository names", () => {
+  const long = "example-organization/identity-development-kit";
+
+  it.each(["Overview", "Branches 1", "Pull requests 1", "Builds 1"])("are never cut off: %s", async tab => {
+    const { dialog } = await openWindow(development({
+      branches: [branch({ repository: long })], pull_requests: [pull({ repository: long })], builds: [build({ repository: long })],
+    }));
+    fireEvent.click(dialog.getByRole("tab", { name: tab }));
+    const cell = within(rows(dialog)[0]).getAllByRole("cell")[0];
+    expect(cell).toHaveTextContent(long);
+    expect(cell.querySelector(".truncate")).toBeNull();
+    // As one block, the name goes below the owner instead of breaking at a hyphen.
+    expect(within(cell).getByText("identity-development-kit")).toHaveClass("inline-block");
+  });
+
+  it("have no owner in Kanbrix's own repositories", async () => {
+    const { dialog } = await openWindow(development({ pull_requests: [pull({ ...kanbrixRepository, repository: "tools/web" })] }));
+    const cell = within(rows(dialog)[0]).getAllByRole("cell")[0];
+    expect(within(cell).getByText("tools/web")).toBeInTheDocument();
+  });
+});
+
 describe("overview", () => {
   it("lists open first, then branches without a pull request, merged and closed", async () => {
     const { dialog } = await openWindow(mixed());
-    expect(dialog.getAllByRole("columnheader").map(header => header.textContent).slice(0, 4))
-      .toEqual(["Repository", "Pull request", "Review", "Updated"]);
+    expect(dialog.getAllByRole("columnheader").map(header => header.textContent).slice(0, 5))
+      .toEqual(["Repository", "Pull request", "Review", "Builds", "Updated"]);
     const texts = rows(dialog).map(row => row.textContent);
     expect(texts).toHaveLength(5);
     ["Newer draft", "Older open", "branch feature/KEY-12-text, no pull request yet", "Merged one", "Closed one"]
@@ -245,11 +267,14 @@ describe("tabs", () => {
     expect(branches).toHaveFocus();
     expect(branches).toHaveAttribute("aria-selected", "true");
     expect(dialog.getByRole("tabpanel", { name: "Branches 2" })).toBeInTheDocument();
+    const builds = dialog.getByRole("tab", { name: "Builds 0" });
     fireEvent.keyDown(branches, { key: "End" });
-    expect(pulls).toHaveFocus();
-    fireEvent.keyDown(pulls, { key: "ArrowRight" });
+    expect(builds).toHaveFocus();
+    fireEvent.keyDown(builds, { key: "ArrowRight" });
     expect(overview).toHaveFocus();
     fireEvent.keyDown(overview, { key: "ArrowLeft" });
+    expect(builds).toHaveFocus();
+    fireEvent.keyDown(builds, { key: "ArrowLeft" });
     expect(pulls).toHaveFocus();
     fireEvent.keyDown(pulls, { key: "Home" });
     expect(overview).toHaveFocus();
@@ -468,5 +493,339 @@ describe("corrections", () => {
     const { dialog } = await openWindow({ ...two(), branches: [branch()], removed: [removed()] }, { canEditIssues: false });
     fireEvent.click(dialog.getByRole("button", { name: "Removed (1)" }));
     expect(dialog.queryByRole("button", { name: /Not this issue|Show again/ })).not.toBeInTheDocument();
+  });
+});
+
+/** Opens the Builds tab; its name carries the number of builds that were not skipped. */
+async function openBuilds(data: IssueDevelopmentData) {
+  // The panel only offers the window when something names the issue.
+  const window = await openWindow({ ...data, mentioned: [pull({ place: "description" })] });
+  fireEvent.click(window.dialog.getByRole("tab", { name: /^Builds/ }));
+  return window;
+}
+
+const many = (count: number, overrides: Parameters<typeof build>[0] = {}) =>
+  Array.from({ length: count }, (_, index) => build({ id: String(index + 1), number: index + 1, ...overrides }));
+
+describe("builds tab", () => {
+  it("comes after Pull requests and lists result, duration and time", async () => {
+    const finished = new Date(Date.now() - 3 * 3_600_000).toISOString();
+    const started = new Date(Date.parse(finished) - 200_000).toISOString();
+    const { dialog } = await openBuilds(development({ builds: [build({ started_at: started, finished_at: finished })] }));
+    expect(dialog.getAllByRole("tab").map(tab => tab.textContent))
+      .toEqual(["Overview", "Branches 0", "Pull requests 0", "Builds 1"]);
+    expect(dialog.getAllByRole("columnheader").map(header => header.textContent))
+      .toEqual(["Repository", "Build", "Result", "Duration", "Updated"]);
+    const [row] = rows(dialog);
+    expect(row).toHaveTextContent("example/web");
+    expect(row).toHaveTextContent("#42, pull request #217");
+    expect(row).not.toHaveTextContent("after merge");
+    expect(row).toHaveTextContent("Passed");
+    expect(row).toHaveTextContent("3 min 20 s");
+    expect(row).toHaveTextContent("Updated about 3 hours ago");
+    expect(dialog.queryByRole("button", { name: /Not this issue/ })).not.toBeInTheDocument();
+    const link = dialog.getByRole("link", { name: "CI" });
+    expect(link).toHaveAttribute("href", "https://github.com/example/web/actions/runs/900");
+    expect(link).toHaveAttribute("target", "_blank");
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
+    expect(link).toHaveAttribute("title", "CI");
+    expect(link).toHaveClass("truncate");
+  });
+
+  it("names the branch of a build without a pull request and says when it ran after the merge", async () => {
+    const { dialog } = await openBuilds(development({
+      builds: [build({ pull_request: null }), build({ id: "901", workflow: "Deploy", after_merge: true })],
+    }));
+    expect(rows(dialog)[0]).toHaveTextContent("#42, branch feature/KEY-12-login");
+    expect(dialog.getByTitle("branch feature/KEY-12-login")).toHaveClass("truncate");
+    expect(rows(dialog)[1]).toHaveTextContent("#42, pull request #217, after merge");
+  });
+
+  it.each([
+    ["failure", "Failed"], ["running", "Running"], ["queued", "Queued"], ["success", "Passed"],
+    ["cancelled", "Cancelled"], ["neutral", "Neutral"], ["action_required", "Needs approval"],
+  ] as const)("says the result %s in words", async (state, word) => {
+    const { dialog } = await openBuilds(development({ builds: [build({ state })] }));
+    expect(within(rows(dialog)[0]).getByText(word)).toHaveClass("rounded-full");
+  });
+
+  it("keeps the Result column wide enough for Needs approval", async () => {
+    const { dialog } = await openBuilds(development({ builds: [build({ state: "action_required" })] }));
+    expect(dialog.getByRole("columnheader", { name: "Result" })).toHaveClass("lg:w-36");
+    expect(dialog.getByText("Needs approval")).toHaveClass("whitespace-nowrap");
+  });
+
+  it("puts failed and running builds first, else keeps newest first", async () => {
+    const { dialog } = await openBuilds(development({
+      builds: [
+        build({ id: "1", workflow: "a", state: "success" }),
+        build({ id: "2", workflow: "b", state: "running" }),
+        build({ id: "3", workflow: "c", state: "queued" }),
+        build({ id: "4", workflow: "d", state: "failure" }),
+      ],
+    }));
+    expect(rows(dialog).map(row => within(row).getByRole("link").textContent)).toEqual(["b", "d", "a", "c"]);
+  });
+
+  it.each([
+    ["45 s", "2026-12-01T10:00:00Z", "2026-12-01T10:00:45Z"],
+    ["0 s", "2026-12-01T10:00:00Z", "2026-12-01T10:00:00Z"],
+    ["3 min 20 s", "2026-12-01T10:00:00Z", "2026-12-01T10:03:20Z"],
+    ["2 min", "2026-12-01T10:00:00Z", "2026-12-01T10:02:00Z"],
+    ["1 h 5 min", "2026-12-01T10:00:00Z", "2026-12-01T11:05:30Z"],
+    ["2 h", "2026-12-01T10:00:00Z", "2026-12-01T12:00:00Z"],
+    ["-", null, "2026-12-01T10:00:00Z"],
+    ["-", "2026-12-01T10:00:00Z", null],
+    ["-", "2026-12-01T10:00:01Z", "2026-12-01T10:00:00Z"],
+  ])("shows the duration %s", async (text, started_at, finished_at) => {
+    const { dialog } = await openBuilds(development({ builds: [build({ started_at, finished_at })] }));
+    expect(within(rows(dialog)[0]).getAllByRole("cell")[3].textContent).toBe(`Duration ${text}`);
+  });
+
+  it("says when a running build started", async () => {
+    const started_at = new Date(Date.now() - 3 * 60_000).toISOString();
+    const { dialog } = await openBuilds(development({
+      builds: [build({ state: "running", started_at, finished_at: null })],
+    }));
+    const cells = within(rows(dialog)[0]).getAllByRole("cell");
+    expect(cells[3].textContent).toBe("Duration started 3 minutes ago");
+    expect(cells[4].textContent).toBe("Updated 3 minutes ago");
+  });
+
+  it("shows no time for a build that waits", async () => {
+    const { dialog } = await openBuilds(development({
+      builds: [build({ state: "queued", started_at: null, finished_at: null })],
+    }));
+    const cells = within(rows(dialog)[0]).getAllByRole("cell");
+    expect(cells[3].textContent).toBe("Duration -");
+    expect(cells[4].textContent).toBe("Updated -");
+  });
+
+  it.each([
+    "javascript:alert(1)", "http://github.com/example/web/actions/runs/1", "https://github.com.example.test/x", null,
+  ])("keeps a build with the address %s as text", async url => {
+    const { dialog } = await openBuilds(development({ builds: [build({ url })] }));
+    expect(dialog.getByText("CI")).toBeInTheDocument();
+    expect(dialog.queryByRole("link")).not.toBeInTheDocument();
+  });
+
+  it("shows a Kanbrix build as text", async () => {
+    const { dialog } = await openBuilds(development({
+      builds: [build({ ...kanbrixRepository, url: null, pull_request: null })],
+    }));
+    expect(dialog.getByText("CI")).toHaveAttribute("title", "CI");
+    expect(dialog.queryByRole("link")).not.toBeInTheDocument();
+    expect(dialog.queryByText(/Last heard/)).not.toBeInTheDocument();
+  });
+
+  it("puts skipped builds in a closed list below and does not count them", async () => {
+    const { dialog } = await openBuilds(development({
+      builds: [...many(67, { state: "skipped" }), build({ id: "f", workflow: "Tests", state: "failure" })],
+    }));
+    expect(dialog.getByRole("tab", { name: "Builds 1" })).toBeInTheDocument();
+    expect(rows(dialog)).toHaveLength(1);
+    expect(rows(dialog)[0]).toHaveTextContent("Failed");
+    const toggle = dialog.getByRole("button", { name: "Skipped (67)" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(dialog.queryByText("Skipped", { exact: true })).not.toBeInTheDocument();
+    fireEvent.click(toggle);
+    expect(dialog.getAllByText("Skipped", { exact: true })).toHaveLength(67);
+  });
+
+  it("shows only the closed list when every build was skipped", async () => {
+    const { dialog } = await openBuilds(development({ builds: [build({ state: "skipped" })] }));
+    expect(dialog.getByRole("tab", { name: "Builds 0" })).toBeInTheDocument();
+    expect(dialog.queryByRole("table")).not.toBeInTheDocument();
+    expect(dialog.queryByText("No builds for this issue.")).not.toBeInTheDocument();
+    expect(dialog.getByRole("button", { name: "Skipped (1)" })).toBeInTheDocument();
+  });
+
+  it.each([
+    ["permission", "Builds of example/web need read access to Actions."],
+    ["loading", "Builds of example/web are still loading."],
+    ["failed", "Builds of example/web could not be read."],
+    ["not_asked", "Tick 'Workflow runs' in the webhook of example/web to see its builds."],
+  ] as const)("says why builds are missing: %s", async (reason, text) => {
+    const { dialog } = await openBuilds(development({ builds_missing: [{ repository: "example/web", reason }] }));
+    expect(dialog.getByText(text, { exact: true })).toBeInTheDocument();
+    expect(dialog.getByText("No builds for this issue.")).toBeInTheDocument();
+  });
+
+  it("filters by repository with more than five, the skipped ones too", async () => {
+    const { dialog } = await openBuilds(development({
+      builds: Array.from({ length: 6 }, (_, index) => build({
+        id: String(index), repository: `example/r${index}`, repository_ref: String(index),
+        state: index === 5 ? "skipped" : "success",
+      })),
+    }));
+    fireEvent.change(dialog.getByRole("combobox", { name: "Repository" }), { target: { value: "github:2" } });
+    expect(rows(dialog)).toHaveLength(1);
+    expect(rows(dialog)[0]).toHaveTextContent("example/r2");
+    expect(dialog.queryByRole("button", { name: /^Skipped/ })).not.toBeInTheDocument();
+  });
+
+  it("stays usable when a live refresh takes the builds away", async () => {
+    const { dialog, client, serve } = await openBuilds(development({
+      builds: [build(), build({ id: "2", state: "skipped" })],
+    }));
+    fireEvent.click(dialog.getByRole("button", { name: "Skipped (1)" }));
+    serve(development());
+    await act(() => client.invalidateQueries({ queryKey: ["issue-development", "issue-1"] }));
+    await waitFor(() => expect(dialog.getByText("No builds for this issue.")).toBeInTheDocument());
+    expect(dialog.getByRole("tab", { name: "Builds 0" })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("is reached with the arrow keys", async () => {
+    const { dialog } = await openWindow(development({ mentioned: [pull({ place: "description" })] }));
+    fireEvent.keyDown(dialog.getByRole("tab", { name: "Overview" }), { key: "End" });
+    const tab = dialog.getByRole("tab", { name: "Builds 0" });
+    expect(tab).toHaveFocus();
+    expect(dialog.getByRole("tabpanel", { name: "Builds 0" })).toHaveTextContent("No builds for this issue.");
+  });
+});
+
+describe("what started a build", () => {
+  const texts = async (builds: ReturnType<typeof build>[]) => {
+    const { dialog } = await openBuilds(development({ builds }));
+    return rows(dialog).map(row => within(row).getAllByRole("cell")[1].textContent);
+  };
+
+  it.each([
+    ["push", "on push"],
+    ["pull_request", "on pull request"],
+    ["pull_request_target", "on pull request"],
+    ["workflow_dispatch", "by hand"],
+    ["schedule", "on a schedule"],
+    ["repository_dispatch", "repository dispatch"],
+  ])("is said for two builds that look alike: %s", async (event, words) => {
+    expect(await texts([build({ event }), build({ id: "2", event: "merge_group" })]))
+      .toEqual([`CI#42, pull request #217, ${words}`, "CI#42, pull request #217, merge group"]);
+  });
+
+  it("is said for builds of one branch without a pull request", async () => {
+    const alike = { pull_request: null, event: "push" };
+    expect(await texts([build(alike), build({ ...alike, id: "2", event: "schedule" })])).toEqual([
+      "CI#42, branch feature/KEY-12-login, on push", "CI#42, branch feature/KEY-12-login, on a schedule",
+    ]);
+  });
+
+  it("is not said for builds that differ anyway", async () => {
+    const said = await texts([
+      build(), build({ id: "2", workflow: "Lint" }), build({ id: "3", pull_request: 5 }),
+      build({ id: "4", after_merge: true }), build({ id: "5", repository_ref: "7" }),
+      build({ id: "6", pull_request: null }), build({ id: "7", pull_request: null, branch: "other" }),
+    ]);
+    for (const text of said) expect(text).not.toMatch(/on pull request/);
+  });
+});
+
+describe("builds in the overview", () => {
+  it.each([
+    ["failure", "Failed"], ["running", "Running"], ["success", "Passed"],
+  ] as const)("shows %s and opens the Builds tab", async (build_state, word) => {
+    const { dialog } = await openWindow(development({ pull_requests: [pull({ build_state })], builds: [build()] }));
+    const button = dialog.getByRole("button", { name: `${word}: builds of pull request #217 in example/web` });
+    expect(button).toHaveTextContent(word);
+    fireEvent.click(button);
+    const tab = dialog.getByRole("tab", { name: "Builds 1" });
+    expect(tab).toHaveAttribute("aria-selected", "true");
+    expect(tab).toHaveFocus();
+  });
+
+  it("shows the state of a branch, and a dash without one", async () => {
+    const { dialog } = await openWindow(development({
+      pull_requests: [pull({ build_state: null })], branches: [branch({ build_state: "failure" })],
+    }));
+    expect(within(rows(dialog)[0]).getAllByRole("cell")[3].textContent).toBe("Builds -");
+    expect(within(rows(dialog)[1]).getByRole("button", {
+      name: "Failed: builds of branch feature/KEY-12-text in example/web",
+    })).toBeInTheDocument();
+  });
+
+  it("puts open pull requests with a failed build first", async () => {
+    const { dialog } = await openWindow(development({
+      pull_requests: [
+        pull({ number: 1, title: "Newest", updated_at: "2026-12-09T00:00:00Z" }),
+        pull({ number: 2, title: "Failing", state: "draft", build_state: "failure" }),
+        pull({ number: 3, title: "Merged failing", state: "merged", build_state: "failure" }),
+      ],
+    }));
+    ["Failing", "Newest", "Merged failing"]
+      .forEach((title, index) => { expect(rows(dialog)[index]).toHaveTextContent(title); });
+  });
+
+  const failed = (overrides: Parameters<typeof build>[0] = {}) => build({ state: "failure", ...overrides });
+  const branchBuild = (overrides: Parameters<typeof build>[0] = {}) =>
+    failed({ pull_request: null, branch: "feature/KEY-12-text", ...overrides });
+  const failing = (overrides: Parameters<typeof pull>[0] = {}) => pull({ build_state: "failure", ...overrides });
+
+  it.each([
+    ["two failed workflows of a pull request", "Not finished: the pull request is open, 2 builds failed",
+      development({ pull_requests: [failing()], builds: [failed(), failed({ id: "2", workflow: "Lint" })] })],
+    ["those of a draft and of a branch without a pull request",
+      "Not finished: the pull request is open, 1 branch has no pull request, 3 builds failed",
+      development({
+        pull_requests: [failing({ state: "draft" })], branches: [branch({ build_state: "failure" })],
+        builds: [failed(), branchBuild({ id: "2" }), branchBuild({ id: "3", workflow: "Lint" })],
+      })],
+    ["no build after the merge", "Not finished: the pull request is open, 2 builds failed",
+      development({
+        pull_requests: [failing()],
+        builds: [failed(), failed({ id: "2" }), failed({ id: "3", after_merge: true })],
+      })],
+    ["none of a merged or closed pull request", "Not finished: 1 of 2 pull requests is open, 2 builds failed",
+      development({
+        pull_requests: [failing(), failing({ number: 2, state: "merged" }), failing({ number: 3, state: "closed" })],
+        builds: [
+          failed(), failed({ id: "2" }), failed({ id: "3", pull_request: 2 }), failed({ id: "4", pull_request: 3 }),
+        ],
+      })],
+    ["none of the same number or branch name elsewhere",
+      "Not finished: the pull request is open, 1 branch has no pull request, 4 builds failed",
+      development({
+        pull_requests: [failing()], branches: [branch({ build_state: "failure" })],
+        builds: [
+          failed(), failed({ id: "2" }), failed({ id: "3", repository_ref: "7" }), branchBuild({ id: "4" }),
+          branchBuild({ id: "5" }), branchBuild({ id: "6", repository_ref: "7" }),
+        ],
+      })],
+    ["none that passed", "Not finished: the pull request is open, 2 builds failed",
+      development({ pull_requests: [failing()], builds: [failed(), failed({ id: "2" }), build({ id: "3" })] })],
+    ["none under an item that passed", "Not finished: the pull request is open",
+      development({ pull_requests: [pull({ build_state: "success" })], builds: [failed()] })],
+    ["one for a failed item without a listed build", "Not finished: 2 of 2 pull requests are open, 3 builds failed",
+      development({
+        pull_requests: [failing(), failing({ number: 2, source_branch: "feature/KEY-12-other" })],
+        builds: [failed(), failed({ id: "2" })],
+      })],
+    ["one build once for two pull requests of its branch", "Not finished: 2 of 2 pull requests are open, 1 build failed",
+      development({ pull_requests: [failing(), failing({ number: 2 })], builds: [failed()] })],
+    ["one for a failed item whose branch name fails only elsewhere",
+      "Not finished: 2 of 2 pull requests are open, 2 builds failed",
+      development({
+        pull_requests: [failing(), failing({ number: 2, repository_ref: "7" })], builds: [failed()],
+      })],
+    ["nothing where all is merged or closed", "The pull request is merged",
+      development({
+        pull_requests: [failing({ state: "merged" }), failing({ number: 2, state: "closed" })],
+        builds: [failed(), failed({ id: "2", pull_request: 2 })],
+      })],
+  ])("counts failed builds: %s", async (_name, sentence, data) => {
+    const { dialog } = await openWindow(data);
+    expect(dialog.getByText(sentence, { exact: true })).toBeInTheDocument();
+  });
+
+  it("keeps the Builds columns wide enough for their badges from the md breakpoint", async () => {
+    const { dialog } = await openWindow(development({ pull_requests: [pull()] }));
+    expect(dialog.getByRole("columnheader", { name: "Builds" })).toHaveClass("lg:w-24");
+  });
+
+  it("works with an answer without anything about builds", async () => {
+    const { dialog } = await openWindow({
+      last_heard_at: null, branches: [branch()], pull_requests: [pull()], mentioned: [], removed: [], unread: [],
+    });
+    expect(rows(dialog).map(row => within(row).getAllByRole("cell")[3].textContent)).toEqual(["Builds -", "Builds -"]);
+    fireEvent.click(dialog.getByRole("tab", { name: "Builds 0" }));
+    expect(dialog.getByText("No builds for this issue.")).toBeInTheDocument();
   });
 });

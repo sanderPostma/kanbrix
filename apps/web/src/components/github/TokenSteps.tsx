@@ -5,9 +5,10 @@ import { SelectBox } from "../ui/SelectBox";
 
 const NEW_TOKEN = `https://github.com/settings/personal-access-tokens/new?${new URLSearchParams({
   name: "Kanbrix",
-  description: "Kanbrix reads branches and pull requests",
+  description: "Kanbrix reads branches, pull requests and builds",
   contents: "read",
   pull_requests: "read",
+  actions: "read",
 })}`;
 
 /** How to make an access token, and the field to paste it into. */
@@ -24,7 +25,7 @@ export function TokenSteps({ token, onChange, error, field }: {
       <ol aria-label="Steps for an access token" className="list-decimal space-y-1 ps-5 text-sm">
         <li>
           <a href={NEW_TOKEN} target="_blank" rel="noreferrer" className="underline">Make a token on GitHub</a>. It needs
-          Contents and Pull requests, both Read-only: Kanbrix only reads.
+          Contents, Pull requests and Actions, all Read-only: Kanbrix only reads.
         </li>
         <li>
           Choose the resource owner and the repositories. An organization may have to approve the token before it can

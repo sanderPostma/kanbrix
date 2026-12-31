@@ -143,7 +143,7 @@ export function RepositoryList({ workspaceId, connection, busy, change, reload }
       {unticking && (
         <ConfirmAction
           title={`Untick ${unticking.full_name}?`}
-          description={`Kanbrix removes the branches and pull requests of ${unticking.full_name} that it has stored.`}
+          description={`Kanbrix removes the branches, pull requests and builds of ${unticking.full_name} that it has stored.`}
           action="Remove"
           onCancel={answer}
           onConfirm={() => {
@@ -197,7 +197,7 @@ export function RepositoryList({ workspaceId, connection, busy, change, reload }
       ) : (
         <fieldset className="min-w-0">
           <legend className="mb-1.5 text-xs text-muted-foreground">
-            Tick the repositories whose branches and pull requests Kanbrix should show.
+            Tick the repositories whose branches, pull requests and builds Kanbrix should show.
           </legend>
           <ul
             ref={repositoryList}

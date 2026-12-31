@@ -40,7 +40,7 @@ describe("loading", () => {
     serve([]);
     renderPanel();
     expect(screen.getByRole("heading", { name: "GitHub" })).toBeInTheDocument();
-    expect(screen.getByText("Shows the branches and pull requests of an issue.")).toBeInTheDocument();
+    expect(screen.getByText("Shows the branches, pull requests and builds of an issue.")).toBeInTheDocument();
   });
 
   it("offers Retry when the connections cannot be loaded", async () => {
@@ -111,7 +111,7 @@ describe("connecting", () => {
     const events = within(within(steps).getByRole("list", { name: "Events" })).getAllByRole("listitem");
     expect(events.map(event => event.textContent)).toEqual([
       "Pull requests", "Pull request reviews", "Pushes", "Branch or tag creation",
-      "Branch or tag deletion", "Repositories",
+      "Branch or tag deletion", "Repositories", "Workflow runs",
     ]);
     expect(within(steps).getByRole("heading", { name: "Add the webhook on GitHub" })).toHaveFocus();
   });
@@ -408,12 +408,12 @@ describe("a connection", () => {
     expect(boxes[1]).toHaveAccessibleName("example/web");
     expect(boxes[1]).not.toBeChecked();
     const sentence = screen.getByText(
-      "Everyone who can read an issue sees the names of its branches and pull requests, also of private repositories.",
+      "Everyone who can read an issue sees the names of its branches and pull requests and the titles of its builds, also of private repositories.",
     );
     expect(sentence.compareDocumentPosition(boxes[0]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(shown).not.toHaveTextContent("Repositories appear here");
     const group = within(shown).getByRole("group", {
-      name: "Tick the repositories whose branches and pull requests Kanbrix should show.",
+      name: "Tick the repositories whose branches, pull requests and builds Kanbrix should show.",
     });
     expect(within(group).getAllByRole("checkbox")).toHaveLength(2);
   });
@@ -490,7 +490,7 @@ describe("choosing repositories", () => {
     renderPanel();
     fireEvent.click(await box());
     expect(dialog()).toHaveTextContent(
-      "Kanbrix removes the branches and pull requests of example/web that it has stored.",
+      "Kanbrix removes the branches, pull requests and builds of example/web that it has stored.",
     );
     expect(choose).not.toHaveBeenCalled();
     press("Cancel", within(dialog()));

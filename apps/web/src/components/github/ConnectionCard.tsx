@@ -412,7 +412,7 @@ function LoadHistory({ name, months, onCancel, onConfirm }: {
     <Modal
       isOpen
       title={`Load history of ${name} again?`}
-      description="Kanbrix reads the pull requests of all ticked repositories again. Nothing that is stored is lost, and no issue moves."
+      description="Kanbrix reads the pull requests and builds of all ticked repositories again. Nothing that is stored is lost, and no issue moves."
       onClose={onCancel}
       maxWidth="sm"
     >

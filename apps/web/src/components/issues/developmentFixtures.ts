@@ -1,5 +1,6 @@
 import type {
   DevelopmentBranch,
+  DevelopmentBuild,
   DevelopmentPullRequest,
   IssueDevelopmentData,
   RemovedDevelopment,
@@ -47,6 +48,26 @@ export function branch(overrides: Partial<DevelopmentBranch> = {}): DevelopmentB
     place: "branch",
     last_commit: { title: "Add text", at: "2026-12-02T10:00:00Z", author: "Jane Doe" },
     pull_request: null,
+    ...overrides,
+  };
+}
+
+export function build(overrides: Partial<DevelopmentBuild> = {}): DevelopmentBuild {
+  return {
+    ...githubRepository,
+    id: "900",
+    workflow: "CI",
+    title: "Start node form",
+    number: 42,
+    event: "pull_request",
+    branch: "feature/KEY-12-login",
+    commit: "0123456789abcdef0123456789abcdef01234567",
+    state: "success",
+    after_merge: false,
+    pull_request: 217,
+    started_at: "2026-12-01T10:00:00Z",
+    finished_at: "2026-12-01T10:03:20Z",
+    url: "https://github.com/example/web/actions/runs/900",
     ...overrides,
   };
 }

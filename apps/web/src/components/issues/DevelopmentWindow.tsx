@@ -1,11 +1,10 @@
-import { ChevronRight } from "lucide-react";
-import { type KeyboardEvent, type MouseEvent, type ReactNode, useId, useLayoutEffect, useRef, useState } from "react";
+import { type KeyboardEvent, type MouseEvent, useId, useLayoutEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import type {
   DevelopmentBranch,
   DevelopmentPlace,
   DevelopmentPullRequest,
-  DevelopmentSource,
+  DevelopmentBuild,
   IssueDevelopmentData,
   PullRequestState,
   ReviewVerdict,
@@ -14,8 +13,24 @@ import { cn, formatRelativeTime } from "../../lib/utils";
 import { Avatar } from "../ui/Avatar";
 import { Button } from "../ui/Button";
 import { Modal } from "../ui/Modal";
-import { SelectBox } from "../ui/SelectBox";
+import { DevelopmentBuilds } from "./DevelopmentBuilds";
 import { correctionLabel, useDevelopmentCorrections } from "./developmentCorrections";
+import {
+  cell,
+  Disclosure,
+  Filtered,
+  isGitHubAddress,
+  itemLabel,
+  linkStyle,
+  type OverviewRow,
+  RepositoryCell,
+  Row,
+  repositoryKey,
+  results,
+  type Shared,
+  sourceNames,
+  Table,
+} from "./developmentTable";
 
 const reasons: Record<DevelopmentPlace, string> = {
   branch: "Found in the branch name",
@@ -36,8 +51,6 @@ const stateStyles: Record<PullRequestState, string> = {
   merged: "bg-purple-500/15 text-purple-700 dark:text-purple-300",
   closed: "bg-rose-500/15 text-rose-700 dark:text-rose-300",
 };
-const sourceNames: Record<DevelopmentSource, string> = { github: "GitHub", kanbrix: "Kanbrix" };
-
 const isOpenPull = (pull: DevelopmentPullRequest) => pull.state === "open" || pull.state === "draft";
 
 const counted = (number: number, one: string, many: string) => `${number} ${number === 1 ? one : many}`;
@@ -50,10 +63,32 @@ export function UnreadBranches({ names = [] }: { names?: string[] }) {
   return <p className="text-xs text-muted-foreground">Could not read the branches of {shown}{rest}.</p>;
 }
 
-function summarize({ branches, pull_requests: pulls, unread = [] }: IssueDevelopmentData) {
+/**
+ * How many builds failed of the open pull requests and the branches without one. Only an item that says Failed
+ * counts, and one without a listed failed build as one, so that the sentence and the rows agree; but not when a
+ * counted build is of its branch, which is then listed with another item.
+ */
+function failedBuilds(items: OverviewRow[], builds: DevelopmentBuild[]) {
+  const failing = items.filter(item => item.build_state === "failure").map(item => ({
+    item,
+    listed: builds.filter(build => build.state === "failure" && !build.after_merge
+      && repositoryKey(build) === repositoryKey(item)
+      && ("number" in item ? build.pull_request === item.number
+        : build.pull_request === null && build.branch === item.name)),
+  }));
+  const counted = failing.flatMap(({ listed }) => listed);
+  const unlisted = failing.filter(({ item, listed }) => !listed.length && !counted.some(build =>
+    repositoryKey(build) === repositoryKey(item)
+    && build.branch === ("number" in item ? item.source_branch : item.name)));
+  return counted.length + unlisted.length;
+}
+
+function summarize({ branches, pull_requests: pulls, unread = [], builds = [] }: IssueDevelopmentData) {
   const open = pulls.filter(isOpenPull).length;
   const merged = pulls.filter(pull => pull.state === "merged").length;
   const waiting = branches.filter(branch => branch.pull_request === null).length;
+  const failed = failedBuilds(
+    [...pulls.filter(isOpenPull), ...branches.filter(branch => branch.pull_request === null)], builds);
   if (open || waiting) {
     const total = open + merged;
     const parts: string[] = [];
@@ -64,6 +99,7 @@ function summarize({ branches, pull_requests: pulls, unread = [] }: IssueDevelop
     if (waiting) {
       parts.push(waiting === 1 ? "1 branch has no pull request" : `${waiting} branches have no pull request`);
     }
+    if (failed) parts.push(counted(failed, "build failed", "builds failed"));
     return `Not finished: ${parts.join(", ")}`;
   }
   // With branches missing, nothing says that the work is done.
@@ -74,29 +110,16 @@ function summarize({ branches, pull_requests: pulls, unread = [] }: IssueDevelop
   return pulls.length || branches.length ? "No open pull requests" : "No branches or pull requests";
 }
 
-type OverviewRow = DevelopmentPullRequest | DevelopmentBranch;
-
 function overviewRows({ branches, pull_requests: pulls }: IssueDevelopmentData): OverviewRow[] {
   const rank = (row: OverviewRow) => {
     if (!("state" in row)) return 1;
-    return isOpenPull(row) ? 0 : row.state === "merged" ? 2 : 3;
+    if (isOpenPull(row)) return row.build_state === "failure" ? -1 : 0;
+    return row.state === "merged" ? 2 : 3;
   };
   const time = (row: OverviewRow) =>
     Date.parse(("state" in row ? row.updated_at : row.last_commit?.at) ?? "") || 0;
   return [...pulls, ...branches.filter(branch => branch.pull_request === null)]
     .sort((a, b) => rank(a) - rank(b) || time(b) - time(a));
-}
-
-const repositoryKey = (item: { source: DevelopmentSource; repository_ref: string }) =>
-  `${item.source}:${item.repository_ref}`;
-
-/** What every table needs to know about the window it is in. */
-interface Shared {
-  showSource: boolean;
-  canEdit: boolean;
-  newTab?: boolean;
-  onLeave?: () => void;
-  remove: (item: OverviewRow, button: HTMLElement) => void;
 }
 
 function ItemLink({ item, pullId, text, shared: { newTab, onLeave } }: {
@@ -105,10 +128,8 @@ function ItemLink({ item, pullId, text, shared: { newTab, onLeave } }: {
   text: string;
   shared: Shared;
 }) {
-  const className = "block min-w-0 truncate";
-  const linkClassName = cn(className, "text-primary hover:underline");
-  if (item.source === "github" && item.url?.startsWith("https://github.com/")) {
-    return <a className={linkClassName} title={text} href={item.url} target="_blank" rel="noopener noreferrer">{text}</a>;
+  if (item.source === "github" && isGitHubAddress(item.url)) {
+    return <a className={linkStyle} title={text} href={item.url} target="_blank" rel="noopener noreferrer">{text}</a>;
   }
   if (item.source === "kanbrix" && item.project_id) {
     const search = new URLSearchParams({ project: item.project_id, repository: item.repository_ref });
@@ -118,68 +139,47 @@ function ItemLink({ item, pullId, text, shared: { newTab, onLeave } }: {
       if (!event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) onLeave?.();
     };
     return (
-      <Link className={linkClassName} title={text} to={`/code?${search}`}
+      <Link className={linkStyle} title={text} to={`/code?${search}`}
         {...(newTab ? { target: "_blank", rel: "noopener noreferrer" } : { onClick: leave })}>
         {text}
       </Link>
     );
   }
-  return <span className={className} title={text}>{text}</span>;
-}
-
-const cell = "min-w-0 break-words px-2 py-1 align-top max-md:block md:py-2";
-
-function Table({ columns, actions, children }: { columns: [string, string][]; actions: boolean; children: ReactNode }) {
-  return (
-    <table className="w-full table-fixed text-left text-sm max-md:block">
-      <thead className="text-xs text-muted-foreground max-md:sr-only">
-        <tr>
-          {columns.map(([label, width]) => <th key={label} scope="col" className={cn("px-2 py-1 font-medium", width)}>{label}</th>)}
-          {actions && <th scope="col" className="w-32 px-2 py-1"><span className="sr-only">Actions</span></th>}
-        </tr>
-      </thead>
-      <tbody className="max-md:block">{children}</tbody>
-    </table>
-  );
-}
-
-function Row({ item, children, shared }: { item: OverviewRow; children: ReactNode; shared: Shared }) {
-  const label = "number" in item ? `pull request #${item.number}` : `branch ${item.name}`;
-  return (
-    <tr className="border-t border-border/60 max-md:block max-md:py-2">
-      {children}
-      {shared.canEdit && (
-        <td className={cn(cell, "md:text-right")}>
-          <Button type="button" size="xs" variant="ghost" data-correction
-            aria-label={`Not this issue: ${label} in ${item.repository}`}
-            onClick={event => shared.remove(item, event.currentTarget)}>
-            Not this issue
-          </Button>
-        </td>
-      )}
-    </tr>
-  );
-}
-
-function RepositoryCell({ item, shared }: { item: OverviewRow; shared: Shared }) {
-  return (
-    <td className={cell}>
-      <span className="block truncate font-medium" title={item.repository}>{item.repository}</span>
-      {shared.showSource && (
-        <span className="rounded border border-border px-1 text-[11px] text-muted-foreground">{sourceNames[item.source]}</span>
-      )}
-    </td>
-  );
+  return <span className="block min-w-0 truncate" title={text}>{text}</span>;
 }
 
 function Reason({ place }: { place: DevelopmentPlace }) {
   return <span className="block text-xs text-muted-foreground">{reasons[place]}</span>;
 }
 
-function PullTable({ rows, shared, withAuthor }: { rows: OverviewRow[]; shared: Shared; withAuthor?: boolean }) {
+/** The state of the item's builds; a press on it shows them. */
+function ItemBuilds({ item, onShow }: { item: OverviewRow; onShow: () => void }) {
+  const state = item.build_state ? results[item.build_state] : null;
+  return (
+    <td className={cn(cell, "text-xs")}>
+      <span className="lg:hidden">Builds </span>
+      {state ? (
+        <button type="button" onClick={onShow}
+          aria-label={`${state.word}: builds of ${itemLabel(item)} in ${item.repository}`}
+          className={cn("whitespace-nowrap rounded-full px-2 text-[11px] font-semibold uppercase hover:underline", state.style)}>
+          {state.word}
+        </button>
+      ) : <span className="text-muted-foreground">-</span>}
+    </td>
+  );
+}
+
+function PullTable({ rows, shared, withAuthor, onShowBuilds }: {
+  rows: OverviewRow[];
+  shared: Shared;
+  withAuthor?: boolean;
+  /** Set where the table has a column for builds. */
+  onShowBuilds?: () => void;
+}) {
   return (
     <Table actions={shared.canEdit}
-      columns={[["Repository", "w-[18%]"], ["Pull request", ""], ["Review", "w-[18%]"], ["Updated", "w-[13%]"]]}>
+      columns={[["Repository", "w-[18%]"], ["Pull request", ""], ["Review", "w-[18%]"],
+        ...(onShowBuilds ? [["Builds", "lg:w-24"] as [string, string]] : []), ["Updated", "w-[13%]"]]}>
       {rows.map(item => {
         const updated = "state" in item ? item.updated_at : item.last_commit?.at;
         return (
@@ -225,8 +225,9 @@ function PullTable({ rows, shared, withAuthor }: { rows: OverviewRow[]; shared: 
                 </span>
               )) : <span className="text-muted-foreground">{"state" in item ? "No reviewers" : "-"}</span>}
             </td>
+            {onShowBuilds && <ItemBuilds item={item} onShow={onShowBuilds} />}
             <td className={cn(cell, "text-xs text-muted-foreground")}>
-              <span className="md:hidden">Updated </span>
+              <span className="lg:hidden">Updated </span>
               {updated ? <time dateTime={updated}>{formatRelativeTime(updated)}</time> : "-"}
             </td>
           </Row>
@@ -276,46 +277,7 @@ function BranchTable({ branches, pulls, shared }: {
   );
 }
 
-/** A list with a repository filter once it spans more than five repositories. */
-function Filtered<T extends OverviewRow>({ items, empty, children }: {
-  items: T[];
-  empty: string;
-  children: (shown: T[]) => ReactNode;
-}) {
-  const [chosen, setChosen] = useState("");
-  if (items.length === 0) return <p className="text-sm text-muted-foreground">{empty}</p>;
-  const repositories = new Map(items.map(item => [repositoryKey(item), item]));
-  const filter = repositories.size > 5 && repositories.has(chosen) ? chosen : "";
-  return (
-    <div className="space-y-2">
-      {repositories.size > 5 && (
-        <SelectBox aria-label="Repository" value={filter} onChange={event => setChosen(event.target.value)}>
-          <option value="">All repositories</option>
-          {[...repositories].map(([key, item]) => (
-            <option key={key} value={key}>{item.repository} ({sourceNames[item.source]})</option>
-          ))}
-        </SelectBox>
-      )}
-      {children(filter ? items.filter(item => repositoryKey(item) === filter) : items)}
-    </div>
-  );
-}
-
-function Disclosure({ label, children }: { label: string; children: ReactNode }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <div className="space-y-2">
-      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}
-        className="flex min-h-8 items-center gap-1.5 text-sm font-semibold">
-        <ChevronRight className={cn("size-4 text-muted-foreground", open && "rotate-90")} aria-hidden="true" />
-        {label}
-      </button>
-      {open && children}
-    </div>
-  );
-}
-
-type Tab = "overview" | "branches" | "pulls";
+type Tab = "overview" | "branches" | "pulls" | "builds";
 
 export function DevelopmentWindow({ issueId, issueKey, data, canEditIssues, newTab, onClose, onLeave }: {
   issueId: string;
@@ -345,8 +307,8 @@ export function DevelopmentWindow({ issueId, issueKey, data, canEditIssues, newT
     focusAfter.current.find(element => element.isConnected)?.focus();
     focusAfter.current = [];
   }, [data]);
-  const { branches, pull_requests: pulls, mentioned, removed, last_heard_at: heard } = data;
-  const sources = new Set([...branches, ...pulls, ...mentioned, ...removed].map(item => item.source));
+  const { branches, pull_requests: pulls, mentioned, removed, last_heard_at: heard, builds = [] } = data;
+  const sources = new Set([...branches, ...pulls, ...mentioned, ...removed, ...builds].map(item => item.source));
   const shared: Shared = {
     showSource: sources.size > 1,
     canEdit: canEditIssues,
@@ -362,7 +324,13 @@ export function DevelopmentWindow({ issueId, issueKey, data, canEditIssues, newT
     { key: "overview", label: "Overview" },
     { key: "branches", label: "Branches", count: branches.length },
     { key: "pulls", label: "Pull requests", count: pulls.length },
+    { key: "builds", label: "Builds", count: builds.filter(build => build.state !== "skipped").length },
   ];
+
+  function showTab(key: Tab) {
+    setTab(key);
+    document.getElementById(`${id}-${key}`)?.focus();
+  }
 
   function moveTab(event: KeyboardEvent<HTMLButtonElement>, index: number) {
     const target = {
@@ -373,8 +341,7 @@ export function DevelopmentWindow({ issueId, issueKey, data, canEditIssues, newT
     }[event.key];
     if (target === undefined) return;
     event.preventDefault();
-    setTab(tabs[target].key);
-    document.getElementById(`${id}-${tabs[target].key}`)?.focus();
+    showTab(tabs[target].key);
   }
 
   return (
@@ -397,7 +364,7 @@ export function DevelopmentWindow({ issueId, issueKey, data, canEditIssues, newT
             <>
               <p className="text-sm font-medium">{summarize(data)}</p>
               <UnreadBranches names={data.unread} />
-              {rows.length > 0 && <PullTable rows={rows} shared={shared} />}
+              {rows.length > 0 && <PullTable rows={rows} shared={shared} onShowBuilds={() => showTab("builds")} />}
               {mentioned.length > 0 && (
                 <Disclosure label={`Mentioned in (${mentioned.length})`}>
                   <PullTable rows={mentioned} shared={shared} />
@@ -415,6 +382,7 @@ export function DevelopmentWindow({ issueId, issueKey, data, canEditIssues, newT
               {shown => <PullTable rows={shown} shared={shared} withAuthor />}
             </Filtered>
           )}
+          {tab === "builds" && <DevelopmentBuilds builds={builds} missing={data.builds_missing} shared={shared} />}
         </div>
 
         {removed.length > 0 && (

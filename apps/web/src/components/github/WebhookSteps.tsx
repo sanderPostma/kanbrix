@@ -10,6 +10,7 @@ const EVENTS = [
   "Branch or tag creation",
   "Branch or tag deletion",
   "Repositories",
+  "Workflow runs",
 ];
 
 /** Whether the address is one that GitHub, out on the internet, will likely not reach. */
