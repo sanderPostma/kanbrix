@@ -34,10 +34,10 @@ const LOGGED_AGAIN_AFTER: Duration = Duration::from_secs(3600);
 
 #[derive(sqlx::FromRow)]
 pub struct Repository {
-    id: Uuid,
+    pub(super) id: Uuid,
     name: String,
     project_id: Uuid,
-    default_branch: String,
+    pub(super) default_branch: String,
 }
 
 impl Repository {
@@ -154,6 +154,8 @@ fn listed_branch(
             author: None,
         }),
         pull_request: None,
+        build_state: None,
+        commit: Some(branch.oid),
     })
 }
 
@@ -348,6 +350,9 @@ pub struct Candidate {
     author: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+    head_sha: String,
+    merge_commit_sha: Option<String>,
+    merged_at: Option<DateTime<Utc>>,
     closes: bool,
 }
 
@@ -376,7 +381,9 @@ async fn select(
         "SELECT pr.id, pr.repository_id, pr.number, pr.title,
                 CASE WHEN pr.body ~* ANY($3) THEN pr.body ELSE '' END AS body,
                 pr.state, pr.is_draft, pr.source_branch, pr.target_branch, u.name AS author,
-                pr.created_at, pr.updated_at, l.issue_id IS NOT NULL AS closes
+                pr.created_at, pr.updated_at, pr.head_sha, pr.merge_commit_sha,
+                pr.merged_at,
+                l.issue_id IS NOT NULL AS closes
          FROM pull_requests pr
          LEFT JOIN users u ON u.id = pr.author_id
          LEFT JOIN pull_request_issues l ON l.pull_request_id = pr.id AND l.issue_id = $2
@@ -496,6 +503,11 @@ async fn pull_requests(
             place,
             updated_at: row.updated_at,
             names_key,
+            build_state: None,
+            head_commit: Some(row.head_sha).filter(|commit| !commit.is_empty()),
+            merge_commit: row.merge_commit_sha,
+            merged_at: row.merged_at,
+            head_repository: None,
         });
     }
     add_reviewers(conn, &mut pulls).await?;

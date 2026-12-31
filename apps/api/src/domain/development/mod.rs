@@ -1,5 +1,6 @@
 //! What GitHub and Kanbrix's own repositories hold about an issue.
 
+mod builds;
 pub mod corrections;
 pub mod keys;
 pub mod local;
@@ -71,6 +72,10 @@ struct Branch {
     last_commit: Option<Commit>,
     /// The newest pull request from this branch, linked or not.
     pull_request: Option<i64>,
+    build_state: Option<&'static str>,
+    /// The id of the last commit.
+    #[serde(skip)]
+    commit: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -100,6 +105,17 @@ struct PullRequest {
     /// issue may not.
     #[serde(skip)]
     names_key: bool,
+    build_state: Option<&'static str>,
+    #[serde(skip)]
+    head_commit: Option<String>,
+    /// The commit that the merge made.
+    #[serde(skip)]
+    merge_commit: Option<String>,
+    #[serde(skip)]
+    merged_at: Option<DateTime<Utc>>,
+    /// GitHub's id of the repository that has the source branch.
+    #[serde(skip)]
+    head_repository: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]

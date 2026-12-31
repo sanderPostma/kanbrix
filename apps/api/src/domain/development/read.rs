@@ -14,8 +14,8 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::{
-    local, owner::Keys, shown_state, Branch, Commit, Found, Origin, Place, PullRequest, Reviewer,
-    Source,
+    builds, local, owner::Keys, shown_state, Branch, Commit, Found, Origin, Place, PullRequest,
+    Reviewer, Source,
 };
 use crate::common::{auth::AuthenticatedUser, error::AppError, live, state::AppState};
 use crate::domain::issues::interactions::ensure_issue_access;
@@ -67,6 +67,9 @@ pub struct Development {
     removed: Vec<Removed>,
     /// The Kanbrix repositories whose branches could not be read.
     unread: Vec<String>,
+    /// Of the linked branches and pull requests, newest first.
+    builds: Vec<builds::Build>,
+    builds_missing: Vec<builds::Missing>,
 }
 
 #[derive(Debug, Serialize)]
@@ -152,6 +155,8 @@ async fn read(
         });
     }
 
+    // A branch that is removed still keeps its builds from the pull request.
+    let without_pull = builds::without_pull(&found.branches);
     let corrected = |origin: &Origin, kind: &str, item: &str| {
         corrections.iter().any(|(source, repository, of, name)| {
             origin.is(source, repository) && of == kind && name == item
@@ -178,10 +183,20 @@ async fn read(
             .then_with(|| a.origin.repository.cmp(&b.origin.repository))
             .then_with(|| b.number.cmp(&a.number))
     });
-    let (mentioned, pull_requests): (Vec<_>, Vec<_>) = found
+    let (mentioned, mut pull_requests): (Vec<_>, Vec<_>) = found
         .pull_requests
         .into_iter()
         .partition(|pull| pull.place == Place::Description);
+
+    let builds = builds::add(
+        conn,
+        access.workspace,
+        &repositories,
+        &mut found.branches,
+        &mut pull_requests,
+        &without_pull,
+    )
+    .await?;
 
     let shown: Vec<String> = found
         .branches
@@ -204,6 +219,8 @@ async fn read(
         mentioned,
         removed,
         unread: local.unread,
+        builds: builds.builds,
+        builds_missing: builds.missing,
     })
 }
 
@@ -271,12 +288,17 @@ struct PullRow {
     author: String,
     reviews: sqlx::types::Json<serde_json::Value>,
     updated_at: DateTime<Utc>,
+    head_id: Option<String>,
+    head_repository_id: Option<i64>,
+    merge_commit_id: Option<String>,
+    merged_at: Option<DateTime<Utc>>,
 }
 
 #[derive(sqlx::FromRow)]
 struct BranchRow {
     repository_id: Uuid,
     name: String,
+    commit_id: Option<String>,
     commit_title: Option<String>,
     commit_at: Option<DateTime<Utc>>,
     commit_author: Option<String>,
@@ -358,7 +380,8 @@ pub(super) async fn github(
     let (repositories, numbers): (Vec<Uuid>, Vec<i64>) = pulls.keys().copied().unzip();
     let rows: Vec<PullRow> = sqlx::query_as(
         "SELECT repository_id, number, title, state, draft, source_branch, target_branch,
-                author, reviews, updated_at
+                author, reviews, updated_at, head_id, head_repository_id, merge_commit_id,
+                merged_at
          FROM github_pull_requests
          WHERE (repository_id, number) IN (SELECT * FROM unnest($1::uuid[], $2::bigint[]))",
     )
@@ -384,12 +407,17 @@ pub(super) async fn github(
             place,
             updated_at: row.updated_at,
             names_key: true,
+            build_state: None,
+            head_commit: row.head_id,
+            merge_commit: row.merge_commit_id,
+            merged_at: row.merged_at,
+            head_repository: row.head_repository_id,
         });
     }
 
     let (repositories, names): (Vec<Uuid>, Vec<String>) = branches.keys().cloned().unzip();
     let rows: Vec<BranchRow> = sqlx::query_as(
-        "SELECT b.repository_id, b.name, b.commit_title, b.commit_at, b.commit_author,
+        "SELECT b.repository_id, b.name, b.commit_id, b.commit_title, b.commit_at, b.commit_author,
                 -- Among those of this branch, not from a fork: an open one first, then one
                 -- whose head is the branch's last commit, then the newest. A merged one
                 -- with another head leaves the commits since without a pull request. When a
@@ -437,6 +465,8 @@ pub(super) async fn github(
                     author: row.commit_author,
                 }),
             pull_request: row.pull_request,
+            build_state: None,
+            commit: row.commit_id,
         });
     }
     Ok(found)
@@ -444,7 +474,7 @@ pub(super) async fn github(
 
 /// The address of a page of a repository on GitHub, when the repository's address is known.
 /// The address of the repository is the present one, so that of the page follows a rename.
-fn repository_page<'a>(
+pub(super) fn repository_page<'a>(
     repository: &str,
     kind: &str,
     item: impl IntoIterator<Item = &'a str>,
