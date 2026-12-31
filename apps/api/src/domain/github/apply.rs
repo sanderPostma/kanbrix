@@ -1,6 +1,6 @@
-//! What a message of GitHub says about the branches and pull requests of a repository, and the
-//! issue keys they name. `store` holds what this shares with the listings that Kanbrix asks
-//! for.
+//! What a message of GitHub says about the branches, pull requests and builds of a
+//! repository, and the issue keys they name. `store` holds what this shares with the listings
+//! that Kanbrix asks for. A message about a build is taken as `runs` takes an answer.
 //!
 //! GitHub promises no order and may send a message again. A branch does not take a message with
 //! an older `pushed_at`; without a difference there, the one received last counts. A deleted
@@ -17,10 +17,14 @@ use serde_json::Value;
 use sqlx::{types::Json, PgConnection};
 use uuid::Uuid;
 
-use super::store::{
-    merge_reviewers, once, project_keys, write_branch, write_deletion, write_pull_request,
-    BranchWrite, Item, PullColumns, Review, Reviewer, StoredBranch, StoredKey, Verdict, BRANCH,
-    MAX_AUTHOR_CHARS, MAX_BRANCH_CHARS, PULL_REQUEST, PUSH_TIME_AHEAD,
+use super::{
+    client::run_of,
+    runs,
+    store::{
+        merge_reviewers, once, project_keys, write_branch, write_deletion, write_pull_request,
+        BranchWrite, Item, PullColumns, Review, Reviewer, StoredBranch, StoredKey, Verdict, BRANCH,
+        MAX_AUTHOR_CHARS, MAX_BRANCH_CHARS, PULL_REQUEST, PUSH_TIME_AHEAD,
+    },
 };
 use crate::{
     common::error::AppError,
@@ -86,6 +90,11 @@ pub async fn apply(
             } else {
                 store_branch(connection, delivery, name, commit_of(payload)?).await
             }
+        }
+        "workflow_run" => {
+            let run =
+                run_of(payload["workflow_run"].clone()).ok_or_else(|| invalid("workflow_run"))?;
+            runs::store(connection, delivery.repository, &[run]).await
         }
         "create" | "delete" if payload["ref_type"] == BRANCH => {
             let name = text(payload, "ref")?;

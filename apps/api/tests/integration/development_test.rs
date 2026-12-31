@@ -474,6 +474,108 @@ impl World {
             .unwrap();
     }
 
+    // Builds.
+
+    /// A run of GitHub Actions that was created `age` minutes ago, on a branch of the
+    /// repository itself. Its id is also its number.
+    #[allow(clippy::too_many_arguments)]
+    async fn run(
+        &self,
+        repository: Uuid,
+        run: i64,
+        workflow: &str,
+        branch: &str,
+        commit: &str,
+        state: &str,
+        age: i64,
+    ) {
+        sqlx::query(
+            "INSERT INTO github_runs
+                 (repository_id, run_id, workflow_id, workflow, title, number, attempt, event,
+                  branch, head_repository_id, commit_id, state, created_at, started_at,
+                  updated_at)
+             SELECT $1, $2, hashtext($3), $3, 'Run ' || $2, $2, 1, 'push', $4, github_id, $5, $6,
+                    $7, $7, $7
+             FROM github_repositories WHERE id = $1",
+        )
+        .bind(repository)
+        .bind(run)
+        .bind(workflow)
+        .bind(branch)
+        .bind(commit)
+        .bind(state)
+        .bind(Utc::now() - Duration::minutes(age))
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+
+    /// Head commit, merge commit and head repository of a GitHub pull request; with a merge
+    /// commit it is merged.
+    async fn commits(&self, repository: Uuid, number: i64, head: &str, merge: Option<&str>) {
+        sqlx::query(
+            "UPDATE github_pull_requests p
+             SET head_id = $3, merge_commit_id = $4, head_repository_id = r.github_id,
+                 state = CASE WHEN $4::text IS NULL THEN p.state ELSE 'merged' END,
+                 merged_at = CASE WHEN $4::text IS NULL THEN NULL ELSE NOW() END
+             FROM github_repositories r
+             WHERE r.id = p.repository_id AND p.repository_id = $1 AND p.number = $2",
+        )
+        .bind(repository)
+        .bind(number)
+        .bind(head)
+        .bind(merge)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+
+    /// A linked branch of GitHub whose last commit is `commit`.
+    async fn linked_branch(&self, repository: Uuid, name: &str, commit: &str) {
+        self.branch(repository, name, Some(1)).await;
+        sqlx::query(
+            "UPDATE github_branches SET commit_id = $3 WHERE repository_id = $1 AND name = $2",
+        )
+        .bind(repository)
+        .bind(name)
+        .bind(commit)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        self.named(repository, "KEY-1", "branch", name, "branch", 1)
+            .await;
+    }
+
+    /// A run of Kanbrix's own Actions that was created `age` minutes ago.
+    #[allow(clippy::too_many_arguments)]
+    async fn local_run(
+        &self,
+        repository: Uuid,
+        number: i32,
+        workflow: &str,
+        git_ref: &str,
+        commit: &str,
+        status: &str,
+        age: i64,
+    ) -> Uuid {
+        sqlx::query_scalar(
+            "INSERT INTO ci_workflow_runs
+                 (repository_id, run_number, workflow_name, event, git_ref, commit_sha, status,
+                  created_at, started_at)
+             VALUES ($1, $2, $3, 'push', $4, $5, $6, $7, $7) RETURNING id",
+        )
+        .bind(repository)
+        .bind(number)
+        .bind(workflow)
+        .bind(git_ref)
+        .bind(commit)
+        .bind(status)
+        .bind(Utc::now() - Duration::minutes(age))
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
+    }
+
     // The history of keys.
 
     async fn history(&self, key: &str, issue: Option<Uuid>, reason: &str, age: i64) {
@@ -649,17 +751,17 @@ async fn both_sources_are_in_one_answer() {
                     "url": "https://github.com/example/web/tree/feature/KEY-1-%23login",
                     "place": "branch",
                     "last_commit": {"title": "Work on feature/KEY-1-#login", "author": "Jane Doe"},
-                    "pull_request": 7})),
+                    "pull_request": 7, "build_state": null})),
                 with(&kanbrix, json!({"name": "key-1-api", "url": null, "place": "branch",
                     "last_commit": {"title": "Work", "author": null},
-                    "pull_request": 1})),
+                    "pull_request": 1, "build_state": null})),
             ],
             "pull_requests": [
                 with(&kanbrix, json!({"id": local, "number": 1, "title": "KEY-1 Add login",
                     "state": "draft", "source_branch": "key-1-api", "target_branch": "main",
                     "url": null, "author": "Endpoint Test User",
                     "reviewers": [{"name": "Endpoint Test User", "verdict": "approved"}],
-                    "place": "branch"})),
+                    "place": "branch", "build_state": null})),
                 with(&github, json!({"id": null, "number": 7, "title": "Login", "state": "open",
                     "source_branch": "feature/KEY-1-#login", "target_branch": "main",
                     "url": "https://github.com/example/web/pull/7", "author": "jane",
@@ -670,17 +772,19 @@ async fn both_sources_are_in_one_answer() {
                         {"name": "gh", "verdict": "changes_requested"},
                         {"name": "ij", "verdict": "dismissed"},
                     ],
-                    "place": "branch"})),
+                    "place": "branch", "build_state": null})),
             ],
             "mentioned": [
                 with(&github, json!({"id": null, "number": 8, "title": "Notes", "state": "open",
                     "source_branch": "notes", "target_branch": "main",
                     "url": "https://github.com/example/web/pull/8", "author": null,
                     "reviewers": [],
-                    "place": "description"})),
+                    "place": "description", "build_state": null})),
             ],
             "removed": [],
             "unread": [],
+            "builds": [],
+            "builds_missing": [{"repository": "example/web", "reason": "not_asked"}],
         })
     );
     world.finish().await;
@@ -695,7 +799,8 @@ async fn an_issue_without_github_or_a_secrets_key_works() {
     let world = World::with_app(pool, app).await;
     let issue = world.issue(&world.key).await;
     let empty = json!({"last_heard_at": null, "branches": [], "pull_requests": [],
-                       "mentioned": [], "removed": [], "unread": []});
+                       "mentioned": [], "removed": [], "unread": [],
+                       "builds": [], "builds_missing": []});
 
     assert_eq!(world.read(issue).await, empty);
 
@@ -1502,7 +1607,7 @@ async fn nothing_of_a_private_projects_repository_shows_to_an_outsider() {
     assert_eq!(
         answer,
         json!({"last_heard_at": null, "branches": [], "pull_requests": [],
-               "mentioned": [], "removed": [], "unread": []})
+               "mentioned": [], "removed": [], "unread": [], "builds": [], "builds_missing": []})
     );
     world
         .correct(
@@ -2936,5 +3041,1115 @@ async fn a_correction_refreshes_every_issue_the_keys_can_mean() {
 
     server.abort();
     listening.abort();
+    world.finish().await;
+}
+
+/// `id`, `after_merge` and `pull_request` of every build, the id as GitHub's number.
+fn builds(answer: &Value) -> Vec<(i64, bool, Option<i64>)> {
+    answer["builds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|build| {
+            (
+                build["id"].as_str().unwrap().parse().unwrap(),
+                build["after_merge"].as_bool().unwrap(),
+                build["pull_request"].as_i64(),
+            )
+        })
+        .collect()
+}
+
+impl World {
+    async fn started_by(&self, run: i64, event: &str) {
+        sqlx::query(
+            "UPDATE github_runs SET event = $2 WHERE run_id = $1 AND repository_id IN
+                         (SELECT id FROM github_repositories WHERE workspace_id = $3)",
+        )
+        .bind(run)
+        .bind(event)
+        .bind(self.owner.workspace_id)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+}
+
+/// The number or name of every listed pull request and branch with its build state.
+fn build_states(answer: &Value) -> Vec<(String, Option<&str>)> {
+    let entries = |list: &str| answer[list].as_array().unwrap().iter();
+    entries("pull_requests")
+        .map(|pull| (pull["number"].to_string(), pull["build_state"].as_str()))
+        .chain(entries("branches").map(|branch| {
+            (
+                branch["name"].as_str().unwrap().to_string(),
+                branch["build_state"].as_str(),
+            )
+        }))
+        .collect()
+}
+
+fn state<'a>(item: &str, state: impl Into<Option<&'a str>>) -> (String, Option<&'a str>) {
+    (item.to_string(), state.into())
+}
+
+#[tokio::test]
+async fn the_builds_of_a_pull_request_are_those_of_its_commits_and_branch() {
+    let world = World::new().await;
+    let issue = world.issue(&world.key).await;
+    let web = world.web().await;
+    world.titled(web, 7, "KEY-1", 1).await;
+    world.commits(web, 7, "head", Some("merge")).await;
+    // On the branch before the head, at the head, after the merge and elsewhere.
+    world
+        .run(web, 1, "Lint", "work", "older", "failure", 40)
+        .await;
+    world
+        .run(web, 2, "CI", "other", "head", "success", 30)
+        .await;
+    world
+        .run(web, 3, "CI", "main", "merge", "failure", 20)
+        .await;
+    world
+        .run(web, 4, "CI", "other", "unrelated", "failure", 10)
+        .await;
+
+    let answer = world.read(issue).await;
+
+    assert_eq!(
+        builds(&answer),
+        [(3, true, Some(7)), (2, false, Some(7)), (1, false, Some(7))]
+    );
+    // What ran after the merge and at an older commit says nothing about the head.
+    assert_eq!(build_states(&answer), [state("7", "success")]);
+    assert_eq!(answer["builds_missing"], json!([]));
+    let mut build = answer["builds"][1].clone();
+    for field in ["started_at", "finished_at"] {
+        assert!(build
+            .as_object_mut()
+            .unwrap()
+            .remove(field)
+            .unwrap()
+            .is_string());
+    }
+    assert_eq!(
+        build,
+        json!({"source": "github", "repository": "example/web", "repository_ref": "100",
+               "project_id": null, "id": "2", "workflow": "CI", "title": "Run 2", "number": 2,
+               "event": "push", "branch": "other", "commit": "head", "state": "success",
+               "after_merge": false, "pull_request": 7,
+               "url": "https://github.com/example/web/actions/runs/2"})
+    );
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn a_build_that_is_run_again_shows_how_it_ends_now() {
+    let world = World::new().await;
+    let issue = world.issue(&world.key).await;
+    let web = world.web().await;
+    world.titled(web, 7, "KEY-1", 1).await;
+    world.commits(web, 7, "head", None).await;
+    world
+        .run(web, 1, "CI", "work", "head", "failure", 3000)
+        .await;
+    assert_eq!(
+        build_states(&world.read(issue).await),
+        [state("7", "failure")]
+    );
+
+    for (now, shown, finished) in [("running", "running", false), ("success", "success", true)] {
+        sqlx::query("UPDATE github_runs SET state = $2, attempt = 2 WHERE repository_id = $1")
+            .bind(web)
+            .bind(now)
+            .execute(&world.pool)
+            .await
+            .unwrap();
+        let answer = world.read(issue).await;
+        assert_eq!(build_states(&answer), [state("7", shown)]);
+        assert_eq!(answer["builds"][0]["finished_at"].is_string(), finished);
+    }
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn a_branch_that_takes_pull_requests_brings_only_the_builds_of_the_commits() {
+    let world = World::new().await;
+    let issue = world.issue(&world.key).await;
+    let web = world.web().await;
+    // A release from `develop` into `main`, which other work goes into.
+    world.pull(web, 9, "KEY-1 Release", "develop", 2).await;
+    world
+        .named(web, "KEY-1", "pull_request", 9, "title", 2)
+        .await;
+    world.commits(web, 9, "head", None).await;
+    world.pull(web, 8, "Other work", "other", 3).await;
+    sqlx::query("UPDATE github_pull_requests SET target_branch = 'develop' WHERE number = 8 AND repository_id = $1")
+        .bind(web)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    // And one from the default branch.
+    world.pull(web, 10, "KEY-1 Backport", "main", 1).await;
+    world
+        .named(web, "KEY-1", "pull_request", 10, "title", 1)
+        .await;
+    world.commits(web, 10, "back", None).await;
+    world
+        .run(web, 1, "CI", "develop", "head", "success", 30)
+        .await;
+    world
+        .run(web, 2, "CI", "develop", "later", "failure", 20)
+        .await;
+    world.run(web, 3, "CI", "main", "back", "success", 15).await;
+    world
+        .run(web, 4, "CI", "main", "elsewhere", "failure", 10)
+        .await;
+
+    let answer = world.read(issue).await;
+
+    assert_eq!(builds(&answer), [(3, false, Some(10)), (1, false, Some(9))]);
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn a_fork_with_a_branch_of_the_same_name_brings_no_builds() {
+    let world = World::new().await;
+    let issue = world.issue(&world.key).await;
+    let web = world.web().await;
+    world.linked_branch(web, "KEY-1-web", "tip").await;
+    world.titled(web, 7, "KEY-1", 1).await;
+    world.commits(web, 7, "head", None).await;
+    for (run, branch, commit, age) in [
+        (1, "KEY-1-web", "tip", 40),
+        (2, "work", "head", 30),
+        (3, "KEY-1-web", "fork-a", 20),
+        (4, "work", "fork-b", 10),
+    ] {
+        let workflow = format!("CI {run}");
+        world
+            .run(web, run, &workflow, branch, commit, "failure", age)
+            .await;
+    }
+    sqlx::query(
+        "UPDATE github_runs SET head_repository_id = 999 WHERE repository_id = $1 AND run_id > 2",
+    )
+    .bind(web)
+    .execute(&world.pool)
+    .await
+    .unwrap();
+
+    let answer = world.read(issue).await;
+
+    assert_eq!(builds(&answer), [(2, false, Some(7)), (1, false, None)]);
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn skipped_builds_do_not_hide_the_others() {
+    let world = World::new().await;
+    let issue = world.issue(&world.key).await;
+    let web = world.web().await;
+    world.linked_branch(web, "KEY-1-web", "tip").await;
+    world
+        .run(web, 1, "CI", "KEY-1-web", "tip", "failure", 100)
+        .await;
+    for run in 2..69 {
+        world
+            .run(web, run, "CI", "KEY-1-web", "tip", "skipped", 70 - run)
+            .await;
+    }
+    // A workflow that was only ever skipped.
+    for run in 100..103 {
+        world
+            .run(web, run, "Deploy", "KEY-1-web", "tip", "skipped", 200 - run)
+            .await;
+    }
+
+    let answer = world.read(issue).await;
+
+    assert_eq!(builds(&answer), [(102, false, None), (1, false, None)]);
+    assert_eq!(build_states(&answer), [state("KEY-1-web", "failure")]);
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn commits_after_a_merge_have_their_builds_with_the_branch() {
+    let world = World::new().await;
+    let issue = world.issue(&world.key).await;
+    let web = world.web().await;
+    world.linked_branch(web, "work", "more").await;
+    world.titled(web, 7, "KEY-1", 1).await;
+    world.commits(web, 7, "head", Some("merge")).await;
+    world.run(web, 1, "CI", "work", "head", "success", 40).await;
+    world
+        .run(web, 2, "CI", "main", "merge", "success", 30)
+        .await;
+    world.run(web, 3, "CI", "work", "more", "failure", 20).await;
+
+    let answer = world.read(issue).await;
+
+    assert_eq!(answer["branches"][0]["pull_request"], Value::Null);
+    assert_eq!(
+        builds(&answer),
+        [(3, false, None), (2, true, Some(7)), (1, false, Some(7))]
+    );
+    assert_eq!(
+        build_states(&answer),
+        [state("7", "success"), state("work", "failure")]
+    );
+
+    // "Not this issue" takes the builds along.
+    world.remove(issue, "github", 100, "branch", "work").await;
+    assert_eq!(
+        builds(&world.read(issue).await),
+        [(2, true, Some(7)), (1, false, Some(7))]
+    );
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn a_linked_branch_keeps_its_builds_without_its_pull_request() {
+    let world = World::new().await;
+    let issue = world.issue(&world.key).await;
+    let web = world.web().await;
+    world.linked_branch(web, "work", "head").await;
+    world.pull(web, 7, "Notes", "work", 2).await;
+    world
+        .named(web, "KEY-1", "pull_request", 7, "description", 2)
+        .await;
+    world.commits(web, 7, "head", None).await;
+    world.run(web, 1, "CI", "work", "head", "success", 40).await;
+
+    // Mentioned only.
+    let answer = world.read(issue).await;
+    assert_eq!(builds(&answer), [(1, false, Some(7))]);
+    assert_eq!(answer["mentioned"][0]["build_state"], Value::Null);
+    assert_eq!(answer["branches"][0]["build_state"], json!("success"));
+
+    // Linked, then removed, then both removed.
+    sqlx::query("UPDATE github_named_keys SET place = 'title' WHERE repository_id = $1 AND kind = 'pull_request'")
+        .bind(web)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let answer = world.read(issue).await;
+    assert_eq!(builds(&answer), [(1, false, Some(7))]);
+    assert_eq!(
+        build_states(&answer),
+        [state("7", "success"), state("work", "success")]
+    );
+    world
+        .remove(issue, "github", 100, "pull_request", "7")
+        .await;
+    assert_eq!(builds(&world.read(issue).await), [(1, false, Some(7))]);
+    world.remove(issue, "github", 100, "branch", "work").await;
+    let answer = world.read(issue).await;
+    assert_eq!(builds(&answer), []);
+    assert_eq!(answer["builds_missing"], json!([]));
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn the_state_is_that_of_the_newest_commit() {
+    let world = World::new().await;
+    let issue = world.issue(&world.key).await;
+    let web = world.web().await;
+    // Neither the head of the pull request nor the last commit of the branch is known.
+    world.titled(web, 7, "KEY-1", 1).await;
+    sqlx::query(
+        "UPDATE github_pull_requests SET head_repository_id = 100 WHERE repository_id = $1",
+    )
+    .bind(web)
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    world
+        .run(web, 1, "Lint", "work", "old", "failure", 40)
+        .await;
+    world.run(web, 2, "CI", "work", "new", "success", 30).await;
+    assert_eq!(
+        build_states(&world.read(issue).await),
+        [state("7", "success")]
+    );
+    // What is not over counts before what passed, and a failure before that.
+    for (run, now, shown) in [
+        (3, "neutral", Some("success")),
+        (4, "action_required", Some("running")),
+        (5, "queued", Some("running")),
+        (6, "failure", Some("failure")),
+    ] {
+        world.run(web, run, now, "work", "new", now, 20 - run).await;
+        assert_eq!(build_states(&world.read(issue).await), [state("7", shown)]);
+    }
+    sqlx::query("UPDATE github_runs SET state = 'cancelled' WHERE repository_id = $1")
+        .bind(web)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    assert_eq!(build_states(&world.read(issue).await), [state("7", None)]);
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn kanbrix_runs_are_listed_like_those_of_github() {
+    let mut world = World::new().await;
+    let issue = world.issue(&world.key).await;
+    let code = world.repository(&world.key, "Code", "main").await;
+    let hidden = world.project("HID", true).await;
+    let secret = world.repository(&hidden, "Secret", "main").await;
+    for repository in [code, secret] {
+        world.push(repository, "KEY-1-api", 1);
+        world
+            .local_pull(repository, 3, "KEY-1", "", "KEY-1-api", 2)
+            .await;
+    }
+    sqlx::query("UPDATE pull_requests SET state = 'merged', head_sha = 'old', merge_commit_sha = 'merge' WHERE repository_id = ANY($1)")
+        .bind(vec![code, secret])
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    world
+        .local_run(secret, 1, "CI", "KEY-1-api", "x", "failure", 1)
+        .await;
+    world
+        .local_run(code, 1, "CI", "KEY-1-api", "old", "failure", 50)
+        .await;
+    let second = world
+        .local_run(
+            code,
+            2,
+            "CI",
+            "refs/heads/KEY-1-api",
+            "new",
+            "in_progress",
+            40,
+        )
+        .await;
+    world
+        .local_run(code, 3, "CI", "main", "merge", "success", 30)
+        .await;
+    world
+        .local_run(code, 4, "CI", "main", "elsewhere", "failure", 20)
+        .await;
+    let (_, outsider) = world.member("Member").await;
+
+    let answer = world.read_as(&outsider, issue, StatusCode::OK).await;
+
+    assert_eq!(answer["builds"].as_array().unwrap().len(), 2);
+    assert_eq!(answer["builds"][0]["number"], 3);
+    assert_eq!(answer["builds"][0]["after_merge"], true);
+    let mut build = answer["builds"][1].clone();
+    assert!(build
+        .as_object_mut()
+        .unwrap()
+        .remove("started_at")
+        .unwrap()
+        .is_string());
+    assert_eq!(
+        build,
+        json!({"source": "kanbrix", "repository": "Code", "repository_ref": code,
+               "project_id": world.key.id, "id": second, "workflow": "CI", "title": null,
+               "number": 2, "event": "push", "branch": "KEY-1-api", "commit": "new",
+               "state": "running", "after_merge": false, "pull_request": 3,
+               "finished_at": null, "url": null})
+    );
+    assert_eq!(
+        build_states(&answer),
+        [state("3", "running"), state("KEY-1-api", None)]
+    );
+    assert_eq!(answer["builds_missing"], json!([]));
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn what_is_missing_of_the_builds_is_said() {
+    let world = World::new().await;
+    let issue = world.issue(&world.key).await;
+    let connection = world.connection(None).await;
+    // Name, whether a token reads it, whether its history is read, what failed, whether a
+    // build is stored.
+    let cases = [
+        ("example/denied", true, true, Some("actions"), true),
+        ("example/failed", true, false, Some("failed"), false),
+        ("example/loading", true, false, None, true),
+        ("example/read", true, true, None, false),
+        ("example/silent", false, false, None, false),
+        ("example/told", false, false, None, true),
+    ];
+    for (number, (name, token, done, error, run)) in cases.into_iter().enumerate() {
+        let number = i64::try_from(number).unwrap() + 1;
+        let repository = world.github(connection, number, name).await;
+        sqlx::query(
+            "UPDATE github_repositories
+             SET node_id = CASE WHEN $2 THEN full_name END,
+                 runs_done_at = CASE WHEN $3 THEN NOW() END, runs_error = $4
+             WHERE id = $1",
+        )
+        .bind(repository)
+        .bind(token)
+        .bind(done)
+        .bind(error)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+        world.titled(repository, number, "KEY-1", 1).await;
+        if run {
+            world
+                .run(repository, 1, "CI", "other", "other", "success", 1)
+                .await;
+        }
+    }
+
+    let answer = world.read(issue).await;
+
+    assert_eq!(
+        answer["builds_missing"],
+        json!([
+            {"repository": "example/denied", "reason": "permission"},
+            {"repository": "example/failed", "reason": "failed"},
+            {"repository": "example/loading", "reason": "loading"},
+            {"repository": "example/silent", "reason": "not_asked"},
+        ])
+    );
+    world.finish().await;
+}
+
+impl World {
+    /// The time of a merge, `age` minutes ago, for a pull request of GitHub.
+    async fn merged(&self, repository: Uuid, number: i64, age: i64) {
+        sqlx::query(
+            "UPDATE github_pull_requests SET merged_at = $3
+             WHERE repository_id = $1 AND number = $2",
+        )
+        .bind(repository)
+        .bind(number)
+        .bind(Utc::now() - Duration::minutes(age))
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+}
+
+/// The ids of the Kanbrix builds with `after_merge` and `pull_request`, as run numbers.
+fn local_builds(answer: &Value) -> Vec<(i64, bool, Option<i64>)> {
+    answer["builds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|build| {
+            (
+                build["number"].as_i64().unwrap(),
+                build["after_merge"].as_bool().unwrap(),
+                build["pull_request"].as_i64(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_merged_pull_request_takes_no_later_run_of_its_branch() {
+    let world = World::new().await;
+    let issue = world.issue(&world.key).await;
+    let web = world.web().await;
+    world.titled(web, 7, "KEY-1", 1).await;
+    world.commits(web, 7, "head", Some("merge")).await;
+    world.merged(web, 7, 30).await;
+    world.run(web, 1, "CI", "work", "head", "success", 40).await;
+    world
+        .run(web, 2, "CI", "work", "reused", "failure", 20)
+        .await;
+    world
+        .run(web, 3, "CI", "main", "merge", "success", 10)
+        .await;
+    // Run again at the head after the merge: the commits have no time limit.
+    world
+        .run(web, 4, "Lint", "work", "head", "success", 5)
+        .await;
+
+    let answer = world.read(issue).await;
+    assert_eq!(
+        builds(&answer),
+        [(4, false, Some(7)), (3, true, Some(7)), (1, false, Some(7))]
+    );
+    assert_eq!(build_states(&answer), [state("7", "success")]);
+
+    // Without a head commit, what ran before the merge still counts.
+    sqlx::query("UPDATE github_pull_requests SET head_id = NULL WHERE repository_id = $1")
+        .bind(web)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM github_runs WHERE repository_id = $1 AND run_id = 4")
+        .bind(web)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let answer = world.read(issue).await;
+    assert_eq!(builds(&answer), [(3, true, Some(7)), (1, false, Some(7))]);
+    assert_eq!(build_states(&answer), [state("7", "success")]);
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn later_runs_of_a_merged_kanbrix_pull_request_go_to_the_branch() {
+    let world = World::new().await;
+    let issue = world.issue(&world.key).await;
+    let code = world.repository(&world.key, "Code", "main").await;
+    world.push(code, "KEY-1-api", 1);
+    let pull = world.local_pull(code, 3, "KEY-1", "", "KEY-1-api", 2).await;
+    world.local_merged(pull, "old", "merge", 30).await;
+    world
+        .local_run(code, 1, "CI", "KEY-1-api", "before", "success", 40)
+        .await;
+    world
+        .local_run(code, 2, "CI", "KEY-1-api", "later", "failure", 20)
+        .await;
+
+    let answer = world.read(issue).await;
+    assert_eq!(
+        local_builds(&answer),
+        [(2, false, Some(3)), (1, false, Some(3))]
+    );
+    assert_eq!(
+        build_states(&answer),
+        [state("3", "success"), state("KEY-1-api", None)]
+    );
+
+    // Without the branch, the later run is nobody's.
+    world
+        .remove(issue, "kanbrix", code, "branch", "KEY-1-api")
+        .await;
+    let answer = world.read(issue).await;
+    assert_eq!(local_builds(&answer), [(1, false, Some(3))]);
+    assert_eq!(build_states(&answer), [state("3", "success")]);
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn a_linked_branch_takes_only_runs_of_its_name() {
+    let world = World::new().await;
+    let issue = world.issue(&world.key).await;
+    let web = world.web().await;
+    // Just made from `main`, and two at one commit.
+    world.linked_branch(web, "KEY-1-new", "tip").await;
+    world.linked_branch(web, "KEY-1-a", "same").await;
+    world.linked_branch(web, "KEY-1-b", "same").await;
+    // One that pull requests go into.
+    world.linked_branch(web, "KEY-1-shared", "top").await;
+    world.pull(web, 8, "Other work", "other", 3).await;
+    sqlx::query(
+        "UPDATE github_pull_requests SET target_branch = 'KEY-1-shared' WHERE repository_id = $1",
+    )
+    .bind(web)
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    world.run(web, 1, "CI", "main", "tip", "failure", 60).await;
+    world
+        .run(web, 2, "CI", "KEY-1-a", "same", "success", 50)
+        .await;
+    world
+        .run(web, 3, "CI", "KEY-1-b", "same", "failure", 40)
+        .await;
+    world
+        .run(web, 4, "CI", "KEY-1-shared", "top", "success", 30)
+        .await;
+    world
+        .run(web, 5, "Lint", "KEY-1-shared", "older", "failure", 20)
+        .await;
+    world
+        .run(web, 6, "Docs", "main", "top", "failure", 10)
+        .await;
+
+    let answer = world.read(issue).await;
+
+    assert_eq!(
+        builds(&answer),
+        [(4, false, None), (3, false, None), (2, false, None)]
+    );
+    let states = build_states(&answer);
+    for expected in [
+        state("KEY-1-new", None),
+        state("KEY-1-a", "success"),
+        state("KEY-1-b", "failure"),
+        state("KEY-1-shared", "success"),
+    ] {
+        assert!(states.contains(&expected), "{expected:?} in {states:?}");
+    }
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn a_rebase_merge_leaves_the_runs_before_it_before_the_merge() {
+    let world = World::new().await;
+    let issue = world.issue(&world.key).await;
+    let code = world.repository(&world.key, "Code", "main").await;
+    let pull = world.local_pull(code, 3, "KEY-1", "", "work", 2).await;
+    // Opened at `a`; the merge left the source tip `b` as it was.
+    world.local_merged(pull, "a", "b", 10).await;
+    world
+        .local_run(code, 1, "CI", "work", "a", "failure", 40)
+        .await;
+    world
+        .local_run(code, 2, "CI", "work", "b", "success", 20)
+        .await;
+    world
+        .local_run(code, 3, "CI", "main", "b", "success", 5)
+        .await;
+
+    let answer = world.read(issue).await;
+
+    assert_eq!(
+        local_builds(&answer),
+        [(3, true, Some(3)), (2, false, Some(3))]
+    );
+    assert_eq!(build_states(&answer), [state("3", "success")]);
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn the_state_looks_at_the_newest_commit_whatever_is_listed() {
+    let world = World::new().await;
+    let issue = world.issue(&world.key).await;
+    let web = world.web().await;
+    world.titled(web, 7, "KEY-1", 1).await;
+    // Pushed back to `a` after a run at `b`.
+    world.commits(web, 7, "a", None).await;
+    world.run(web, 1, "CI", "work", "a", "failure", 40).await;
+    world.run(web, 2, "CI", "work", "a", "skipped", 30).await;
+    world.run(web, 3, "CI", "work", "b", "success", 20).await;
+
+    let answer = world.read(issue).await;
+    assert_eq!(builds(&answer), [(3, false, Some(7))]);
+    assert_eq!(build_states(&answer), [state("7", "failure")]);
+
+    // Nothing ran at the head.
+    world.commits(web, 7, "c", None).await;
+    assert_eq!(build_states(&world.read(issue).await), [state("7", None)]);
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn a_build_that_waits_for_approval_is_not_finished() {
+    let world = World::new().await;
+    let issue = world.issue(&world.key).await;
+    let web = world.web().await;
+    world.linked_branch(web, "KEY-1-web", "tip").await;
+    world
+        .run(web, 1, "CI", "KEY-1-web", "tip", "action_required", 1)
+        .await;
+
+    let answer = world.read(issue).await;
+
+    assert_eq!(answer["builds"][0]["finished_at"], Value::Null);
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn a_kanbrix_run_of_a_commit_has_no_branch() {
+    let world = World::new().await;
+    let issue = world.issue(&world.key).await;
+    let code = world.repository(&world.key, "Code", "main").await;
+    let pull = world.local_pull(code, 3, "KEY-1", "", "work", 2).await;
+    world.local_merged(pull, "abc", "def", 10).await;
+    world
+        .local_run(code, 1, "CI", "abc", "abc", "success", 40)
+        .await;
+    world
+        .local_run(code, 2, "Release", "v1", "abc", "success", 20)
+        .await;
+
+    let answer = world.read(issue).await;
+
+    assert_eq!(answer["builds"][0]["branch"], json!("v1"));
+    assert_eq!(answer["builds"][1]["branch"], Value::Null);
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn a_pull_request_of_an_unknown_repository_has_only_the_builds_of_its_commits() {
+    let world = World::new().await;
+    let issue = world.issue(&world.key).await;
+    let web = world.web().await;
+    world.titled(web, 7, "KEY-1", 1).await;
+    sqlx::query("UPDATE github_pull_requests SET head_id = 'head' WHERE repository_id = $1")
+        .bind(web)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    world.run(web, 1, "CI", "work", "head", "success", 40).await;
+    world
+        .run(web, 2, "Lint", "work", "other", "failure", 20)
+        .await;
+
+    assert_eq!(builds(&world.read(issue).await), [(1, false, Some(7))]);
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn of_two_pull_requests_from_a_branch_the_shown_one_has_its_builds() {
+    let world = World::new().await;
+    let issue = world.issue(&world.key).await;
+    let web = world.web().await;
+    world.linked_branch(web, "work", "tip").await;
+    for (number, age) in [(7, 1), (8, 2)] {
+        world.titled(web, number, "KEY-1", age).await;
+        world
+            .commits(web, number, &format!("head{number}"), None)
+            .await;
+    }
+    // The branch shows the newer one, which is listed second.
+    sqlx::query(
+        "UPDATE github_pull_requests SET updated_at = $2 WHERE repository_id = $1 AND number = 8",
+    )
+    .bind(web)
+    .bind(Utc::now())
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    world.run(web, 1, "CI", "work", "tip", "success", 40).await;
+
+    let answer = world.read(issue).await;
+
+    assert_eq!(numbers(&answer, "pull_requests"), [8, 7]);
+    assert_eq!(answer["branches"][0]["pull_request"], json!(7));
+    assert_eq!(builds(&answer), [(1, false, Some(7))]);
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn the_shared_branches_of_kanbrix_bring_no_builds_by_name() {
+    let world = World::new().await;
+    let issue = world.issue(&world.key).await;
+    let code = world.repository(&world.key, "Code", "main").await;
+    world
+        .local_pull(code, 3, "KEY-1 Release", "", "develop", 2)
+        .await;
+    world
+        .local_pull(code, 4, "KEY-1 Backport", "", "main", 2)
+        .await;
+    let other = world.local_pull(code, 5, "Other", "", "other", 2).await;
+    sqlx::query("UPDATE pull_requests SET target_branch = 'develop' WHERE id = $1")
+        .bind(other)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    world
+        .local_run(code, 1, "CI", "develop", "x", "failure", 40)
+        .await;
+    world
+        .local_run(code, 2, "CI", "main", "y", "failure", 20)
+        .await;
+
+    assert_eq!(local_builds(&world.read(issue).await), []);
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn a_run_after_a_merge_that_kept_the_commit_is_after_the_merge() {
+    let world = World::new().await;
+    let issue = world.issue(&world.key).await;
+    let code = world.repository(&world.key, "Code", "main").await;
+    let pull = world.local_pull(code, 3, "KEY-1", "", "work", 2).await;
+    // Nothing was pushed after opening: head, source tip and merge commit are one.
+    world.local_merged(pull, "a", "a", 10).await;
+    world
+        .local_run(code, 1, "CI", "work", "a", "success", 20)
+        .await;
+    world
+        .local_run(code, 2, "CI", "main", "a", "failure", 5)
+        .await;
+
+    let answer = world.read(issue).await;
+
+    assert_eq!(
+        local_builds(&answer),
+        [(2, true, Some(3)), (1, false, Some(3))]
+    );
+    assert_eq!(build_states(&answer), [state("3", "success")]);
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn a_github_run_after_a_merge_that_kept_the_commit_is_after_the_merge() {
+    let world = World::new().await;
+    let issue = world.issue(&world.key).await;
+    let web = world.web().await;
+    world.titled(web, 7, "KEY-1", 2).await;
+    // The source branch was pushed to `main` as it was.
+    world.commits(web, 7, "a", Some("a")).await;
+    world.merged(web, 7, 10).await;
+    world.run(web, 1, "CI", "work", "a", "success", 20).await;
+    // GitHub starts it before it says when the merge was.
+    world.run(web, 2, "CI", "main", "a", "failure", 11).await;
+
+    let answer = world.read(issue).await;
+
+    assert_eq!(builds(&answer), [(2, true, Some(7)), (1, false, Some(7))]);
+    assert_eq!(build_states(&answer), [state("7", "success")]);
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn builds_that_nobody_asks_for_are_not_loading() {
+    let world = World::new().await;
+    let issue = world.issue(&world.key).await;
+    let connection = world.connection(None).await;
+    let gone = world.github(connection, 1, "example/gone").await;
+    let pulls = world.github(connection, 2, "example/pulls").await;
+    let web = world.github(connection, 3, "example/web").await;
+    for (number, repository) in [(1, gone), (2, pulls), (3, web)] {
+        world.titled(repository, number, "KEY-1", 1).await;
+    }
+    sqlx::query(
+        "UPDATE github_repositories
+         SET node_id = full_name,
+             sync_error = CASE github_id WHEN 1 THEN 'gone' WHEN 2 THEN 'pull_requests' END
+         WHERE connection_id = $1",
+    )
+    .bind(connection)
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    let missing = |web: &str| {
+        json!([
+            {"repository": "example/gone", "reason": "failed"},
+            {"repository": "example/pulls", "reason": "failed"},
+            {"repository": "example/web", "reason": web},
+        ])
+    };
+    assert_eq!(
+        world.read(issue).await["builds_missing"],
+        missing("loading")
+    );
+
+    // GitHub refuses the token.
+    sqlx::query("UPDATE github_connections SET token_error = 'refused' WHERE id = $1")
+        .bind(connection)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+
+    assert_eq!(world.read(issue).await["builds_missing"], missing("failed"));
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn a_run_goes_to_the_pull_request_that_was_merged_first_after_it() {
+    let world = World::new().await;
+    let issue = world.issue(&world.key).await;
+    let web = world.web().await;
+    // #8 is open and listed first, then #9 and #7, which was merged before #9.
+    for (number, merged, updated) in [(7, Some(30), 3), (9, Some(5), 2), (8, None, 1)] {
+        world.titled(web, number, "KEY-1", updated).await;
+        let merge = merged.map(|_| format!("merge{number}"));
+        world
+            .commits(web, number, &format!("head{number}"), merge.as_deref())
+            .await;
+        if let Some(age) = merged {
+            world.merged(web, number, age).await;
+        }
+    }
+    world.run(web, 1, "CI", "work", "b", "success", 40).await;
+    world.run(web, 2, "CI", "work", "c", "success", 20).await;
+    world.run(web, 3, "CI", "work", "d", "success", 1).await;
+
+    let answer = world.read(issue).await;
+
+    assert_eq!(numbers(&answer, "pull_requests"), [8, 9, 7]);
+    assert_eq!(
+        builds(&answer),
+        [
+            (3, false, Some(8)),
+            (2, false, Some(9)),
+            (1, false, Some(7))
+        ]
+    );
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn an_older_kanbrix_pull_request_keeps_the_runs_before_its_merge() {
+    let world = World::new().await;
+    let issue = world.issue(&world.key).await;
+    let code = world.repository(&world.key, "Code", "main").await;
+    let older = world.local_pull(code, 3, "KEY-1", "", "work", 3).await;
+    world.local_merged(older, "a", "merge", 30).await;
+    world.local_pull(code, 5, "KEY-1", "", "work", 2).await;
+    world
+        .local_run(code, 1, "CI", "work", "a", "failure", 50)
+        .await;
+    world
+        .local_run(code, 2, "CI", "work", "b", "success", 40)
+        .await;
+    world
+        .local_run(code, 3, "CI", "work", "d", "success", 15)
+        .await;
+
+    let answer = world.read(issue).await;
+
+    assert_eq!(
+        local_builds(&answer),
+        [(3, false, Some(5)), (2, false, Some(3))]
+    );
+    assert_eq!(
+        build_states(&answer),
+        [state("5", "success"), state("3", "success")]
+    );
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn a_merged_kanbrix_pull_request_keeps_its_runs_when_the_branch_goes_on() {
+    let world = World::new().await;
+    let issue = world.issue(&world.key).await;
+    let code = world.repository(&world.key, "Code", "main").await;
+    world.push(code, "KEY-1-api", 0);
+    let pull = world.local_pull(code, 3, "KEY-1", "", "KEY-1-api", 2).await;
+    world.local_merged(pull, "a", "merge", 30).await;
+    for (number, commit, state, age) in [
+        (1, "a", "failure", 50),
+        (2, "b", "success", 40),
+        (3, "c", "failure", 5),
+    ] {
+        world
+            .local_run(code, number, "CI", "KEY-1-api", commit, state, age)
+            .await;
+    }
+
+    let answer = world.read(issue).await;
+
+    assert_eq!(answer["branches"][0]["pull_request"], Value::Null);
+    assert_eq!(
+        local_builds(&answer),
+        [(3, false, None), (2, false, Some(3))]
+    );
+    assert_eq!(
+        build_states(&answer),
+        [state("3", "success"), state("KEY-1-api", None)]
+    );
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn builds_of_a_workflow_that_something_else_started_are_other_builds() {
+    let world = World::new().await;
+    let issue = world.issue(&world.key).await;
+    let web = world.web().await;
+    world.titled(web, 7, "KEY-1", 1).await;
+    world.commits(web, 7, "head", None).await;
+    world.run(web, 1, "CI", "work", "head", "failure", 30).await;
+    world.started_by(1, "pull_request").await;
+    world.run(web, 2, "CI", "work", "head", "success", 20).await;
+
+    let answer = world.read(issue).await;
+
+    assert_eq!(builds(&answer), [(2, false, Some(7)), (1, false, Some(7))]);
+    assert_eq!(build_states(&answer), [state("7", "failure")]);
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn kanbrix_builds_of_another_event_are_other_builds() {
+    let world = World::new().await;
+    let issue = world.issue(&world.key).await;
+    let code = world.repository(&world.key, "Code", "main").await;
+    world.local_pull(code, 3, "KEY-1", "", "work", 2).await;
+    let failed = world
+        .local_run(code, 1, "CI", "work", "a", "failure", 30)
+        .await;
+    sqlx::query("UPDATE ci_workflow_runs SET event = 'pull_request' WHERE id = $1")
+        .bind(failed)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    world
+        .local_run(code, 2, "CI", "work", "a", "success", 20)
+        .await;
+
+    let answer = world.read(issue).await;
+
+    assert_eq!(
+        local_builds(&answer),
+        [(2, false, Some(3)), (1, false, Some(3))]
+    );
+    assert_eq!(build_states(&answer), [state("3", "failure")]);
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn a_new_kanbrix_pull_request_takes_no_state_from_a_merged_one() {
+    let world = World::new().await;
+    let issue = world.issue(&world.key).await;
+    let code = world.repository(&world.key, "Code", "main").await;
+    let older = world.local_pull(code, 3, "KEY-1", "", "work", 3).await;
+    world.local_merged(older, "a", "merge", 30).await;
+    world.local_pull(code, 5, "KEY-1", "", "work", 2).await;
+    world
+        .local_run(code, 1, "CI", "work", "a", "success", 50)
+        .await;
+
+    let answer = world.read(issue).await;
+
+    assert_eq!(local_builds(&answer), [(1, false, Some(3))]);
+    assert_eq!(
+        build_states(&answer),
+        [state("5", None), state("3", "success")]
+    );
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn kanbrix_pull_requests_at_one_commit_share_its_state() {
+    let world = World::new().await;
+    let issue = world.issue(&world.key).await;
+    let code = world.repository(&world.key, "Code", "main").await;
+    for number in [3, 5] {
+        let pull = world.local_pull(code, number, "KEY-1", "", "work", 2).await;
+        sqlx::query("UPDATE pull_requests SET head_sha = 'a' WHERE id = $1")
+            .bind(pull)
+            .execute(&world.pool)
+            .await
+            .unwrap();
+    }
+    world
+        .local_run(code, 1, "CI", "work", "a", "success", 50)
+        .await;
+
+    let answer = world.read(issue).await;
+
+    let states: Vec<_> = build_states(&answer).iter().map(|entry| entry.1).collect();
+    assert_eq!(states, [Some("success"), Some("success")]);
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn at_a_merge_commit_only_builds_of_the_merge_belong_to_the_pull_request() {
+    let world = World::new().await;
+    let issue = world.issue(&world.key).await;
+    let web = world.web().await;
+    world.titled(web, 7, "KEY-1", 1).await;
+    world.commits(web, 7, "head", Some("merge")).await;
+    for (run, workflow, event, age) in [
+        (1, "CI", "push", 60),
+        (2, "CI", "schedule", 50),
+        (3, "Deploy", "workflow_run", 40),
+        (4, "Release", "workflow_dispatch", 30),
+        (5, "Triage", "issue_comment", 20),
+        (6, "Nightly", "schedule", 10),
+    ] {
+        world
+            .run(web, run, workflow, "main", "merge", "failure", age)
+            .await;
+        world.started_by(run, event).await;
+    }
+
+    let answer = world.read(issue).await;
+
+    assert_eq!(
+        builds(&answer),
+        [(4, true, Some(7)), (3, true, Some(7)), (1, true, Some(7))]
+    );
     world.finish().await;
 }

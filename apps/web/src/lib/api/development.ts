@@ -5,7 +5,12 @@ export type PullRequestState = "draft" | "open" | "merged" | "closed";
 export type DevelopmentPlace = "branch" | "title" | "description" | "closes";
 export type ReviewVerdict = "approved" | "changes_requested" | "commented" | "dismissed" | "requested";
 
-interface DevelopmentRepository {
+export type BuildState =
+  | "queued" | "running" | "success" | "failure" | "cancelled" | "skipped" | "neutral" | "action_required";
+/** What the builds of a branch or pull request say together. */
+export type ItemBuildState = "failure" | "running" | "success";
+
+export interface DevelopmentRepository {
   source: DevelopmentSource;
   repository: string;
   /** GitHub's numeric id as text, or the id of a Kanbrix repository. */
@@ -21,6 +26,7 @@ export interface DevelopmentBranch extends DevelopmentRepository {
   last_commit: { title: string; at: string; author: string | null } | null;
   /** Number of the newest pull request from this branch, linked or not. */
   pull_request: number | null;
+  build_state?: ItemBuildState | null;
 }
 
 export interface DevelopmentPullRequest extends DevelopmentRepository {
@@ -36,6 +42,30 @@ export interface DevelopmentPullRequest extends DevelopmentRepository {
   reviewers: { name: string; verdict: ReviewVerdict }[];
   place: DevelopmentPlace;
   updated_at: string;
+  build_state?: ItemBuildState | null;
+}
+
+export interface DevelopmentBuild extends DevelopmentRepository {
+  /** GitHub's run id as text, or the id of the Kanbrix run. */
+  id: string;
+  workflow: string;
+  title: string | null;
+  number: number;
+  event: string;
+  branch: string | null;
+  commit: string;
+  state: BuildState;
+  after_merge: boolean;
+  pull_request: number | null;
+  started_at: string | null;
+  finished_at: string | null;
+  /** Set for GitHub only. */
+  url: string | null;
+}
+
+export interface MissingBuilds {
+  repository: string;
+  reason: "permission" | "loading" | "failed" | "not_asked";
 }
 
 export interface DevelopmentCorrection {
@@ -59,6 +89,9 @@ export interface IssueDevelopmentData {
   removed: RemovedDevelopment[];
   /** Names of the Kanbrix repositories whose branches could not be read. */
   unread: string[];
+  /** Newest first. An API that is older than this page sends neither this nor `builds_missing`. */
+  builds?: DevelopmentBuild[];
+  builds_missing?: MissingBuilds[];
 }
 
 export const developmentQueryKey = (issueId: string) => ["issue-development", issueId] as const;

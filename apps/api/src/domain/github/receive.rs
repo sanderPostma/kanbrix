@@ -48,13 +48,18 @@ const LONG_BODY_BYTES: usize = 64 * 1024;
 const MAX_HEADER_CHARS: usize = 64;
 
 /// The events whose messages are stored when their repository is ticked.
-const STORED_EVENTS: [&str; 5] = [
+const STORED_EVENTS: [&str; 6] = [
     "pull_request",
     "pull_request_review",
     "push",
     "create",
     "delete",
+    BUILD_EVENT,
 ];
+
+/// The event about a run of Actions. It says nothing about whether the messages about pull
+/// requests arrive.
+const BUILD_EVENT: &str = "workflow_run";
 
 /// The events of which only what they say about their repository is taken over.
 const REPOSITORY_EVENTS: [&str; 2] = ["ping", "repository"];
@@ -378,15 +383,18 @@ async fn store(
     let enabled: Option<bool> = sqlx::query_scalar(
         "INSERT INTO github_repositories AS stored
              (connection_id, workspace_id, github_id, full_name, private, default_branch, url,
-              last_event_at)
-         VALUES ($1, $2, $3, $4, COALESCE($5, TRUE), COALESCE($6, ''), COALESCE($7, ''), NOW())
+              last_event_at, runs_event_at, pull_event_at)
+         VALUES ($1, $2, $3, $4, COALESCE($5, TRUE), COALESCE($6, ''), COALESCE($7, ''), NOW(),
+             CASE WHEN $8 THEN NOW() END, CASE WHEN $8 THEN NULL ELSE NOW() END)
          ON CONFLICT (workspace_id, github_id) DO UPDATE SET
              last_event_at = NOW(),
              connection_id = EXCLUDED.connection_id,
              full_name = EXCLUDED.full_name,
              private = COALESCE($5, stored.private),
              default_branch = COALESCE($6, stored.default_branch),
-             url = COALESCE($7, stored.url)
+             url = COALESCE($7, stored.url),
+             runs_event_at = CASE WHEN $8 THEN NOW() ELSE stored.runs_event_at END,
+             pull_event_at = CASE WHEN $8 THEN stored.pull_event_at ELSE NOW() END
          WHERE stored.connection_id = EXCLUDED.connection_id
              OR (NOT stored.enabled AND stored.node_id IS NULL)
          RETURNING enabled",
@@ -398,6 +406,7 @@ async fn store(
     .bind(repository.private)
     .bind(&repository.default_branch)
     .bind(repository.html_url.as_deref().map(github_address))
+    .bind(event == BUILD_EVENT)
     .fetch_optional(&mut *transaction)
     .await?;
     // Asked after the row is locked, so that of two deliveries of one message at once the

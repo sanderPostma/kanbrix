@@ -1,16 +1,19 @@
-//! Reads from GitHub's API with an access token: `GET /user`, `GET /user/repos`
-//! and queries of GraphQL, never anything that changes something.
+//! Reads from GitHub's API with an access token: `GET /user`, `GET /user/repos`, the runs of
+//! Actions of a repository and queries of GraphQL, never anything that changes something.
 //!
 //! No `Failure` holds text of an answer, so that it can be stored, logged and shown.
 
 use std::{
     collections::HashSet,
     fmt,
-    sync::{Mutex, PoisonError},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex, PoisonError,
+    },
     time::Duration,
 };
 
-use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
+use chrono::{DateTime, NaiveDateTime, SecondsFormat, TimeDelta, Utc};
 use reqwest::{
     header::{HeaderMap, HeaderValue},
     Method, RequestBuilder, StatusCode,
@@ -29,6 +32,8 @@ const REPOSITORIES_PER_PAGE: usize = 100;
 /// The most pages of the list of repositories.
 pub const MAX_REPOSITORY_PAGES: usize = MAX_REPOSITORIES / REPOSITORIES_PER_PAGE;
 const BRANCHES_PER_PAGE: u8 = 100;
+/// The length of the columns for the id of a commit.
+const MAX_COMMIT_CHARS: usize = 64;
 
 /// How long to wait after a limit when GitHub names no time, and the longest wait it can ask
 /// for.
@@ -112,6 +117,11 @@ pub struct Client {
     base: String,
     token: String,
     limits: Mutex<Limits>,
+    /// The last answer was one of REST, which has a limit apart from GraphQL's.
+    of_rest: AtomicBool,
+    /// The last answer was one of REST that said that nothing is left, without a time to
+    /// retry after: the hourly limit, not a secondary one.
+    rest_used_up: AtomicBool,
 }
 
 impl fmt::Debug for Client {
@@ -163,6 +173,66 @@ pub struct Overview {
     pub pushed_at: Option<DateTime<Utc>>,
     /// `None` without the permission to read them.
     pub branches: Option<i64>,
+}
+
+/// An answer to a question that may name the ETag of an earlier one.
+#[derive(Debug)]
+pub enum Answer<T> {
+    /// Nothing has changed since the answer with that ETag.
+    Unchanged,
+    Changed {
+        value: T,
+        /// How many items of the answer could not be read.
+        skipped: usize,
+        etag: Option<String>,
+        /// Whether there is a next page.
+        more: bool,
+    },
+}
+
+/// A run of GitHub Actions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunAnswer {
+    pub id: i64,
+    pub workflow_id: i64,
+    /// The name of the workflow.
+    pub workflow: String,
+    pub title: Option<String>,
+    pub number: i64,
+    pub attempt: i32,
+    pub event: String,
+    pub branch: Option<String>,
+    /// GitHub's id of the repository that has the branch.
+    pub head_repository: Option<i64>,
+    /// GitHub's id of the repository that the run is of.
+    pub repository: Option<i64>,
+    pub commit: String,
+    /// `queued`, `running`, `success`, `failure`, `cancelled`, `skipped`, `neutral` or
+    /// `action_required`.
+    pub state: &'static str,
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Which runs to ask for.
+#[derive(Debug, Clone, Copy)]
+pub struct RunFilter {
+    /// Counted from 1.
+    pub page: usize,
+    /// The earliest and the latest time at which they were made.
+    pub from: Option<DateTime<Utc>>,
+    pub until: Option<DateTime<Utc>>,
+}
+
+impl Default for RunFilter {
+    fn default() -> Self {
+        Self {
+            page: 1,
+            from: None,
+            until: None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -238,11 +308,12 @@ pub struct BranchAnswer {
     pub author: Option<String>,
 }
 
-/// One of the two permissions of a token.
+/// One of the permissions of a token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Part {
     PullRequests,
     Contents,
+    Actions,
 }
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -255,6 +326,9 @@ pub enum Failure {
     Denied(Part),
     #[error("GitHub does not show the repository")]
     Gone,
+    /// Told for the runs of Actions: GitHub redirects, as for a repository that was renamed.
+    #[error("GitHub has moved the repository")]
+    Moved,
     #[error("GitHub does not answer")]
     Unavailable,
     #[error("GitHub's answer cannot be read")]
@@ -268,12 +342,24 @@ impl Client {
             base: base.trim_end_matches('/').into(),
             token,
             limits: Mutex::default(),
+            of_rest: AtomicBool::new(false),
+            rest_used_up: AtomicBool::new(false),
         }
     }
 
     /// The limits that the last answer named.
     pub fn limits(&self) -> Limits {
         *self.limits.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether those are the limits of REST, which GitHub counts apart from GraphQL's.
+    pub fn limits_are_of_rest(&self) -> bool {
+        self.of_rest.load(Ordering::Relaxed)
+    }
+
+    /// Whether the last answer says that the hourly limit of REST is used up.
+    pub fn rest_used_up(&self) -> bool {
+        self.rest_used_up.load(Ordering::Relaxed)
     }
 
     pub async fn account(&self) -> Result<Account, Failure> {
@@ -472,6 +558,83 @@ impl Client {
         })
     }
 
+    /// Runs of Actions, newest first, `page_size` of them, 1 to 100. A run that cannot be
+    /// read is left out. `Failure::Gone` when GitHub does not show the list, which also
+    /// happens to a token that may not see it.
+    pub async fn runs(
+        &self,
+        full_name: &str,
+        page_size: u8,
+        filter: &RunFilter,
+        etag: Option<&str>,
+    ) -> Result<Answer<Vec<RunAnswer>>, Failure> {
+        #[derive(Deserialize)]
+        struct Runs {
+            workflow_runs: Vec<Value>,
+        }
+
+        let mut path = format!(
+            "{}?per_page={}&page={}&exclude_pull_requests=true",
+            runs_path(full_name)?,
+            page_size.clamp(1, 100),
+            filter.page
+        );
+        let time = |time: DateTime<Utc>| {
+            time.to_rfc3339_opts(SecondsFormat::Secs, true)
+                .replace(':', "%3A")
+        };
+        let created = match (filter.from, filter.until) {
+            (Some(from), Some(until)) => Some(format!("{}..{}", time(from), time(until))),
+            (Some(from), None) => Some(format!("%3E%3D{}", time(from))),
+            (None, Some(until)) => Some(format!("%3C%3D{}", time(until))),
+            (None, None) => None,
+        };
+        if let Some(created) = created {
+            path = format!("{path}&created={created}");
+        }
+        let mut request = self.rest(&path)?;
+        if let Some(etag) = etag {
+            request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+        }
+        let answer = self.exchange(request, Some(Part::Actions)).await?;
+        if answer.status == StatusCode::NOT_MODIFIED {
+            // Without an ETag nothing is unchanged.
+            return match etag {
+                Some(_) => Ok(Answer::Unchanged),
+                None => Err(Failure::Invalid),
+            };
+        }
+        let runs: Runs = read(&answer.body)?;
+        let count = runs.workflow_runs.len();
+        let value: Vec<RunAnswer> = runs.workflow_runs.into_iter().filter_map(run_of).collect();
+        // As for the list of repositories: the header only says whether there is more.
+        let more = match answer.headers.get(reqwest::header::LINK) {
+            Some(link) => link
+                .to_str()
+                .is_ok_and(|link| link.contains("rel=\"next\"")),
+            None => count >= usize::from(page_size),
+        };
+        Ok(Answer::Changed {
+            more,
+            skipped: count - value.len(),
+            value,
+            etag: answer
+                .headers
+                .get(reqwest::header::ETAG)
+                .and_then(|etag| etag.to_str().ok())
+                .map(String::from),
+        })
+    }
+
+    /// One run of Actions. `Failure::Gone` when GitHub does not show it.
+    pub async fn run(&self, full_name: &str, id: i64) -> Result<RunAnswer, Failure> {
+        let path = format!("{}/{id}?exclude_pull_requests=true", runs_path(full_name)?);
+        let answer = self
+            .exchange(self.rest(&path)?, Some(Part::Actions))
+            .await?;
+        run_of(read(&answer.body)?).ok_or(Failure::Invalid)
+    }
+
     fn request(&self, method: Method, path: &str) -> Result<RequestBuilder, Failure> {
         let mut bearer = HeaderValue::from_str(&format!("Bearer {}", self.token))
             .map_err(|_| Failure::Refused)?;
@@ -491,8 +654,25 @@ impl Client {
     }
 
     /// Sends a request and reads an answer of status 200; any other is a failure.
-    async fn send(&self, request: RequestBuilder) -> Result<Answer, Failure> {
-        let response = request.send().await.map_err(|_| Failure::Unavailable)?;
+    async fn send(&self, request: RequestBuilder) -> Result<Received, Failure> {
+        self.exchange(request, None).await
+    }
+
+    /// As `send`. With `part`, a 403 that is no limit says that the token may not read that
+    /// part, a 404 that what was asked for is not shown, and a 304 is passed on.
+    async fn exchange(
+        &self,
+        request: RequestBuilder,
+        part: Option<Part>,
+    ) -> Result<Received, Failure> {
+        let (http, request) = request.build_split();
+        let request = request.map_err(|_| Failure::Unavailable)?;
+        // By what is asked: not every answer names the limit that it counted against.
+        let of_rest = !request.url().path().ends_with("/graphql");
+        let response = http
+            .execute(request)
+            .await
+            .map_err(|_| Failure::Unavailable)?;
         let status = response.status();
         let headers = response.headers().clone();
         let limits = Limits {
@@ -502,13 +682,25 @@ impl Client {
                 .and_then(|seconds| DateTime::from_timestamp(seconds, 0)),
         };
         *self.limits.lock().unwrap_or_else(PoisonError::into_inner) = limits;
+        self.of_rest.store(of_rest, Ordering::Relaxed);
+        let used_up = of_rest
+            && limits.remaining == Some(0)
+            && !headers.contains_key(reqwest::header::RETRY_AFTER);
+        self.rest_used_up.store(used_up, Ordering::Relaxed);
         let limited = || Failure::Limited {
             until: wait_until(&headers, limits),
         };
 
         match status {
-            StatusCode::OK => Ok(Answer {
+            StatusCode::OK => Ok(Received {
+                status,
                 body: body_of(response).await?,
+                headers,
+                limits,
+            }),
+            StatusCode::NOT_MODIFIED if part.is_some() => Ok(Received {
+                status,
+                body: Vec::new(),
                 headers,
                 limits,
             }),
@@ -523,8 +715,15 @@ impl Client {
                             .to_ascii_lowercase()
                             .contains("rate limit")
                     });
-                Err(if told { limited() } else { Failure::Refused })
+                Err(if told {
+                    limited()
+                } else {
+                    part.map_or(Failure::Refused, Failure::Denied)
+                })
             }
+            StatusCode::NOT_FOUND if part.is_some() => Err(Failure::Gone),
+            // A 304 is taken above.
+            status if part.is_some() && status.is_redirection() => Err(Failure::Moved),
             StatusCode::REQUEST_TIMEOUT => Err(Failure::Unavailable),
             status if status.is_server_error() => Err(Failure::Unavailable),
             _ => Err(Failure::Invalid),
@@ -584,10 +783,92 @@ impl Client {
     }
 }
 
-struct Answer {
+struct Received {
+    status: StatusCode,
     headers: HeaderMap,
     limits: Limits,
     body: Vec<u8>,
+}
+
+/// The path of the runs of a repository. A name that is not of the form `owner/name` could
+/// lead elsewhere, and is not asked for.
+fn runs_path(full_name: &str) -> Result<String, Failure> {
+    let fits = |part: &str| {
+        !matches!(part, "" | "." | "..")
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+    };
+    match full_name.split_once('/') {
+        Some((owner, name)) if fits(owner) && fits(name) => {
+            Ok(format!("/repos/{owner}/{name}/actions/runs"))
+        }
+        _ => Err(Failure::Invalid),
+    }
+}
+
+/// A run as GitHub's REST gives it, in an answer or a message. `None` when it cannot be read.
+pub(super) fn run_of(value: Value) -> Option<RunAnswer> {
+    #[derive(Deserialize)]
+    struct Run {
+        id: i64,
+        workflow_id: i64,
+        name: Option<String>,
+        display_title: Option<String>,
+        run_number: i64,
+        run_attempt: Option<i32>,
+        event: String,
+        head_branch: Option<String>,
+        head_repository: Option<Head>,
+        repository: Option<Head>,
+        head_sha: String,
+        status: String,
+        conclusion: Option<String>,
+        created_at: DateTime<Utc>,
+        run_started_at: Option<DateTime<Utc>>,
+        updated_at: DateTime<Utc>,
+    }
+    #[derive(Deserialize)]
+    struct Head {
+        id: Option<i64>,
+    }
+
+    // Without the error, which quotes the answer.
+    let run: Run = serde_json::from_value(value).ok()?;
+    if run.head_sha.is_empty() || run.head_sha.len() > MAX_COMMIT_CHARS {
+        return None;
+    }
+    let told = match run.status.as_str() {
+        "completed" => run.conclusion.as_deref().unwrap_or_default(),
+        status => status,
+    };
+    let state = match told {
+        "queued" | "requested" | "waiting" | "pending" => "queued",
+        "in_progress" => "running",
+        "success" => "success",
+        "failure" | "timed_out" | "startup_failure" => "failure",
+        "cancelled" => "cancelled",
+        "skipped" => "skipped",
+        "action_required" => "action_required",
+        _ => "neutral",
+    };
+    Some(RunAnswer {
+        id: run.id,
+        workflow_id: run.workflow_id,
+        workflow: run.name.unwrap_or_default(),
+        title: run.display_title,
+        number: run.run_number,
+        attempt: run.run_attempt.unwrap_or(1),
+        event: run.event,
+        branch: run.head_branch,
+        head_repository: run.head_repository.and_then(|head| head.id),
+        repository: run.repository.and_then(|repository| repository.id),
+        commit: run.head_sha,
+        state,
+        created_at: run.created_at,
+        started_at: run.run_started_at,
+        updated_at: run.updated_at,
+    })
 }
 
 async fn body_of(mut response: reqwest::Response) -> Result<Vec<u8>, Failure> {

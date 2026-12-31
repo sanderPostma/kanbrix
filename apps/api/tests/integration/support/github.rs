@@ -2,7 +2,8 @@
 //! repositories that it holds, and can be told to give one other answer.
 
 use std::{
-    collections::VecDeque,
+    collections::{hash_map::DefaultHasher, VecDeque},
+    hash::{Hash, Hasher},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
@@ -31,6 +32,10 @@ pub struct Repository {
     pub pushed_at: Option<String>,
     pub pull_requests: Vec<Value>,
     pub branches: Vec<Value>,
+    /// Runs of Actions as GitHub's REST gives them.
+    pub runs: Vec<Value>,
+    /// Whether the token may read Actions.
+    pub actions: bool,
 }
 
 impl Repository {
@@ -44,6 +49,8 @@ impl Repository {
             pushed_at: Some("2026-12-01T10:00:00Z".into()),
             pull_requests: Vec::new(),
             branches: Vec::new(),
+            runs: Vec::new(),
+            actions: true,
         }
     }
 
@@ -190,6 +197,8 @@ struct Held {
     tokens: Vec<String>,
     /// Limit, remaining and reset, as the headers of the usual answers say.
     limits: (i64, i64, i64),
+    /// Those of REST, when they are not the same.
+    core_limits: Option<(i64, i64, i64)>,
     asked: Vec<Asked>,
     next: VecDeque<Answer>,
 }
@@ -209,6 +218,7 @@ impl FakeGitHub {
             repositories: Vec::new(),
             tokens: Vec::new(),
             limits: (5000, 4999, reset),
+            core_limits: None,
             asked: Vec::new(),
             next: VecDeque::new(),
         }));
@@ -239,6 +249,11 @@ impl FakeGitHub {
 
     pub fn remove(&self, id: i64) {
         self.held().repositories.retain(|held| held.id != id);
+    }
+
+    /// The limits of REST alone, which GitHub counts apart from those of GraphQL.
+    pub fn set_core_limits(&self, limit: i64, remaining: i64, reset: i64) {
+        self.held().core_limits = Some((limit, remaining, reset));
     }
 
     pub fn set_limits(&self, limit: i64, remaining: i64, reset: i64) {
@@ -279,7 +294,12 @@ async fn answer(State(held): State<Arc<Mutex<Held>>>, request: Request) -> Respo
     }
     let held = held.lock().unwrap();
     let mut response = usual(&held, &asked);
-    let (limit, remaining, reset) = held.limits;
+    let graphql = asked.path == "/graphql";
+    let (limit, remaining, reset) = held.core_limits.filter(|_| !graphql).unwrap_or(held.limits);
+    response.headers_mut().insert(
+        "x-ratelimit-resource",
+        if graphql { "graphql" } else { "core" }.parse().unwrap(),
+    );
     for (name, value) in [
         ("x-ratelimit-limit", limit),
         ("x-ratelimit-remaining", remaining),
@@ -304,8 +324,106 @@ fn usual(held: &Held, asked: &Asked) -> Response {
         ("GET", "/user") => Json(json!({"login": "jane-doe"})).into_response(),
         ("GET", "/user/repos") => repositories(held, &asked.query),
         ("POST", "/graphql") => Json(graphql(held, &asked.body)).into_response(),
+        ("GET", path) => actions(held, path, asked),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+/// `GET /repos/{full_name}/actions/runs`, newest first, and `.../runs/{id}`. As at GitHub, a
+/// search with `created` gives no more than 1,000 results.
+fn actions(held: &Held, path: &str, asked: &Asked) -> Response {
+    let found = path.strip_prefix("/repos/").and_then(|rest| {
+        let (name, rest) = rest.split_once("/actions/runs")?;
+        let repository = held
+            .repositories
+            .iter()
+            .find(|held| held.full_name == name)?;
+        Some((repository, rest.strip_prefix('/')))
+    });
+    let Some((repository, id)) = found else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !repository.actions {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Some(id) = id {
+        let run = repository
+            .runs
+            .iter()
+            .find(|run| run["id"] == id.parse::<i64>().unwrap_or_default());
+        return run.map_or_else(
+            || StatusCode::NOT_FOUND.into_response(),
+            |run| Json(run.clone()).into_response(),
+        );
+    }
+    let size = parameter(&asked.query, "per_page").map_or(30, |size| size.parse().unwrap());
+    let page: usize = parameter(&asked.query, "page").map_or(1, |page| page.parse().unwrap());
+    let mut runs: Vec<&Value> = repository.runs.iter().collect();
+    let created = |run: &Value| run["created_at"].as_str().unwrap_or_default().to_owned();
+    runs.sort_by_key(|run| std::cmp::Reverse((created(run), run["id"].as_i64())));
+    if let Some(range) = parameter(&asked.query, "created") {
+        let (from, until) = if let Some(until) = range.strip_prefix("<=") {
+            (None, Some(until))
+        } else if let Some(from) = range.strip_prefix(">=") {
+            (Some(from), None)
+        } else {
+            let (from, until) = range.split_once("..").unwrap();
+            (Some(from), Some(until))
+        };
+        runs.retain(|run| {
+            let at = created(run);
+            from.is_none_or(|from| at.as_str() >= from)
+                && until.is_none_or(|until| at.as_str() <= until)
+        });
+        runs.truncate(1000);
+    }
+    let total = runs.len();
+    let more = page * size < total;
+    let runs: Vec<&Value> = runs
+        .into_iter()
+        .skip((page - 1) * size)
+        .take(size)
+        .collect();
+    let body = json!({"total_count": total, "workflow_runs": runs}).to_string();
+    let mut hasher = DefaultHasher::new();
+    body.hash(&mut hasher);
+    let etag = format!("W/\"{:x}\"", hasher.finish());
+    let known = asked
+        .headers
+        .get(header::IF_NONE_MATCH)
+        .is_some_and(|known| known == etag.as_str());
+    let mut response = if known {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+    };
+    response
+        .headers_mut()
+        .insert(header::ETAG, etag.parse().unwrap());
+    if more {
+        let next = format!(
+            "<https://api.github.com{path}?page={}>; rel=\"next\"",
+            page + 1
+        );
+        response
+            .headers_mut()
+            .insert(header::LINK, next.parse().unwrap());
+    }
+    response
+}
+
+/// The value of a parameter of the query string, with its escapes resolved.
+pub fn parameter(query: &str, name: &str) -> Option<String> {
+    let value = query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))?;
+    Some(
+        value
+            .replace("%3C", "<")
+            .replace("%3D", "=")
+            .replace("%3E", ">")
+            .replace("%3A", ":"),
+    )
 }
 
 fn scripted(answer: Answer) -> Response {

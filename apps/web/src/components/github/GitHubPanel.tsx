@@ -80,7 +80,7 @@ export function GitHubPanel({ workspaceId }: { workspaceId: string }) {
     <section className="space-y-4 rounded-xl border border-border/70 bg-card p-5 shadow-[var(--shadow-sm)]">
       <div>
         <h2 ref={heading} tabIndex={-1} className="text-base font-semibold">GitHub</h2>
-        <p className="mt-0.5 text-xs text-muted-foreground">Shows the branches and pull requests of an issue.</p>
+        <p className="mt-0.5 text-xs text-muted-foreground">Shows the branches, pull requests and builds of an issue.</p>
       </div>
       {!q.data ? (
         q.isError ? (
@@ -96,7 +96,7 @@ export function GitHubPanel({ workspaceId }: { workspaceId: string }) {
           {q.data.connections.length > 0 && (
             <>
               <p className="text-xs text-muted-foreground">
-                Everyone who can read an issue sees the names of its branches and pull requests, also of private repositories.
+                Everyone who can read an issue sees the names of its branches and pull requests and the titles of its builds, also of private repositories.
               </p>
               {q.data.connections.map(connection => (
                 <ConnectionCard

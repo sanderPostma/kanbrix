@@ -1,6 +1,6 @@
 -- ============================================================================
 -- Kanbrix Complete MariaDB 10.11+ / 11.x Compatibility Schema
--- Auto-generated from 59 PostgreSQL migrations in apps/api/migrations/
+-- Auto-generated from 60 PostgreSQL migrations in apps/api/migrations/
 -- Regenerate with: node scripts/generate-mariadb-schema.mjs
 -- ============================================================================
 
@@ -10,7 +10,7 @@ SET foreign_key_checks = 0;
 SET sql_mode = 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION,ANSI_QUOTES';
 
 -- SQLx migrations ledger (pre-populated so kanbrix-api via kanbrix-mariadb-bridge
--- recognizes all 59 schema revisions as applied).
+-- recognizes all 60 schema revisions as applied).
 CREATE TABLE IF NOT EXISTS _sqlx_migrations (
     version BIGINT PRIMARY KEY,
     description TEXT NOT NULL,
@@ -1780,6 +1780,71 @@ ALTER TABLE github_repositories
 CREATE INDEX IF NOT EXISTS github_deliveries_repository_idx
     ON github_deliveries (connection_id, github_repository_id, sequence);
 
+-- Migration: 20261231100000_github_runs.sql
+CREATE TABLE IF NOT EXISTS github_runs (
+    repository_id CHAR(36) NOT NULL REFERENCES github_repositories(id) ON DELETE CASCADE,
+    run_id BIGINT NOT NULL,
+    workflow_id BIGINT NOT NULL,
+    workflow VARCHAR(255) NOT NULL,
+    title TEXT,
+    number BIGINT NOT NULL,
+    attempt INTEGER NOT NULL,
+    event VARCHAR(64) NOT NULL,
+    branch VARCHAR(255),
+    
+    head_repository_id BIGINT,
+    commit_id VARCHAR(64) NOT NULL,
+    state VARCHAR(16) NOT NULL CHECK (state IN ('queued', 'running', 'success', 'failure',
+        'cancelled', 'skipped', 'neutral', 'action_required')),
+    created_at DATETIME(6) NOT NULL,
+    started_at DATETIME(6),
+    updated_at DATETIME(6) NOT NULL,
+    
+    asked_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    PRIMARY KEY (repository_id, run_id)
+)
+  ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE INDEX IF NOT EXISTS github_runs_commit_idx ON github_runs (repository_id, commit_id);
+
+CREATE INDEX IF NOT EXISTS github_runs_branch_idx ON github_runs (repository_id, branch);
+
+CREATE INDEX IF NOT EXISTS github_runs_created_idx ON github_runs (repository_id, created_at);
+
+CREATE INDEX IF NOT EXISTS github_pull_requests_target_idx
+    ON github_pull_requests (repository_id, target_branch);
+
+ALTER TABLE github_repositories
+    
+    ADD COLUMN IF NOT EXISTS runs_etag TEXT,
+    
+    ADD COLUMN IF NOT EXISTS runs_newest_at DATETIME(6),
+    
+    ADD COLUMN IF NOT EXISTS runs_oldest_at DATETIME(6),
+    ADD COLUMN IF NOT EXISTS runs_history_page INTEGER NOT NULL DEFAULT 1,
+    ADD COLUMN IF NOT EXISTS runs_done_at DATETIME(6),
+    
+    
+    ADD COLUMN IF NOT EXISTS runs_checked_at DATETIME(6),
+    ADD COLUMN IF NOT EXISTS runs_week_until DATETIME(6),
+    ADD COLUMN IF NOT EXISTS runs_week_page INTEGER NOT NULL DEFAULT 1,
+    
+    ADD COLUMN IF NOT EXISTS runs_listed_at DATETIME(6),
+    
+    ADD COLUMN IF NOT EXISTS runs_turn_at DATETIME(6),
+    
+    ADD COLUMN IF NOT EXISTS runs_error VARCHAR(32),
+    
+    
+    ADD COLUMN IF NOT EXISTS runs_attempts INTEGER NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS runs_history_attempts INTEGER NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS runs_history_next_at DATETIME(6),
+    
+    ADD COLUMN IF NOT EXISTS runs_next_at DATETIME(6),
+    
+    ADD COLUMN IF NOT EXISTS runs_event_at DATETIME(6),
+    ADD COLUMN IF NOT EXISTS pull_event_at DATETIME(6);
+
 -- ============================================================================
 -- MariaDB Stored Functions (PostgreSQL compatibility equivalents)
 -- ============================================================================
@@ -1891,5 +1956,6 @@ INSERT IGNORE INTO _sqlx_migrations (version, description, success, checksum, ex
 INSERT IGNORE INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (20261223110000, 'quiet imports', 1, UNHEX('51cee53551681709acbf74060e19b01036262252733b04f75243480c8f5258ba1e79e1fd9e3ff598afa888ce02344e2c'), 0);
 INSERT IGNORE INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (20261229100000, 'github development', 1, UNHEX('d222093caf24a1a276fd68e9548b5088428d07e979bec48a205a5d861c1b89f3325b4847d3060f4f80e57708602e8e43'), 0);
 INSERT IGNORE INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (20261230100000, 'github token', 1, UNHEX('bcfb559f59019ef24e28c64f5a6d92e2f87c4dd10e57eee462e0393ae259d3ec55cbbcf6a9601406b85e5b7c5015c029'), 0);
+INSERT IGNORE INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (20261231100000, 'github runs', 1, UNHEX('af1ddd4649cd148c20208461b29cee8b36212373544b71b48809ee1d73899fbbce4bee56319684383a460c1850c422d8'), 0);
 
 SET foreign_key_checks = 1;

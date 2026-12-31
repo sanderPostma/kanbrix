@@ -1,6 +1,6 @@
 # Link GitHub to Kanbrix issues
 
-Kanbrix shows the branches and pull requests of an issue, from GitHub and from Kanbrix's own repositories, in one window. Open the issue, open the **Development** panel and select **Show all**. Kanbrix learns about GitHub with an access token, through a webhook, or both. It only reads from GitHub and changes nothing there. The branches and pull requests of an open issue update by themselves when Kanbrix learns of a change.
+Kanbrix shows the branches, pull requests and builds of an issue, from GitHub and from Kanbrix's own repositories, in one window. Open the issue, open the **Development** panel and select **Show all**. Kanbrix learns about GitHub with an access token, through a webhook, or both. It only reads from GitHub and changes nothing there. The branches, pull requests and builds of an open issue update by themselves when Kanbrix learns of a change.
 
 ## Which way to choose
 
@@ -35,11 +35,11 @@ Where the key goes:
 The server has to reach `https://api.github.com`.
 
 1. In Kanbrix, open **Settings → Integrations** and find **GitHub**. Enter a **Name** that says what the connection is for. **Access token** is ticked.
-2. Select **Make a token on GitHub**. The page that opens has a name and the two permissions filled in.
+2. Select **Make a token on GitHub**. The page that opens has a name and the three permissions filled in.
 3. Choose the **Resource owner**: your account, or the organization whose repositories you want. A token has one owner, so each organization needs its own connection.
 4. Choose an **Expiration**.
 5. Under **Repository access**, choose the repositories.
-6. Under the repository permissions, check that **Contents** and **Pull requests** are both **Read-only**. Kanbrix needs nothing else that you have to choose.
+6. Under the repository permissions, check that **Contents**, **Pull requests** and **Actions** are all **Read-only**. Kanbrix needs nothing else that you have to choose. **Actions** is only for builds: without it, branches and pull requests work all the same.
 7. Make the token, copy it and paste it into **Token** in Kanbrix.
 8. Choose the **History** and select **Connect**.
 9. Tick the repositories that you want under the connection. Kanbrix starts to load them.
@@ -48,7 +48,7 @@ The server has to reach `https://api.github.com`.
 
 **A classic token** (`ghp_`) with the scope `repo` works too. It can also change code on GitHub; Kanbrix only reads, and warns you as long as the connection uses one. An organization can refuse classic tokens, or ask you to authorize the token for its single sign-on first.
 
-**What Kanbrix asks GitHub.** It only reads: who owns the token and when it expires, the list of repositories that the token reads, and for each ticked repository its name, visibility, default branch and last push, its pull requests with their reviews, and its branches with their last commit. Descriptions of pull requests are read for keys and not stored. (A message of a [webhook](#connect-with-a-webhook) is kept whole until Kanbrix has handled it, normally a few seconds.) Kanbrix leaves a fifth of GitHub's hourly limit free and waits when GitHub asks it to.
+**What Kanbrix asks GitHub.** It only reads: who owns the token and when it expires, the list of repositories that the token reads, and for each ticked repository its name, visibility, default branch and last push, its pull requests with their reviews, its branches with their last commit, and its GitHub Actions runs. Descriptions of pull requests are read for keys and not stored. (A message of a [webhook](#connect-with-a-webhook) is kept whole until Kanbrix has handled it, normally a few seconds.) Kanbrix leaves a fifth of GitHub's hourly limit free and waits when GitHub asks it to.
 
 The token is stored encrypted and is not shown again.
 
@@ -62,7 +62,7 @@ The token is stored encrypted and is not shown again.
 2. Kanbrix shows **Add the webhook on GitHub** with a **Payload URL** and a **Secret**. Copy both. The secret is not shown again.
 3. On GitHub, open **Settings → Webhooks → Add webhook** of the repository or the organization.
 4. Enter the address as **Payload URL** and the secret as **Secret**. Set **Content type** to **application/json**.
-5. Choose **Let me select individual events** and tick **Pull requests**, **Pull request reviews**, **Pushes**, **Branch or tag creation**, **Branch or tag deletion** and **Repositories**.
+5. Choose **Let me select individual events** and tick **Pull requests**, **Pull request reviews**, **Pushes**, **Branch or tag creation**, **Branch or tag deletion**, **Repositories** and **Workflow runs**. **Workflow runs** is only for builds.
 6. Leave **Active** ticked and select **Add webhook**. In Kanbrix, select **I have saved the secret**.
 7. When a repository appears under the connection, tick it.
 
@@ -72,7 +72,7 @@ Without a token, **repositories** appear after their first message. The first me
 
 ## Repositories
 
-**Repositories start unticked,** and Kanbrix stores nothing about their branches and pull requests until you tick them. With a token, ticking loads the repository. With a webhook alone, only messages that arrive after that are used: a branch or pull request from before appears when something happens to it, for example a push or a new title.
+**Repositories start unticked,** and Kanbrix stores nothing about their branches, pull requests and builds until you tick them. With a token, ticking loads the repository. With a webhook alone, only messages that arrive after that are used: a branch or pull request from before appears when something happens to it, for example a push or a new title.
 
 **A repository belongs to one connection.** A second connection of the workspace whose token reads it names it under **Already connected elsewhere**. While it is ticked, or the token of its connection reads it, it stays there. Otherwise a message of another webhook moves it to that connection. To move it yourself:
 
@@ -81,7 +81,7 @@ Without a token, **repositories** appear after their first message. The first me
 
 ## History
 
-With a token, Kanbrix loads the pull requests of a ticked repository that changed in the last **3 months** or **12 months**, or **Everything**. An older pull request is left out, also an open one, until it changes. All branches that exist are loaded, whatever the period. A new connection starts with the period that you chose; 12 months when you add a token to an existing one.
+With a token, Kanbrix loads the pull requests of a ticked repository that changed in the last **3 months** or **12 months**, or **Everything**. An older pull request is left out, also an open one, until it changes. All branches that exist are loaded, whatever the period. Builds are loaded as far back as the period. A new connection starts with the period that you chose; 12 months when you add a token to an existing one.
 
 Select **Load history again** to read all ticked repositories of the connection once more and to choose the period. You need it for a longer period, and for pull requests that name a project that you created or imported after they were loaded. Branches of such a project are found within about an hour by themselves. Nothing that is stored is lost, also with a shorter period. Loading history moves no issue and notifies nobody.
 
@@ -143,6 +143,23 @@ A branch names its pull request. A branch with commits after its merged pull req
 - **Issues created later** find their branches and pull requests. The project has to exist when Kanbrix hears of them. After you create a project, a pull request that already named its key is found once something happens to it, or with a token when you [load the history again](#history).
 - Deleted branches are not listed. Their pull requests stay.
 
+## Builds
+
+The **Builds** tab of the window lists the GitHub Actions runs and the Kanbrix Actions runs of the issue: the workflow, the run number, the pull request or branch, the result, how long it ran and when. Failed and running builds come first. Skipped builds are in a closed list below and are not counted on the tab. The overview says for each pull request and branch whether the builds of its newest commit failed, are running or passed; after a merge, this is the newest commit before the merge.
+
+A build belongs to the issue when it belongs to a pull request or branch that is linked to it, in the same repository. One under **Mentioned in** or **Removed** brings no builds.
+
+- A build of the newest commit of a pull request belongs to it.
+- A build of its merge commit belongs to it when a push, another workflow (`workflow_run`) or a person (`workflow_dispatch`) started it. Others run at that commit by chance, such as a scheduled build, and are left out.
+- A build of the branch belongs to it too, after a merge only one from before it. A shared branch is left out here: the default branch, and any branch that a pull request of the repository goes into, such as `develop`. Its builds are about other work as well. So a pull request from `develop` to `main` shows only the builds of its own commits.
+- A branch of the same name in a fork is another branch.
+
+For each workflow and what started it, such as a push, a pull request or a schedule, only the newest run is listed for a pull request or branch, and after a merge the newest one since. So a push build that passed does not hide a failed pull request build. Where two builds would look alike, each says what started it. A newer run that was skipped does not hide one that was not. A build never closes or moves an issue.
+
+**How soon a build shows.** With a webhook, at once. With a token alone, a new build and the end of a running one show within about 5 minutes; when many builds run at once, some take a few turns longer. A re-run of a build from the last 7 days shows within about an hour. A re-run of an older one shows with a webhook, or after [Load history again](#history).
+
+**What it needs.** A fine-grained token needs the repository permission **Actions**, **Read-only**; a classic token with the scope `repo` has it. A webhook needs the event **Workflow runs**. For a token or webhook that lacks this, add it on GitHub: the permissions of the token, or the events under **Settings → Webhooks** of the repository or organization. The **Builds** tab names each repository whose builds are missing and why.
+
 ## Correct a link
 
 In the window, select **Not this issue** next to a pull request or branch that does not belong there. **Undo** in the notice takes it back. Later, open **Removed** at the bottom of the window and select **Show again**.
@@ -161,7 +178,7 @@ A pull request on GitHub never moves an issue to another status.
 
 Every admin of the workspace sees in the settings the names of all repositories that the token of a connection reads, private ones too, also before any is ticked. Give a token only the repositories whose names they may know.
 
-Everyone who can read an issue sees the names of its repositories and branches, also of private GitHub repositories. They also see pull request titles, authors and reviewers, and the first line and author of a branch's last commit. Tick a repository only when that is acceptable.
+Everyone who can read an issue sees the names of its repositories and branches, also of private GitHub repositories. They also see pull request titles, authors and reviewers, the first line and author of a branch's last commit, and of builds the workflow name, the title (often the first line of a commit message), the number and the result. Tick a repository only when that is acceptable.
 
 Kanbrix's own repositories are different: a reader sees only those of projects they may see.
 
@@ -169,9 +186,9 @@ Kanbrix's own repositories are different: a reader sees only those of projects t
 
 | Action | What happens to the data |
 | --- | --- |
-| **Untick** a repository | Its stored branches and pull requests are deleted. The repository stays in the list. Ticked again, it is loaded again with a token; with a webhook alone, nothing comes back until new messages arrive |
+| **Untick** a repository | Its stored branches, pull requests and builds are deleted. The repository stays in the list. Ticked again, it is loaded again with a token; with a webhook alone, nothing comes back until new messages arrive |
 | **Add access token** | Ticked repositories that the token reads are loaded |
-| **Replace token** | What is stored stays, and loading goes on where it was. Repositories that the new token does not read are no longer asked for; without a webhook, the unticked ones leave the list |
+| **Replace token** | What is stored stays, and loading goes on where it was, but the builds are loaded from the start again. Repositories that the new token does not read are no longer asked for; without a webhook, the unticked ones leave the list |
 | **Remove token** (with a webhook) | What is stored stays; only the webhook tells of changes. A new token loads the history again. Delete the old token on GitHub |
 | **Add webhook** (with a token) | Changes arrive at once. Enter the address and secret on GitHub |
 | **Remove webhook** (with a token) | What is stored stays. Messages are refused, and Kanbrix asks every 5 minutes. Remove the webhook on GitHub too |
@@ -199,6 +216,7 @@ With a webhook, start with its **Recent Deliveries** on GitHub. With a token, st
 | **GitHub asks to wait; try again later** | GitHub's limit for the account of the token, which all its tokens share, is used up or nearly so | Wait until the time that the connection names, usually less than an hour. Loading goes on by itself |
 | Connecting, replacing a token or **Refresh list** ends in a time-out | With thousands of repositories Kanbrix needs minutes for the list, longer than your proxy waits | Give your proxy a longer read time-out, such as 10 minutes. For ingress-nginx, set the annotation `nginx.ingress.kubernetes.io/proxy-read-timeout: "600"` (Helm: `ingress.annotations`). `deploy/nginx.conf` and the example in [Manual install](https://github.com/toozuuu/kanbrix/blob/main/docs/MANUAL-INSTALL.md) already wait 10 minutes |
 | A branch or pull request is missing | The repository is not ticked. With a token: it is older than the history, or less than 5 minutes new. With a webhook alone: nothing happened to it since the tick, or an event is not ticked on GitHub | Tick them; **Load history again** with a longer period; push or edit the title |
+| Builds are missing, or the **Builds** tab says why | The token lacks **Actions**, **Read-only**; the webhook lacks **Workflow runs**; the builds are still loading; or the build is of a shared branch | See [Builds](#builds). After you add the permission, Kanbrix asks again within an hour |
 | It is not at the expected issue | The key is not in the branch name or title, or someone removed it | Look under **Mentioned in** and **Removed** |
 | Kanbrix says it cannot read a connection's secret | `SECRETS_ENCRYPTION_KEY` is missing or has changed | Restore the old key, or set a new one, select **Make a new secret** and enter it on GitHub |
 | **Could not read the branches of** a repository | Kanbrix's own repository could not be read, or not in time. Its branches are missing from the window; its pull requests are there | Open the issue again. If it stays, see the server's log, which names the repository once an hour |

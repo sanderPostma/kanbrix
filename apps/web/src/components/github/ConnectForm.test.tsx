@@ -53,12 +53,13 @@ describe("the form for a new connection", () => {
     expect(url.searchParams.get("description")).toBeTruthy();
     expect(url.searchParams.get("contents")).toBe("read");
     expect(url.searchParams.get("pull_requests")).toBe("read");
+    expect(url.searchParams.get("actions")).toBe("read");
     expect(link).toHaveAttribute("target", "_blank");
     expect(link).toHaveAttribute("rel", "noreferrer");
     const steps = screen.getByRole("list", { name: "Steps for an access token" });
     expect(within(steps).getAllByRole("listitem")).toHaveLength(3);
     expect(steps).toHaveTextContent("Choose the resource owner and the repositories");
-    expect(steps).toHaveTextContent("Contents and Pull requests, both Read-only");
+    expect(steps).toHaveTextContent("Contents, Pull requests and Actions, all Read-only");
     expect(steps).toHaveTextContent("Kanbrix only reads");
     expect(steps).toHaveTextContent("organization may have to approve");
   });
