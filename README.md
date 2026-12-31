@@ -12,7 +12,7 @@
 
 Run Kanban & Scrum boards, shareable docs, native Git hosting, AI-reviewed pull requests, self-hosted CI/CD runners, an OCI/npm/Cargo registry, Keycloak SSO, SCIM 2.0, and an MCP server on a $4/mo VPS or Kubernetes—with **zero per-seat fees** and **no enterprise paywall** under AGPL-3.0.
 
-[Live Demo](https://toozuuu.github.io/kanbrix/#demo) · [15s Quick Start](#quick-start) · [Manual Install (No Docker)](docs/MANUAL-INSTALL.md) · [WASM UI (Zero npm)](docs/WASM-FRONTEND.md) · [MariaDB Bridge](docs/MARIADB.md) · [Caching](docs/CACHING.md) · [Compare vs Jira & Linear](docs/COMPARE.md) · [Import from Jira](docs/IMPORT-FROM-JIRA.md) · [MCP for AI Agents](docs/MCP.md) · [Roadmap](docs/ROADMAP.md)
+[Live Demo](https://toozuuu.github.io/kanbrix/#demo) · [15s Quick Start](#quick-start) · [Manual Install (No Docker)](docs/MANUAL-INSTALL.md) · [WASM UI (Zero npm)](docs/WASM-FRONTEND.md) · [MariaDB Bridge](docs/MARIADB.md) · [Caching](docs/CACHING.md) · [Compare vs Jira & Linear](docs/COMPARE.md) · [Import from Jira](docs/IMPORT-FROM-JIRA.md) · [GitHub Link](docs/GITHUB.md) · [MCP for AI Agents](docs/MCP.md) · [Roadmap](docs/ROADMAP.md)
 
 </div>
 
@@ -202,11 +202,12 @@ Boards refresh when teammates change issues. Dashboard reports cover up to 90 da
 - **Organization settings** — Draft branding, calendars, issue forms, roles, and templates; publish revisions; export/import history
 - **Built-in AI Bot** — Configure OpenAI, Grok (xAI), OpenRouter, or custom OpenAI-compatible endpoints under Settings → Integrations for ticket assistance and `@bot` auto-replies
 - **Webhooks & automation** — Manage destinations and rules under Settings → Integrations (env-based destinations still supported)
+- **GitHub link** — Show the branches and pull requests of an issue, set up with a webhook under Settings → Integrations ([guide](docs/GITHUB.md))
 - **Email** — Configure SMTP/provider under Settings for invitations and password reset
 - **OIDC SSO & Keycloak** — Set `OIDC_ISSUER` and `OIDC_CLIENT_ID` (see `.env.example`), or run `docker compose -f docker-compose.yml -f docker-compose.keycloak.yml up --build` for a pre-configured Keycloak stack with Single Logout and optional role sync ([Keycloak guide](docs/KEYCLOAK.md))
 - **Attachments** — Local volume by default; set `STORAGE_BACKEND=s3` for S3-compatible storage
 
-Details: [Deployment](docs/DEPLOYMENT.md) · [Manual Install (No Docker)](docs/MANUAL-INSTALL.md) · [Caching (In-Memory + Redis)](docs/CACHING.md) · [MariaDB Bridge](docs/MARIADB.md) · [WASM Frontend (Zero npm)](docs/WASM-FRONTEND.md) · [Keycloak](docs/KEYCLOAK.md) · [Architecture](docs/ARCHITECTURE.md) · [API](docs/API.md)
+Details: [Deployment](docs/DEPLOYMENT.md) · [Manual Install (No Docker)](docs/MANUAL-INSTALL.md) · [Caching (In-Memory + Redis)](docs/CACHING.md) · [MariaDB Bridge](docs/MARIADB.md) · [WASM Frontend (Zero npm)](docs/WASM-FRONTEND.md) · [Keycloak](docs/KEYCLOAK.md) · [GitHub Link](docs/GITHUB.md) · [Architecture](docs/ARCHITECTURE.md) · [API](docs/API.md)
 
 ## Development
 

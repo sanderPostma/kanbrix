@@ -3,7 +3,7 @@ import {api, ApiError} from "./lib/api";
 import { isUuid, issueIdFromLink, issuePath } from "./lib/issueLinks";
 import { useWorkflow } from "./context/useWorkflow";
 import { useConfiguration } from "./context/useConfiguration";
-import { useState, useEffect, useMemo, useCallback, lazy, Suspense } from "react";
+import { useState, useEffect, useMemo, useRef, useCallback, lazy, Suspense } from "react";
 import { AnimatePresence } from "motion/react";
 import { Routes, Route, Navigate, Link, useLocation, useMatch, useNavigate } from "react-router-dom";
 import { useAuth } from "./context/AuthContext";
@@ -12,7 +12,7 @@ import { Sidebar } from "./components/layout/Sidebar";
 import { Header } from "./components/layout/Header";
 import { OfflineBanner } from "./components/layout/OfflineBanner";
 import { ProjectSpinner } from "./components/ui/ProjectSpinner";
-import type { Issue, Project } from "./types";
+import type { Issue, Project, Workspace } from "./types";
 
 const DashboardPage = lazy(() => import("./pages/DashboardPage").then(m => ({ default: m.DashboardPage })));
 const MyWorkPage = lazy(() => import("./pages/MyWorkPage").then(m => ({ default: m.MyWorkPage })));
@@ -43,7 +43,88 @@ function accentStyle(hex:string):React.CSSProperties {
   const luminance=linear[0]*0.2126+linear[1]*0.7152+linear[2]*0.0722;
   return {"--brand-hue":String((hue*60+360)%360),"--brand-saturation":`${saturation*100}%`,"--brand-lightness":`${light*100}%`,"--brand-color":color,"--brand-foreground":luminance>0.179?"0 0% 0%":"0 0% 100%"} as React.CSSProperties;
 }
+async function loadProject(id: string) {
+  const project = await api.projects.get(id);
+  const workspace = await api.workspaces.get(project.workspace_id);
+  return { project, workspace };
+}
+
+function retryLinkedProject(count: number, error: Error) {
+  return count < 2 && !(error instanceof ApiError && [401, 403, 404].includes(error.status));
+}
+
+/**
+ * While the Code page's address names a project, that one is current everywhere in the layout,
+ * and choosing a project leads away from it. The choice itself is not changed by the address.
+ */
 export default function ProtectedLayout() {
+  const { user } = useAuth();
+  const { currentProject, currentWorkspace, setCurrentProject } = useWorkspace();
+  const navigate = useNavigate();
+  const location = useLocation();
+  const isCodePage = useMatch("/code") !== null;
+  const codeProjectParam = isCodePage ? new URLSearchParams(location.search).get("project") : null;
+  const codeProjectId = isUuid(codeProjectParam) ? codeProjectParam.toLowerCase() : null;
+  const linkedCodeProject = useQuery({
+    queryKey: ["linked-code-project", user?.id, codeProjectId],
+    queryFn: () => loadProject(codeProjectId!),
+    enabled: !!user && !!codeProjectId,
+    retry: retryLinkedProject,
+  });
+  const leaveProjectAddress = useCallback(() => {
+    const rest = new URLSearchParams(location.search);
+    for (const name of ["project", "repository", "pull"]) rest.delete(name);
+    navigate({ search: rest.toString() }, { replace: true });
+  }, [location.search, navigate]);
+  const shown = codeProjectId && linkedCodeProject.isSuccess ? linkedCodeProject.data : undefined;
+  const chooseProject = useCallback((project: Project | null) => {
+    setCurrentProject(project);
+    leaveProjectAddress();
+  }, [setCurrentProject, leaveProjectAddress]);
+  // The address also gives way to another workspace, which may have no project to choose.
+  const chosenWorkspace = useRef(currentWorkspace?.id);
+  useEffect(() => {
+    const id = currentWorkspace?.id;
+    if (!id) return;
+    const previous = chosenWorkspace.current;
+    chosenWorkspace.current = id;
+    if (!previous || previous === id || codeProjectParam === null) return;
+    leaveProjectAddress();
+  }, [currentWorkspace?.id, codeProjectParam, leaveProjectAddress]);
+  // A project named in the address also gives way to one chosen outside the layout.
+  const chosenProject = useRef(currentProject?.id);
+  useEffect(() => {
+    const id = currentProject?.id;
+    // Loading a workspace passes through having no project, which is not a choice.
+    if (!id) return;
+    const previous = chosenProject.current;
+    chosenProject.current = id;
+    if (!previous || previous === id || codeProjectParam === null) return;
+    leaveProjectAddress();
+  }, [currentProject?.id, codeProjectParam, leaveProjectAddress]);
+
+  return (
+    <ProjectScope project={shown?.project} workspace={shown?.workspace}
+      onProjectChange={shown && chooseProject}>
+      <Layout
+        codeProjectParam={codeProjectParam}
+        codeProjectId={codeProjectId}
+        codeProjectPending={linkedCodeProject.isPending}
+        codeProjectShown={!!shown}
+        chosenWorkspace={shown && (currentWorkspace ?? undefined)}
+      />
+    </ProjectScope>
+  );
+}
+
+function Layout({ codeProjectParam, codeProjectId, codeProjectPending, codeProjectShown, chosenWorkspace }: {
+  codeProjectParam: string | null;
+  codeProjectId: string | null;
+  codeProjectPending: boolean;
+  codeProjectShown: boolean;
+  /** For what lists the projects of the chosen workspace, while another one's project is shown. */
+  chosenWorkspace?: Workspace;
+}) {
   const { user, isLoading } = useAuth();
   const workflow=useWorkflow();
   const cfg=useConfiguration().data?.configuration;
@@ -101,13 +182,9 @@ export default function ProtectedLayout() {
   const docsProjectId = isUuid(docsProjectParam) ? docsProjectParam.toLowerCase() : null;
   const linkedDocsProject = useQuery({
     queryKey: ["linked-docs-project", user?.id, docsProjectId],
-    queryFn: async () => {
-      const project = await api.projects.get(docsProjectId!);
-      const workspace = await api.workspaces.get(project.workspace_id);
-      return { project, workspace };
-    },
+    queryFn: () => loadProject(docsProjectId!),
     enabled: !!user && !!docsProjectId,
-    retry: (count, error) => count < 2 && !(error instanceof ApiError && [401, 403, 404].includes(error.status)),
+    retry: retryLinkedProject,
   });
   const isProjectsPage = useMatch("/projects") !== null;
   const isSettingsPage = useMatch("/settings") !== null;
@@ -268,7 +345,9 @@ export default function ProtectedLayout() {
         />
         <OfflineBanner />
       <div className="app-shell-lock flex flex-1 min-h-0">
-        <Sidebar collapsed={sidebarCollapsed} onCollapsedChange={changeSidebarCollapsed} />
+        <ProjectScope workspace={chosenWorkspace}>
+          <Sidebar collapsed={sidebarCollapsed} onCollapsedChange={changeSidebarCollapsed} />
+        </ProjectScope>
         <main id="workspace-content" tabIndex={-1} className="min-w-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-y-contain px-4 py-4 sm:px-6 sm:py-6 lg:px-8 lg:py-6 [scrollbar-gutter:stable]">
           <Suspense fallback={<ProjectSpinner size="sm" message="Loading page…" />}>
             <Routes key={routesKey}>
@@ -301,7 +380,16 @@ export default function ProtectedLayout() {
                 }
               />
               <Route path="/projects" element={<ProjectsPage />} />
-              <Route path="/code" element={<CodePage />} />
+              <Route path="/code" element={
+                codeProjectParam === null
+                  ? <CodePage />
+                  : codeProjectId && codeProjectPending
+                    ? <ProjectSpinner size="sm" message="Loading repositories…" />
+                    : codeProjectShown
+                      // The page reads the address when it opens, so another one opens it anew.
+                      ? <CodePage key={location.search} />
+                      : <CodePage linkProblem="That project is unavailable or you don’t have access." />
+              } />
               <Route path="/packages" element={<PackagesPage />} />
               <Route path="/docs" element={
                 docsProjectParam === null
@@ -363,6 +451,7 @@ export default function ProtectedLayout() {
               issue={selectedIssue}
               linkedCommentId={isLinkedIssuePage ? linkedCommentId : undefined}
               onConnectCodingTool={() => setIsMcpConnectOpen(true)}
+              onLeave={() => setIssueSelection(null)}
               statuses={detailProject.id === currentProject?.id && !isLinkedIssuePage ? statuses : detailProject.statuses ?? []}
               onIssueUpdated={(updated) => {
                 updateSelectedIssue(updated);
@@ -379,11 +468,13 @@ export default function ProtectedLayout() {
         )}
 
         <Suspense key="command-palette" fallback={null}>
-          <CommandPalette
-            onToggle={() => setIsCommandPaletteOpen(open => !open)}
-            isOpen={isCommandPaletteOpen}
-            onClose={closeCommandPalette}
-          />
+          <ProjectScope workspace={chosenWorkspace}>
+            <CommandPalette
+              onToggle={() => setIsCommandPaletteOpen(open => !open)}
+              isOpen={isCommandPaletteOpen}
+              onClose={closeCommandPalette}
+            />
+          </ProjectScope>
         </Suspense>
 
         {isKeyboardShortcutsOpen && (

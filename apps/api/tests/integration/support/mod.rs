@@ -1,3 +1,4 @@
+pub mod log;
 pub mod mock_jira;
 
 use axum::{
@@ -5,7 +6,11 @@ use axum::{
     http::{header, Method, Request, StatusCode},
     Router,
 };
-use kanbrix_api::{common::state::AppState, config::AppConfig, routes::create_router};
+use kanbrix_api::{
+    common::{secrets::SecretsKey, state::AppState},
+    config::AppConfig,
+    routes::create_router,
+};
 use serde_json::Value;
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use tower::ServiceExt;
@@ -14,6 +19,20 @@ use uuid::Uuid;
 /// Tests that point `STORAGE_LOCAL_PATH` at a scratch directory hold this lock
 /// (through `ScratchStorage`), because the variable is process-wide.
 static ATTACHMENT_STORAGE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Unless the environment sets `GIT_REPOS_PATH`, points it at one scratch
+/// directory for the whole test process, so that tests do not write repositories
+/// into the checkout. The routers of this module call this before they can serve
+/// a request; a test that builds its own router and reaches git has to as well.
+fn use_scratch_git_repos() {
+    static SET: std::sync::Once = std::sync::Once::new();
+    SET.call_once(|| {
+        if std::env::var_os("GIT_REPOS_PATH").is_none() {
+            let root = std::env::temp_dir().join(format!("kanbrix-repos-{}", Uuid::new_v4()));
+            std::env::set_var("GIT_REPOS_PATH", root);
+        }
+    });
+}
 
 pub struct Fixture {
     pub user_id: Uuid,
@@ -48,6 +67,7 @@ pub fn test_router_with_backup_admin(pool: PgPool, backup_admin_user_id: Option<
 }
 
 pub fn test_router_with_config(pool: PgPool, config: AppConfig) -> Router {
+    use_scratch_git_repos();
     create_router(AppState::new(pool, config))
 }
 
@@ -81,7 +101,40 @@ pub fn test_config() -> AppConfig {
         system_email_from: None,
         system_email_api_url: None,
         system_email_domain: None,
+        secrets_key: Some(
+            SecretsKey::parse("dGVzdC1vbmx5LXNlY3JldHMta2V5LTMyLWJ5dGVzISE=").unwrap(),
+        ),
     }
+}
+
+/// The configuration was accepted: the API got as far as the database.
+pub const REACHED_DATABASE: &str = "PoolTimedOut";
+
+/// Starts the real API in an empty directory, with these settings and this `.env` file, and
+/// returns what it printed. The database is unreachable, so it stops either way.
+pub async fn start_api_with(settings: &[(&str, &str)], env_file: Option<&str>) -> String {
+    let directory = std::env::temp_dir().join(format!("kanbrix-start-{}", Uuid::new_v4()));
+    std::fs::create_dir(&directory).unwrap();
+    if let Some(content) = env_file {
+        std::fs::write(directory.join(".env"), content).unwrap();
+    }
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_kanbrix-api"));
+    command
+        .current_dir(&directory)
+        .env(
+            "DATABASE_URL",
+            "postgres://postgres@127.0.0.1:1/unreachable",
+        )
+        .env("SERVER_PORT", "0")
+        .env_remove("AUTH_ALLOW_REGISTRATION")
+        .env_remove("SECRETS_ENCRYPTION_KEY")
+        .envs(settings.iter().copied())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(60), command.output()).await;
+    std::fs::remove_dir_all(&directory).unwrap();
+    let output = output.expect("the API stops by itself").unwrap();
+    assert!(!output.status.success());
+    String::from_utf8(output.stderr).unwrap()
 }
 
 pub async fn json_request(
@@ -307,6 +360,59 @@ pub async fn webhook(app: &Router, pool: &PgPool, owner: &Fixture, payload: Valu
         StatusCode::OK,
     )
     .await
+}
+
+/// Makes `branch` from `main` in a Kanbrix repository, one commit ahead with a file of
+/// its own, committed at `date` or now.
+pub fn push_branch(workspace: Uuid, repository: Uuid, branch: &str, date: Option<&str>) {
+    let repo = kanbrix_api::domain::git::engine::repo_disk_path(workspace, repository);
+    let blob = git(&repo, &["hash-object", "-w", "--stdin"], branch, None);
+    let tree = git(
+        &repo,
+        &["mktree"],
+        &format!("100644 blob {blob}\t{}.txt\n", Uuid::new_v4()),
+        None,
+    );
+    let commit = git(&repo, &["commit-tree", &tree, "-p", "main"], "Work\n", date);
+    git(
+        &repo,
+        &["update-ref", &format!("refs/heads/{branch}"), &commit],
+        "",
+        None,
+    );
+}
+
+/// Runs git on a bare repository and returns its trimmed output.
+fn git(repo: &std::path::Path, args: &[&str], input: &str, date: Option<&str>) -> String {
+    use std::io::Write;
+
+    let mut command = std::process::Command::new("git");
+    command
+        .arg("--git-dir")
+        .arg(repo)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Jane Doe")
+        .env("GIT_AUTHOR_EMAIL", "jane@example.test")
+        .env("GIT_COMMITTER_NAME", "Jane Doe")
+        .env("GIT_COMMITTER_EMAIL", "jane@example.test")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped());
+    if let Some(date) = date {
+        command
+            .env("GIT_AUTHOR_DATE", date)
+            .env("GIT_COMMITTER_DATE", date);
+    }
+    let mut child = command.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "git {args:?} failed");
+    String::from_utf8(output.stdout).unwrap().trim().to_string()
 }
 
 pub async fn add_session(pool: &PgPool, user_id: Uuid, token: &str) {

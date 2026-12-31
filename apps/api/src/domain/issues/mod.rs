@@ -12,6 +12,7 @@ pub mod report;
 mod tracking;
 
 use crate::common::state::AppState;
+use crate::domain::development::{corrections, read};
 use axum::{
     routing::{delete, get, post},
     Router,
@@ -68,6 +69,12 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/{issue_id}/clone", post(interactions::clone_issue))
         .route("/{issue_id}/move", post(interactions::move_issue))
+        .route("/{issue_id}/development", get(read::get))
+        .route(
+            "/{issue_id}/development/corrections",
+            axum::routing::put(corrections::put).delete(corrections::delete),
+        )
+        .route("/{issue_id}/development/live", get(read::live))
 }
 
 pub fn project_routes() -> Router<AppState> {

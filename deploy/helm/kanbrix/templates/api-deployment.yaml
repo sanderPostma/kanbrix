@@ -54,6 +54,12 @@ spec:
                   name: {{ .Values.existingSecret }}
                   key: REDIS_URL
                   optional: true
+            - name: SECRETS_ENCRYPTION_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.existingSecret }}
+                  key: SECRETS_ENCRYPTION_KEY
+                  optional: true
             {{- else }}
             - name: DATABASE_URL
               value: {{ .Values.databaseUrl | quote }}

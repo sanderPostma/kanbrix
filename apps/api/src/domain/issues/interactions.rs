@@ -46,8 +46,8 @@ pub struct IssueKeySummary {
     pub identifier: String,
 }
 
-async fn ensure_issue_access(
-    pool: &sqlx::PgPool,
+pub(crate) async fn ensure_issue_access(
+    executor: impl sqlx::PgExecutor<'_>,
     issue_id: Uuid,
     user_id: Uuid,
 ) -> Result<(Uuid, Uuid, String), AppError> {
@@ -72,7 +72,7 @@ async fn ensure_issue_access(
     )
     .bind(issue_id)
     .bind(user_id)
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await
     .map_err(AppError::DatabaseError)?;
     row.ok_or_else(|| AppError::NotFound("Issue not found or access denied".into()))

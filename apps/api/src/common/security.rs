@@ -81,7 +81,7 @@ impl RateLimiter {
     }
 }
 
-fn client_ip(request: &Request, trust_proxy: bool) -> String {
+pub(crate) fn client_ip(request: &Request, trust_proxy: bool) -> String {
     if trust_proxy {
         // Prefer the right-most X-Forwarded-For entry appended by the trusted proxy
         // before falling back to X-Real-IP, which some proxies do not overwrite.

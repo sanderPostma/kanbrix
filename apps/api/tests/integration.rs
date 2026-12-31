@@ -4,6 +4,16 @@ mod attachments_commit_test;
 mod attachments_test;
 #[path = "integration/auth_registration_test.rs"]
 mod auth_registration_test;
+#[path = "integration/development_test.rs"]
+mod development_test;
+#[path = "integration/forge_pull_requests_test.rs"]
+mod forge_pull_requests_test;
+#[path = "integration/github_apply_test.rs"]
+mod github_apply_test;
+#[path = "integration/github_connections_test.rs"]
+mod github_connections_test;
+#[path = "integration/github_receive_test.rs"]
+mod github_receive_test;
 #[path = "integration/issue_lock_order_test.rs"]
 mod issue_lock_order_test;
 #[path = "integration/key_history_test.rs"]
@@ -18,6 +28,8 @@ mod project_boards_test;
 mod project_features_test;
 #[path = "integration/renumber_test.rs"]
 mod renumber_test;
+#[path = "integration/secrets_start_test.rs"]
+mod secrets_start_test;
 #[path = "integration/security_endpoints_test.rs"]
 mod security_endpoints_test;
 #[path = "integration/support/mod.rs"]

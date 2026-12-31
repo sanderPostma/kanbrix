@@ -1,9 +1,9 @@
 use axum::{
-    extract::Request,
+    extract::{DefaultBodyLimit, Request},
     http::{header, HeaderName, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use serde_json::json;
@@ -15,8 +15,8 @@ use utoipa_swagger_ui::SwaggerUi;
 use crate::{
     common::state::AppState,
     domain::{
-        actions, audit, auth, comments, federation, git, issues, labels, notifications, packages,
-        projects, sprints, system, workspaces,
+        actions, audit, auth, comments, federation, git, github, issues, labels, notifications,
+        packages, projects, sprints, system, workspaces,
     },
 };
 
@@ -186,6 +186,17 @@ pub fn create_router(state: AppState) -> Router {
         .layer(middleware::from_fn(security_headers))
         .layer(TraceLayer::new_for_http());
 
+    // GitHub signs its messages. They arrive without an origin and many from one address, so
+    // neither `protect` nor a limit on all requests applies; the handler limits refused ones.
+    let github_webhooks = Router::new()
+        .route(
+            "/api/v1/integrations/github/{connection}/events",
+            post(github::receive::receive)
+                .layer(DefaultBodyLimit::max(github::receive::MAX_BODY_BYTES)),
+        )
+        .layer(middleware::from_fn(security_headers))
+        .layer(TraceLayer::new_for_http());
+
     let router = Router::new()
         .route("/health", get(health_check))
         .route("/ready", get(ready_check))
@@ -201,6 +212,7 @@ pub fn create_router(state: AppState) -> Router {
         .layer(cors)
         .merge(well_known_oauth)
         .merge(git_smart_http)
+        .merge(github_webhooks)
         .with_state(state);
 
     if let Some(static_dir) = frontend_static_dir {

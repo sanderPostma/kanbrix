@@ -8,6 +8,7 @@ import { copyTextToClipboard, formatRelativeTime } from "../../lib/utils";
 import type { Issue } from "../../types";
 import { Button } from "../ui/Button";
 import { ProjectSpinner } from "../ui/ProjectSpinner";
+import { DevelopmentSummary, useDevelopmentHeadline } from "./DevelopmentSummary";
 import { useToast } from "../ui/Toast";
 
 export function IssueToolPanel({ title, icon: Icon, children, onToggle, summary }: {
@@ -15,25 +16,28 @@ export function IssueToolPanel({ title, icon: Icon, children, onToggle, summary 
   icon?: LucideIcon;
   children: ReactNode;
   onToggle?: (open: boolean) => void;
-  summary?: string;
+  summary?: ReactNode;
 }) {
   return (
     <details className="group rounded-xl border border-border/70 bg-card" onToggle={event => onToggle?.(event.currentTarget.open)}>
       <summary className="flex min-h-11 cursor-pointer list-none items-center gap-2 rounded-xl px-3 py-2 text-sm font-semibold [&::-webkit-details-marker]:hidden">
         <ChevronRight className="size-4 shrink-0 text-muted-foreground group-open:rotate-90" aria-hidden="true" />
         {Icon && <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />}
-        <span className="min-w-0 flex-1">{title}</span>
-        {summary && <span className="text-right text-xs font-normal text-muted-foreground">{summary}</span>}
+        <span className="shrink-0 grow">{title}</span>
+        {summary && <span className="min-w-0 truncate text-right text-xs font-normal text-muted-foreground">{summary}</span>}
       </summary>
       <div className="space-y-3 border-t border-border/70 px-3 py-3">{children}</div>
     </details>
   );
 }
 
-export function IssueDevelopment({ issue, canManageIntegrations, onConnectCodingTool }: {
+export function IssueDevelopment({ issue, canManageIntegrations, canEditIssues, newTab, onConnectCodingTool, onLeave }: {
   issue: Issue;
   canManageIntegrations: boolean;
+  canEditIssues: boolean;
+  newTab?: boolean;
   onConnectCodingTool?: () => void;
+  onLeave?: () => void;
 }) {
   const { toast } = useToast();
   const [command, setCommand] = useState<"branch" | "commit" | null>(null);
@@ -51,8 +55,12 @@ export function IssueDevelopment({ issue, canManageIntegrations, onConnectCoding
     }
   }
 
+  const headline = useDevelopmentHeadline(issue.id);
+
   return (
-    <IssueToolPanel title="Development">
+    <IssueToolPanel title="Development" summary={headline}>
+      <DevelopmentSummary key={issue.id} issueId={issue.id} issueKey={issue.identifier}
+        canEditIssues={canEditIssues} newTab={newTab} onLeave={onLeave} />
       {canManageIntegrations && (
         <a href="/settings?view=integrations" target="_blank" rel="noopener noreferrer"
           className="flex min-h-8 items-center gap-2 rounded-md px-2 text-sm text-primary hover:bg-accent">

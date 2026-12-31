@@ -1,5 +1,6 @@
 use super::support::{
-    cleanup, fixture, json_request, test_config, test_pool, test_router_with_config,
+    cleanup, fixture, json_request, start_api_with, test_config, test_pool,
+    test_router_with_config, REACHED_DATABASE,
 };
 use axum::http::{Method, StatusCode};
 use kanbrix_api::common::auth::hash_token;
@@ -117,36 +118,10 @@ async fn closed_registration_accepts_a_valid_invitation_and_rejects_a_forged_one
     cleanup(&pool, &[owner]).await;
 }
 
-/// Starts the real API in an empty directory, with this setting and this `.env` file, and
-/// returns what it printed. The database is unreachable, so it stops either way.
 async fn start_api(allow_registration: Option<&str>, env_file: Option<&str>) -> String {
-    let directory = std::env::temp_dir().join(format!("kanbrix-start-{}", Uuid::new_v4()));
-    std::fs::create_dir(&directory).unwrap();
-    if let Some(content) = env_file {
-        std::fs::write(directory.join(".env"), content).unwrap();
-    }
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_kanbrix-api"));
-    command
-        .current_dir(&directory)
-        .env(
-            "DATABASE_URL",
-            "postgres://postgres@127.0.0.1:1/unreachable",
-        )
-        .env("SERVER_PORT", "0")
-        .env_remove("AUTH_ALLOW_REGISTRATION")
-        .kill_on_drop(true);
-    if let Some(value) = allow_registration {
-        command.env("AUTH_ALLOW_REGISTRATION", value);
-    }
-    let output = tokio::time::timeout(std::time::Duration::from_secs(60), command.output()).await;
-    std::fs::remove_dir_all(&directory).unwrap();
-    let output = output.expect("the API stops by itself").unwrap();
-    assert!(!output.status.success());
-    String::from_utf8(output.stderr).unwrap()
+    let setting = allow_registration.map(|value| ("AUTH_ALLOW_REGISTRATION", value));
+    start_api_with(setting.as_slice(), env_file).await
 }
-
-/// The configuration was accepted: the API got as far as the database.
-const REACHED_DATABASE: &str = "PoolTimedOut";
 
 #[tokio::test]
 async fn the_api_does_not_start_with_an_unreadable_registration_setting() {

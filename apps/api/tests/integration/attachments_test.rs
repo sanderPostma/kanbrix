@@ -102,6 +102,7 @@ fn build_test_router() -> axum::Router {
         system_email_from: None,
         system_email_api_url: None,
         system_email_domain: None,
+        secrets_key: None,
     };
     create_router(AppState::new(pool, config))
 }

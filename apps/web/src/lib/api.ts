@@ -20,6 +20,7 @@ import type {
 import type { Values } from "../types/configuration";
 import { authApi, oauthApi } from "./api/auth";
 import { request } from "./api/client";
+import { githubApi } from "./api/github";
 import { systemBackupsApi } from "./api/systemBackups";
 import { automationsApi, configurationApi, webhooksApi, workspacesApi } from "./api/workspaces";
 
@@ -31,6 +32,7 @@ export type {
   WebhookDestination,
 } from "./api/workspaces";
 export type { BackupRecord, BackupSettingsResponse } from "./api/systemBackups";
+export type { GitHubConnection, GitHubConnections, GitHubRepository, GitHubWebhook } from "./api/github";
 
 /** Issues per page when a request names no limit; matches DEFAULT_ISSUE_PAGE in the API. */
 const ISSUE_PAGE_SIZE = 500;
@@ -41,6 +43,7 @@ export const api = {
   oauth: oauthApi,
   workspaces: workspacesApi,
   webhooks: webhooksApi,
+  github: githubApi,
   automations: automationsApi,
 
   // Projects

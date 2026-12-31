@@ -153,14 +153,22 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   );
 }
 
-export function ProjectScope({ project, workspace, children }: {
-  project: Project;
+export function ProjectScope({ project, workspace, onProjectChange, children }: {
+  /** Without one the surrounding project stays. */
+  project?: Project;
   workspace?: Workspace;
+  /** Takes the place of choosing a project inside the scope. */
+  onProjectChange?: (project: Project | null) => void;
   children: React.ReactNode;
 }) {
   const context = useWorkspace();
   return (
-    <WorkspaceContext.Provider value={{ ...context, currentProject: project, currentWorkspace: workspace ?? context.currentWorkspace }}>
+    <WorkspaceContext.Provider value={{
+      ...context,
+      currentProject: project ?? context.currentProject,
+      currentWorkspace: workspace ?? context.currentWorkspace,
+      setCurrentProject: onProjectChange ?? context.setCurrentProject,
+    }}>
       {children}
     </WorkspaceContext.Provider>
   );

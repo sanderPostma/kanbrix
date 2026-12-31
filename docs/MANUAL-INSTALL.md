@@ -230,6 +230,9 @@ GIT_REPOS_PATH=/var/lib/kanbrix/repos
 COOKIE_SECURE=true
 COOKIE_SAME_SITE=lax
 TRUST_PROXY=true
+# Key that encrypts secrets stored in the database (optional): base64 of 32 bytes, made with
+# `openssl rand -base64 32`. Secrets stored with a key cannot be read without it.
+# SECRETS_ENCRYPTION_KEY=
 
 # Uncomment to serve the zero-npm WASM UI directly from kanbrix-api (port 8080):
 # FRONTEND_STATIC_DIR=/opt/kanbrix/web

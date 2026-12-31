@@ -82,6 +82,7 @@ pub enum LiveEvent {
     Board(Uuid),
     Presence(Uuid),
     Notifications(Uuid),
+    Development(Uuid),
     RefreshAll,
 }
 
@@ -89,7 +90,11 @@ pub async fn listen(pool: PgPool, events: broadcast::Sender<LiveEvent>) {
     loop {
         if let Ok(mut listener) = PgListener::connect_with(&pool).await {
             if listener
-                .listen_all(["kanbrix_board", "kanbrix_notifications"])
+                .listen_all([
+                    "kanbrix_board",
+                    "kanbrix_notifications",
+                    "kanbrix_development",
+                ])
                 .await
                 .is_ok()
             {
@@ -99,6 +104,7 @@ pub async fn listen(pool: PgPool, events: broadcast::Sender<LiveEvent>) {
                         let event = match message.channel() {
                             "kanbrix_board" => LiveEvent::Board(id),
                             "kanbrix_notifications" => LiveEvent::Notifications(id),
+                            "kanbrix_development" => LiveEvent::Development(id),
                             _ => continue,
                         };
                         let _ = events.send(event);

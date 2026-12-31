@@ -18,7 +18,8 @@ siteUrl: "https://kanbrix.example.com"
 auth:
   allowRegistration: true
 
-# Reference an existing Secret containing DATABASE_URL and optional REDIS_URL
+# Reference an existing Secret containing DATABASE_URL, optional REDIS_URL and optional
+# SECRETS_ENCRYPTION_KEY (base64 of 32 bytes, encrypts secrets stored in the database)
 existingSecret: ""
 databaseUrl: "postgres://postgres:changeme@postgres:5432/kanbrix"
 redisUrl: "redis://redis:6379/"
