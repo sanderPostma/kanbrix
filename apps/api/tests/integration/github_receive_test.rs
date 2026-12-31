@@ -13,9 +13,9 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 /// A connection as its admin knows it after connecting.
-struct Hook {
-    id: Uuid,
-    secret: String,
+pub(crate) struct Hook {
+    pub(crate) id: Uuid,
+    pub(crate) secret: String,
 }
 
 async fn connect(app: &Router, fx: &Fixture) -> Hook {
@@ -57,7 +57,7 @@ fn address(connection: Uuid) -> String {
 }
 
 /// A message as GitHub sends it. A test changes the parts it is about.
-struct Message {
+pub(crate) struct Message {
     connection: Uuid,
     body: Vec<u8>,
     headers: Vec<(&'static str, String)>,
@@ -80,7 +80,7 @@ impl Message {
         }
     }
 
-    fn json(hook: &Hook, event: &str, payload: Value) -> Self {
+    pub(crate) fn json(hook: &Hook, event: &str, payload: Value) -> Self {
         Self::signed(hook, event, payload.to_string())
     }
 
@@ -114,7 +114,7 @@ impl Message {
         body
     }
 
-    async fn accepted(self, app: &Router) {
+    pub(crate) async fn accepted(self, app: &Router) {
         assert_eq!(self.expect(app, StatusCode::ACCEPTED).await, "{}");
     }
 }
@@ -542,7 +542,13 @@ async fn messages_of_a_ticked_repository_are_stored_once_per_delivery() {
             .accepted(&app)
             .await;
     }
-    for event in ["pull_request", "pull_request_review", "create", "delete"] {
+    for event in [
+        "pull_request",
+        "pull_request_review",
+        "create",
+        "delete",
+        "workflow_run",
+    ] {
         Message::json(&hook, event, payload.clone())
             .with("content-type", "application/json; charset=utf-8")
             .accepted(&app)
@@ -556,7 +562,8 @@ async fn messages_of_a_ticked_repository_are_stored_once_per_delivery() {
             "pull_request",
             "pull_request_review",
             "create",
-            "delete"
+            "delete",
+            "workflow_run"
         ]
     );
     let stored: (String, i64, Value, bool) = sqlx::query_as(

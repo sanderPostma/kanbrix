@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use kanbrix_api::domain::github::client::{
-    http_client, Client, Failure, Limits, Part, PullRequestStatus, Review, ReviewState,
+    http_client, Answer as Told, Client, Failure, Limits, Part, PullRequestStatus, Review,
+    ReviewState, RunAnswer, RunFilter,
 };
 use serde_json::{json, Value};
 
@@ -1112,4 +1113,188 @@ async fn a_page_that_leads_to_itself_is_invalid() {
     assert_eq!(failure.unwrap_err(), Failure::Invalid);
     github.answer_next(page("pullRequests"));
     assert!(client.pull_requests("R_1", Some("other"), 50).await.is_ok());
+}
+
+fn run_of(status: &str, conclusion: Value) -> Value {
+    json!({
+        "id": 11, "workflow_id": 5, "name": "CI", "display_title": "Change", "run_number": 3,
+        "run_attempt": 2, "event": "push", "head_branch": "main",
+        "head_repository": {"id": 1}, "head_sha": "aaa111", "status": status,
+        "conclusion": conclusion, "created_at": "2026-11-01T10:00:00Z",
+        "repository": {"id": 1},
+        "run_started_at": "2026-11-01T10:01:00Z", "updated_at": "2026-11-01T10:02:00Z",
+    })
+}
+
+async fn runs(client: &Client, etag: Option<&str>) -> Result<Told<Vec<RunAnswer>>, Failure> {
+    client
+        .runs("example/web", 50, &RunFilter::default(), etag)
+        .await
+}
+
+#[tokio::test]
+async fn reads_runs_and_knows_when_nothing_changed() {
+    let mut repository = web();
+    repository.runs = vec![run_of("completed", json!("success"))];
+    let (github, client) = fake_with(repository).await;
+
+    let Told::Changed {
+        value,
+        skipped,
+        etag,
+        more,
+    } = runs(&client, None).await.unwrap()
+    else {
+        panic!("changed");
+    };
+
+    let expected = RunAnswer {
+        id: 11,
+        workflow_id: 5,
+        workflow: "CI".into(),
+        title: Some("Change".into()),
+        number: 3,
+        attempt: 2,
+        event: "push".into(),
+        branch: Some("main".into()),
+        head_repository: Some(1),
+        repository: Some(1),
+        commit: "aaa111".into(),
+        state: "success",
+        created_at: time("2026-11-01T10:00:00Z"),
+        started_at: Some(time("2026-11-01T10:01:00Z")),
+        updated_at: time("2026-11-01T10:02:00Z"),
+    };
+    assert_eq!((value, skipped, more), (vec![expected.clone()], 0, false));
+    let again = runs(&client, etag.as_deref()).await.unwrap();
+    assert!(matches!(again, Told::Unchanged));
+    assert_eq!(client.run("example/web", 11).await.unwrap(), expected);
+    let filter = RunFilter {
+        page: 2,
+        from: Some(time("2026-10-01T00:00:00Z")),
+        until: Some(time("2026-11-01T00:00:00Z")),
+    };
+    client.runs("example/web", 50, &filter, None).await.unwrap();
+    let asked = github.asked();
+    assert_eq!(
+        asked[3].query,
+        "per_page=50&page=2&exclude_pull_requests=true\
+         &created=2026-10-01T00%3A00%3A00Z..2026-11-01T00%3A00%3A00Z"
+    );
+    assert!(asked.iter().all(|asked| asked.method.as_str() == "GET"));
+}
+
+#[tokio::test]
+async fn gives_each_run_one_of_eight_states() {
+    let cases = [
+        ("queued", json!(null), "queued"),
+        ("requested", json!(null), "queued"),
+        ("waiting", json!(null), "queued"),
+        ("pending", json!(null), "queued"),
+        ("in_progress", json!(null), "running"),
+        ("completed", json!("success"), "success"),
+        ("completed", json!("failure"), "failure"),
+        ("completed", json!("timed_out"), "failure"),
+        ("completed", json!("startup_failure"), "failure"),
+        ("completed", json!("cancelled"), "cancelled"),
+        ("completed", json!("skipped"), "skipped"),
+        ("completed", json!("neutral"), "neutral"),
+        ("completed", json!("stale"), "neutral"),
+        ("completed", json!("action_required"), "action_required"),
+        ("completed", json!("something_new"), "neutral"),
+        ("completed", json!(null), "neutral"),
+        ("something_new", json!(null), "neutral"),
+    ];
+    let mut repository = web();
+    repository.runs = vec![run_of("queued", json!(null))];
+    let (github, client) = fake_with(repository).await;
+    for (status, conclusion, state) in cases {
+        github.change(1, |web| web.runs = vec![run_of(status, conclusion.clone())]);
+        let read = client.run("example/web", 11).await.unwrap();
+        assert_eq!(read.state, state, "{status} {conclusion}");
+    }
+}
+
+#[tokio::test]
+async fn a_missing_permission_for_actions_is_not_a_refused_token() {
+    let (github, client) = fake_with(web()).await;
+    // Whether a hidden list is one that the token may not see is for the caller to say.
+    for (status, expected) in [(403, Failure::Denied(Part::Actions)), (404, Failure::Gone)] {
+        github.answer_next(Answer::status(status));
+        let failure = runs(&client, None).await.unwrap_err();
+        assert_eq!(failure, expected, "{status}");
+    }
+    github.answer_next(Answer::status(403).header("retry-after", 30));
+    let limited = runs(&client, None).await.unwrap_err();
+    assert!(matches!(limited, Failure::Limited { .. }), "{limited:?}");
+    github.answer_next(Answer::status(404));
+    assert_eq!(
+        client.run("example/web", 9).await.unwrap_err(),
+        Failure::Gone
+    );
+    github.answer_next(Answer::status(401));
+    assert_eq!(runs(&client, None).await.unwrap_err(), Failure::Refused);
+    // A 304 to a question without an ETag answers nothing.
+    github.answer_next(Answer::status(304));
+    assert_eq!(runs(&client, None).await.unwrap_err(), Failure::Invalid);
+}
+
+#[tokio::test]
+async fn a_name_that_is_not_of_a_repository_is_not_asked_for() {
+    let (github, client) = fake_with(web()).await;
+    for name in [
+        "example",
+        "example/web/more",
+        "example/..",
+        "../web",
+        "a/b?c",
+    ] {
+        let failure = client
+            .runs(name, 50, &RunFilter::default(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(failure, Failure::Invalid, "{name}");
+    }
+    assert!(github.asked().is_empty());
+}
+
+#[tokio::test]
+async fn the_link_of_a_page_of_runs_says_whether_there_is_another() {
+    let (github, client) = fake_with(web()).await;
+    let body = json!({"workflow_runs": [run_of("queued", json!(null))]});
+    let next = "<https://api.github.com/next>; rel=\"next\"";
+    github.answer_next(Answer::json(body).header("link", next));
+
+    let answer = runs(&client, None).await.unwrap();
+
+    assert!(matches!(answer, Told::Changed { more: true, .. }));
+}
+
+#[tokio::test]
+async fn the_kind_of_a_limit_follows_from_what_was_asked() {
+    let (github, client) = fake_with(web()).await;
+    client.overview("R_1").await.unwrap();
+    assert!(!client.limits_are_of_rest());
+    // An answer that does not name the kind, as behind some proxies.
+    github.answer_next(Answer::json(json!([])));
+    client.repository_page(1).await.unwrap();
+    assert!(client.limits_are_of_rest());
+    github.answer_next(Answer::json(json!({"data": {"node": null}})));
+    client.overview("R_1").await.unwrap_err();
+    assert!(!client.limits_are_of_rest());
+}
+
+#[tokio::test]
+async fn a_redirect_of_the_runs_says_that_the_repository_moved() {
+    let (github, client) = fake_with(web()).await;
+    for status in [301, 307] {
+        let moved = Answer::status(status).header("location", "https://example.test/");
+        github.answer_next(moved.clone());
+        let list = runs(&client, None).await.unwrap_err();
+        github.answer_next(moved);
+        let one = client.run("example/web", 1).await.unwrap_err();
+        for failure in [list, one] {
+            assert_eq!(failure.to_string(), "GitHub has moved the repository");
+        }
+    }
 }

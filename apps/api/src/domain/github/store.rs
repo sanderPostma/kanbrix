@@ -556,7 +556,7 @@ pub async fn snapshot_of(
 }
 
 /// A text without the NUL characters, which the database cannot hold.
-fn clean(text: &str) -> String {
+pub(super) fn clean(text: &str) -> String {
     text.replace('\0', "")
 }
 

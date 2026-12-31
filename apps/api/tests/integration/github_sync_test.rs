@@ -31,21 +31,21 @@ const LATE: Duration = Duration::from_millis(1500);
 
 /// A workspace with the project `KEY` and a connection with a token, whose repositories are all
 /// ticked.
-struct Hub {
-    pool: PgPool,
-    github: FakeGitHub,
-    app: Router,
-    config: AppConfig,
-    owner: Fixture,
-    connection: Uuid,
+pub(crate) struct Hub {
+    pub(crate) pool: PgPool,
+    pub(crate) github: FakeGitHub,
+    pub(crate) app: Router,
+    pub(crate) config: AppConfig,
+    pub(crate) owner: Fixture,
+    pub(crate) connection: Uuid,
 }
 
-fn time(minutes_ago: i64) -> String {
+pub(crate) fn time(minutes_ago: i64) -> String {
     (Utc::now() - TimeDelta::minutes(minutes_ago)).to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
 /// Open pull request, last changed `minutes_ago`.
-fn pull(number: i64, title: &str, minutes_ago: i64) -> Value {
+pub(crate) fn pull(number: i64, title: &str, minutes_ago: i64) -> Value {
     json!({
         "number": number, "title": title, "body": "", "state": "OPEN", "isDraft": false,
         "headRefName": format!("topic-{number}"), "baseRefName": "main",
@@ -65,31 +65,31 @@ fn pulls(count: i64, from: i64) -> Vec<Value> {
         .collect()
 }
 
-fn branch(name: &str, commit: &str) -> Value {
+pub(crate) fn branch(name: &str, commit: &str) -> Value {
     json!({"name": name, "target": {
         "oid": commit, "message": "Change\n\nMore", "committedDate": time(600),
         "author": {"name": "Jane Doe", "user": {"login": "jane-doe"}},
     }})
 }
 
-fn repository(id: i64, name: &str) -> Repository {
+pub(crate) fn repository(id: i64, name: &str) -> Repository {
     let mut repository = Repository::new(id, name);
     repository.branches = vec![branch("main", "aaa")];
     repository
 }
 
-fn web() -> Repository {
+pub(crate) fn web() -> Repository {
     let mut web = repository(1, "example/web");
     web.pull_requests = vec![pull(7, "KEY-1 Sign in", 60)];
     web.branches.push(branch("KEY-2-fix", "bbb"));
     web
 }
 
-async fn start(repositories: Vec<Repository>) -> Hub {
+pub(crate) async fn start(repositories: Vec<Repository>) -> Hub {
     start_with(repositories, false).await
 }
 
-async fn start_with(repositories: Vec<Repository>, webhook: bool) -> Hub {
+pub(crate) async fn start_with(repositories: Vec<Repository>, webhook: bool) -> Hub {
     let pool = test_pool().await;
     let github = FakeGitHub::start().await;
     for repository in repositories {
@@ -139,26 +139,26 @@ async fn start_with(repositories: Vec<Repository>, webhook: bool) -> Hub {
 
 /// A repository's row, as far as these tests look at it.
 #[derive(Debug, sqlx::FromRow)]
-struct Row {
-    full_name: String,
-    url: String,
-    private: bool,
-    default_branch: String,
-    node_id: Option<String>,
-    synced_at: Option<DateTime<Utc>>,
-    sync_error: Option<String>,
-    sync_attempts: i32,
-    newest_at: Option<DateTime<Utc>>,
-    history_from: Option<DateTime<Utc>>,
-    history_cursor: Option<String>,
-    history_done_at: Option<DateTime<Utc>>,
-    history_loaded: i32,
-    history_restarts: i32,
-    branches_at: Option<DateTime<Utc>>,
-    branches_count: Option<i32>,
-    missed_at: Option<DateTime<Utc>>,
+pub(crate) struct Row {
+    pub(crate) full_name: String,
+    pub(crate) url: String,
+    pub(crate) private: bool,
+    pub(crate) default_branch: String,
+    pub(crate) node_id: Option<String>,
+    pub(crate) synced_at: Option<DateTime<Utc>>,
+    pub(crate) sync_error: Option<String>,
+    pub(crate) sync_attempts: i32,
+    pub(crate) newest_at: Option<DateTime<Utc>>,
+    pub(crate) history_from: Option<DateTime<Utc>>,
+    pub(crate) history_cursor: Option<String>,
+    pub(crate) history_done_at: Option<DateTime<Utc>>,
+    pub(crate) history_loaded: i32,
+    pub(crate) history_restarts: i32,
+    pub(crate) branches_at: Option<DateTime<Utc>>,
+    pub(crate) branches_count: Option<i32>,
+    pub(crate) missed_at: Option<DateTime<Utc>>,
     /// Seconds until the next turn.
-    wait: Option<i64>,
+    pub(crate) wait: Option<i64>,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -171,19 +171,19 @@ struct ConnectionRow {
     listed_ago: Option<i64>,
 }
 
-fn about(seconds: Option<i64>, expected: i64) -> bool {
+pub(crate) fn about(seconds: Option<i64>, expected: i64) -> bool {
     seconds.is_some_and(|seconds| (expected - 30.min(expected)..=expected).contains(&seconds))
 }
 
 impl Hub {
-    fn base(&self) -> String {
+    pub(crate) fn base(&self) -> String {
         format!(
             "/api/v1/workspaces/{}/integrations/github/{}",
             self.owner.workspace_id, self.connection
         )
     }
 
-    async fn request(&self, method: Method, path: &str, body: Value) -> Value {
+    pub(crate) async fn request(&self, method: Method, path: &str, body: Value) -> Value {
         let path = format!("{}{path}", self.base());
         json_request(
             &self.app,
@@ -196,30 +196,30 @@ impl Hub {
         .await
     }
 
-    async fn tick(&self, repository: &str, enabled: bool) {
+    pub(crate) async fn tick(&self, repository: &str, enabled: bool) {
         let path = format!("/repositories/{repository}");
         self.request(Method::PUT, &path, json!({ "enabled": enabled }))
             .await;
     }
 
-    async fn sync(&self) -> usize {
+    pub(crate) async fn sync(&self) -> usize {
         sync_due(&self.pool, &self.config, Some(self.connection))
             .await
             .unwrap()
     }
 
     /// Lets every repository that is read be due, without a pause or a claim.
-    async fn due(&self) {
+    pub(crate) async fn due(&self) {
         self.set("next_sync_at = NOW()").await;
         self.connection_set("paused_until = NULL").await;
     }
 
-    async fn again(&self) -> usize {
+    pub(crate) async fn again(&self) -> usize {
         self.due().await;
         self.sync().await
     }
 
-    async fn set(&self, assignments: &str) {
+    pub(crate) async fn set(&self, assignments: &str) {
         let sql = format!(
             "UPDATE github_repositories SET {assignments}
              WHERE connection_id = $1 AND next_sync_at IS NOT NULL"
@@ -231,7 +231,7 @@ impl Hub {
             .unwrap();
     }
 
-    async fn connection_set(&self, assignments: &str) {
+    pub(crate) async fn connection_set(&self, assignments: &str) {
         let sql = format!("UPDATE github_connections SET {assignments} WHERE id = $1");
         sqlx::query(AssertSqlSafe(sql))
             .bind(self.connection)
@@ -240,7 +240,7 @@ impl Hub {
             .unwrap();
     }
 
-    async fn row(&self, github_id: i64) -> Row {
+    pub(crate) async fn row(&self, github_id: i64) -> Row {
         sqlx::query_as(
             "SELECT *, EXTRACT(EPOCH FROM next_sync_at - NOW())::bigint AS wait
              FROM github_repositories WHERE connection_id = $1 AND github_id = $2",
@@ -265,7 +265,7 @@ impl Hub {
         .unwrap()
     }
 
-    async fn strings(&self, sql: &'static str) -> Vec<String> {
+    pub(crate) async fn strings(&self, sql: &'static str) -> Vec<String> {
         sqlx::query_scalar(sql)
             .bind(self.connection)
             .fetch_all(&self.pool)
@@ -274,7 +274,7 @@ impl Hub {
     }
 
     /// The pull requests as `number title`.
-    async fn pull_requests(&self) -> Vec<String> {
+    pub(crate) async fn pull_requests(&self) -> Vec<String> {
         self.strings(
             "SELECT p.number || ' ' || p.title FROM github_pull_requests p
              JOIN github_repositories r ON r.id = p.repository_id
@@ -284,7 +284,7 @@ impl Hub {
     }
 
     /// The branches as `name commit`, deleted ones as `name deleted`.
-    async fn branches(&self) -> Vec<String> {
+    pub(crate) async fn branches(&self) -> Vec<String> {
         self.strings(
             "SELECT b.name || ' ' || CASE WHEN b.deleted_at IS NULL
                  THEN COALESCE(b.commit_id, '-') ELSE 'deleted' END
@@ -303,16 +303,20 @@ impl Hub {
         .await
     }
 
-    fn asked_since(&self, from: usize) -> Vec<Asked> {
+    pub(crate) fn asked_since(&self, from: usize) -> Vec<Asked> {
         self.github.asked().split_off(from)
     }
 
-    fn asked(&self) -> usize {
+    pub(crate) fn asked(&self) -> usize {
         self.github.asked().len()
     }
 
     /// Starts a turn in the background and returns once the fake got the query `count` times.
-    async fn until_asked(&self, query: Query, count: usize) -> tokio::task::JoinHandle<usize> {
+    pub(crate) async fn until_asked(
+        &self,
+        query: Query,
+        count: usize,
+    ) -> tokio::task::JoinHandle<usize> {
         let before = self.asked();
         let (pool, config, connection) = (self.pool.clone(), self.config.clone(), self.connection);
         let turn =
@@ -325,13 +329,13 @@ impl Hub {
     }
 
     /// A query about to be answered late.
-    fn late(&self, query: Query) {
+    pub(crate) fn late(&self, query: Query) {
         self.github
             .answer_next(Answer::usual().for_query(query).delay(LATE));
     }
 
     /// Receives a message of a webhook and handles it.
-    async fn deliver(&self, event: &str, payload: Value) {
+    pub(crate) async fn deliver(&self, event: &str, payload: Value) {
         sqlx::query(
             "INSERT INTO github_deliveries
                  (connection_id, delivery_id, event, github_repository_id, payload)
@@ -349,13 +353,13 @@ impl Hub {
             .unwrap();
     }
 
-    async fn done(self) {
+    pub(crate) async fn done(self) {
         cleanup(&self.pool, &[self.owner]).await;
     }
 }
 
 /// The requests that are this query.
-fn of(asked: &[Asked], query: Query) -> Vec<&Asked> {
+pub(crate) fn of(asked: &[Asked], query: Query) -> Vec<&Asked> {
     asked
         .iter()
         .filter(|asked| {
@@ -1177,7 +1181,8 @@ async fn an_answer_that_cannot_be_stored_counts_as_a_failure() {
 #[tokio::test]
 async fn a_repository_with_a_webhook_is_asked_hourly_until_a_change_is_missed() {
     let hub = start_with(vec![web()], true).await;
-    hub.set("last_event_at = NOW()").await;
+    hub.set("last_event_at = NOW(), pull_event_at = NOW()")
+        .await;
     hub.sync().await;
     let row = hub.row(1).await;
     assert!(
@@ -1215,7 +1220,7 @@ async fn a_repository_with_a_webhook_is_asked_hourly_until_a_change_is_missed() 
     assert!(about(hub.row(1).await.wait, 3600));
 
     // Messages that stopped arriving.
-    hub.set("last_event_at = NOW() - INTERVAL '25 hours'").await;
+    hub.set("pull_event_at = NOW() - INTERVAL '25 hours'").await;
     hub.again().await;
     assert!(about(hub.row(1).await.wait, 300));
     hub.done().await;
@@ -1224,7 +1229,8 @@ async fn a_repository_with_a_webhook_is_asked_hourly_until_a_change_is_missed() 
 #[tokio::test]
 async fn a_comment_is_no_missed_change_but_a_branch_can_be() {
     let hub = start_with(vec![web()], true).await;
-    hub.set("last_event_at = NOW()").await;
+    hub.set("last_event_at = NOW(), pull_event_at = NOW()")
+        .await;
     hub.sync().await;
     // Only the time of the pull request moves, as with a comment.
     hub.github.change(1, |web| {
@@ -1246,7 +1252,8 @@ async fn a_comment_is_no_missed_change_but_a_branch_can_be() {
 #[tokio::test]
 async fn without_a_webhook_a_repository_is_asked_every_five_minutes() {
     let hub = start(vec![web()]).await;
-    hub.set("last_event_at = NOW()").await;
+    hub.set("last_event_at = NOW(), pull_event_at = NOW()")
+        .await;
     hub.sync().await;
     assert!(about(hub.row(1).await.wait, 300));
     hub.done().await;
@@ -1840,13 +1847,23 @@ async fn a_list_that_breaks_off_is_not_stored() {
     hub.sync().await;
     assert_eq!(lists(&hub.asked_since(asked)), 1);
     assert_eq!(repositories_of(&hub).await, 1);
-    let pause = hub.connection_row().await.pause;
-    assert!(about(pause, 900), "{pause:?}");
+    // Only the list waits: what it spends is not what the pull requests are read with.
+    assert_eq!(hub.connection_row().await.pause, None);
+    let due_in: i64 = sqlx::query_scalar(
+        "SELECT EXTRACT(EPOCH FROM listed_at + INTERVAL '1 day' - NOW())::bigint
+         FROM github_connections WHERE id = $1",
+    )
+    .bind(hub.connection)
+    .fetch_one(&hub.pool)
+    .await
+    .unwrap();
+    assert!(about(Some(due_in), 3600), "{due_in}");
 
     // The same when a later page is not given.
     hub.github
         .set_limits(5000, 4000, Utc::now().timestamp() + 900);
-    hub.connection_set("paused_until = NULL").await;
+    hub.connection_set("listed_at = NOW() - INTERVAL '25 hours'")
+        .await;
     hub.github
         .answer_next(Answer::usual().for_path("/user/repos"));
     hub.github

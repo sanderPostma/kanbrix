@@ -34,13 +34,27 @@ const DEFAULT_MONTHS: i64 = 12;
 /// The shortest pause of a connection.
 pub(super) const SHORTEST_PAUSE: TimeDelta = TimeDelta::minutes(1);
 
+/// Forgets how far the builds of a repository are read and when they are asked for again.
+macro_rules! forget_runs {
+    () => {
+        "runs_etag = NULL, runs_newest_at = NULL, runs_oldest_at = NULL, runs_history_page = 1,
+         runs_done_at = NULL, runs_checked_at = NULL, runs_week_until = NULL,
+         runs_week_page = 1, runs_listed_at = NULL, runs_turn_at = NULL, runs_error = NULL,
+         runs_attempts = 0, runs_history_attempts = 0,
+         runs_history_next_at = NULL, runs_next_at = NULL"
+    };
+}
+
 /// Forgets how far a repository is loaded and when it is asked again.
 macro_rules! forget_sync {
     () => {
-        "next_sync_at = NULL, synced_at = NULL, sync_error = NULL, sync_attempts = 0,
-         newest_at = NULL, history_from = NULL, history_cursor = NULL, history_done_at = NULL,
-         history_loaded = 0, history_restarts = 0, branches_at = NULL, branches_pushed_at = NULL,
-         branches_count = NULL, missed_at = NULL"
+        concat!(
+            "next_sync_at = NULL, synced_at = NULL, sync_error = NULL, sync_attempts = 0,
+             newest_at = NULL, history_from = NULL, history_cursor = NULL, history_done_at = NULL,
+             history_loaded = 0, history_restarts = 0, branches_at = NULL,
+             branches_pushed_at = NULL, branches_count = NULL, missed_at = NULL, ",
+            forget_runs!()
+        )
     };
 }
 
@@ -387,7 +401,9 @@ fn not_answered(failure: Failure) -> AppError {
         }
         Failure::Limited { .. } => return waits(),
         Failure::Unavailable => "GitHub does not answer; try again later",
-        Failure::Gone | Failure::Invalid => "GitHub's answer cannot be read; try again later",
+        Failure::Gone | Failure::Moved | Failure::Invalid => {
+            "GitHub's answer cannot be read; try again later"
+        }
     };
     AppError::Unavailable(message.into())
 }
@@ -750,13 +766,14 @@ pub async fn put_token(
             .execute(&mut *transaction)
             .await?;
     }
-    // What failed with the former token is tried again at once.
-    sqlx::query(
+    // What failed with the former token is tried again at once, and the builds are read anew.
+    sqlx::query(concat!(
         "UPDATE github_repositories
          SET next_sync_at = NOW(), sync_error = NULL, sync_attempts = 0, history_restarts = 0,
-             branches_at = NULL
-         WHERE connection_id = $1 AND enabled AND node_id IS NOT NULL",
-    )
+             branches_at = NULL, ",
+        forget_runs!(),
+        " WHERE connection_id = $1 AND enabled AND node_id IS NOT NULL"
+    ))
     .bind(id)
     .execute(&mut *transaction)
     .await?;
@@ -826,6 +843,20 @@ pub async fn delete_webhook(
         "UPDATE github_repositories SET next_sync_at = NOW() + INTERVAL '5 minutes'
          WHERE connection_id = $1 AND enabled AND node_id IS NOT NULL AND sync_error IS NULL
            AND next_sync_at > NOW() + INTERVAL '5 minutes'",
+    )
+    .bind(id)
+    .execute(&mut *transaction)
+    .await?;
+    // The builds too: an hour after they were read is when messages make them due. Any other
+    // time is a pause, which stays.
+    sqlx::query(
+        "UPDATE github_repositories
+         SET runs_event_at = NULL,
+             runs_next_at = CASE
+                 WHEN runs_next_at = runs_listed_at + INTERVAL '1 hour'
+                 THEN LEAST(runs_next_at, NOW() + INTERVAL '5 minutes')
+                 ELSE runs_next_at END
+         WHERE connection_id = $1",
     )
     .bind(id)
     .execute(&mut *transaction)
@@ -907,13 +938,14 @@ pub async fn load(
         .bind(history_months)
         .execute(&mut *transaction)
         .await?;
-    sqlx::query(
+    sqlx::query(concat!(
         "UPDATE github_repositories
          SET history_cursor = NULL, newest_at = NULL, history_done_at = NULL,
              history_from = NULL, history_loaded = 0, history_restarts = 0, sync_error = NULL, sync_attempts = 0,
-             next_sync_at = CASE WHEN node_id IS NOT NULL THEN NOW() END
-         WHERE connection_id = $1 AND enabled",
-    )
+             next_sync_at = CASE WHEN node_id IS NOT NULL THEN NOW() END, ",
+        forget_runs!(),
+        " WHERE connection_id = $1 AND enabled"
+    ))
     .bind(id)
     .execute(&mut *transaction)
     .await?;
@@ -1014,6 +1046,7 @@ pub async fn choose_repository(
             "DELETE FROM github_branches WHERE repository_id = $1",
             "DELETE FROM github_pull_requests WHERE repository_id = $1",
             "DELETE FROM github_named_keys WHERE repository_id = $1",
+            "DELETE FROM github_runs WHERE repository_id = $1",
         ] {
             sqlx::query(statement)
                 .bind(repository)

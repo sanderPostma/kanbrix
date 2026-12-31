@@ -126,7 +126,7 @@ pub(super) async fn store(
         let mut query = QueryBuilder::<Postgres>::new(
             "UPDATE github_repositories
              SET node_id = NULL, next_sync_at = NULL, sync_error = NULL, sync_attempts = 0,
-                 history_restarts = 0
+                 history_restarts = 0, runs_error = NULL
              WHERE id IN (",
         );
         push_list(&mut query, batch);

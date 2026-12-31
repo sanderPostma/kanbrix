@@ -8,6 +8,9 @@
 //! order workspace, connection, repository and checks that the claim, the token and what the
 //! turn started from are unchanged; else the answer is dropped.
 //!
+//! A round first gives every repository that is due its turn, and then asks for the builds
+//! that are due, which `runs` does on a schedule of their own.
+//!
 //! A connection whose token GitHub refused is tried once a day, by reading its list of
 //! repositories. It is not paused, so that a person can have the list read at any time.
 
@@ -30,6 +33,7 @@ use super::{
     },
     connections::{token_context, SHORTEST_PAUSE},
     listing,
+    runs::builds_due,
     store::{
         once, page_facts, snapshot_of, store_branches, store_pull_request, BranchState,
         PullRequestState, PullState, Review, Snapshot, Verdict,
@@ -53,13 +57,13 @@ const PAGE: u8 = 50;
 /// The size of a page that GitHub did not answer with `PAGE`.
 const SMALL_PAGE: u8 = 10;
 /// The most pages of history in one turn.
-const HISTORY_PAGES: usize = 10;
+pub(super) const HISTORY_PAGES: usize = 10;
 /// How often a list of branches that changed while it was read is asked for again.
 const BRANCH_LIST_REPEATS: usize = 2;
 
 /// How much older than `newest_at` a change is still read, as GitHub's clock and the
 /// database's differ.
-const OVERLAP: TimeDelta = TimeDelta::minutes(2);
+pub(super) const OVERLAP: TimeDelta = TimeDelta::minutes(2);
 /// How old a change is at least when a message should have told of it.
 const TOLD_WITHIN: TimeDelta = TimeDelta::minutes(2);
 
@@ -68,17 +72,17 @@ const TOLD_WITHIN: TimeDelta = TimeDelta::minutes(2);
 const WHILE_LOADING: TimeDelta = TimeDelta::seconds(5);
 const USUAL: TimeDelta = TimeDelta::minutes(5);
 const WITH_MESSAGES: TimeDelta = TimeDelta::hours(1);
-const AFTER_DENIED: TimeDelta = TimeDelta::hours(1);
+pub(super) const AFTER_DENIED: TimeDelta = TimeDelta::hours(1);
 const AFTER_GONE: TimeDelta = TimeDelta::days(1);
 /// The pauses after the first failure, the second and so on; the last one stays.
-const PAUSES: [TimeDelta; 4] = [
+pub(super) const PAUSES: [TimeDelta; 4] = [
     TimeDelta::minutes(1),
     TimeDelta::minutes(5),
     TimeDelta::minutes(30),
     TimeDelta::hours(1),
 ];
 /// From this many failures on, the repository is shown as failing.
-const FAILED_AFTER: i32 = 3;
+pub(super) const FAILED_AFTER: i32 = 3;
 
 pub async fn run(pool: PgPool, config: AppConfig) {
     let mut rounds = Rounds::new(&pool, &config);
@@ -223,17 +227,24 @@ async fn waiting_connections(
     unreadable: &[String],
     most: usize,
 ) -> Result<Vec<Uuid>, AppError> {
-    let mut query = QueryBuilder::new(
+    // For the pull requests, or the list of repositories, something is due.
+    let first = "c.listed_at IS NULL OR c.listed_at <= NOW() - INTERVAL '1 day'
+         OR (c.token_error IS NULL
+             AND EXISTS (SELECT 1 FROM github_repositories r
+                         WHERE r.connection_id = c.id AND r.enabled
+                           AND r.node_id IS NOT NULL AND r.next_sync_at <= NOW()))";
+    let mut query = QueryBuilder::new(concat!(
         "SELECT c.id FROM github_connections c
          WHERE c.access_token IS NOT NULL
            AND (c.paused_until IS NULL OR c.paused_until <= NOW())
            AND (c.claimed_until IS NULL OR c.claimed_until <= NOW())
-           AND (c.listed_at IS NULL OR c.listed_at <= NOW() - INTERVAL '1 day'
-                OR (c.token_error IS NULL
-                    AND EXISTS (SELECT 1 FROM github_repositories r
-                                WHERE r.connection_id = c.id AND r.enabled
-                                  AND r.node_id IS NOT NULL AND r.next_sync_at <= NOW())))",
-    );
+           AND (c.token_error IS NULL
+                AND EXISTS (SELECT 1 FROM github_repositories r
+                            WHERE r.connection_id = c.id AND ",
+        builds_due!(),
+        ") OR "
+    ));
+    query.push(first).push(")");
     // Left out here, so that they take no place of the others.
     if !unreadable.is_empty() {
         query.push(" AND c.access_token NOT IN (");
@@ -251,8 +262,9 @@ async fn waiting_connections(
         }
         list.push_unseparated(")");
     }
+    query.push(" ORDER BY CASE WHEN ").push(first);
     query.push(
-        " ORDER BY COALESCE((SELECT MIN(r.next_sync_at) FROM github_repositories r
+        " THEN 0 ELSE 1 END, COALESCE((SELECT MIN(r.next_sync_at) FROM github_repositories r
                              WHERE r.connection_id = c.id AND r.enabled
                                AND r.node_id IS NOT NULL), c.listed_at), c.id
           LIMIT ",
@@ -262,12 +274,16 @@ async fn waiting_connections(
 }
 
 /// Why a turn ends early.
-enum Stop {
+pub(super) enum Stop {
     /// What it started from has changed: its answer is dropped.
     Dropped,
     /// Nothing more is asked of the connection: its claim is lost, or GitHub is to be left
     /// alone.
     Connection,
+    /// The builds wait for a later round.
+    Later,
+    /// GitHub has another repository under the name of the one whose builds were asked for.
+    Elsewhere,
     Failed(Failure),
     Error(AppError),
 }
@@ -293,23 +309,27 @@ struct Claimed {
 }
 
 /// A connection that this server has claimed.
-struct Claim<'a> {
-    pool: &'a PgPool,
-    id: Uuid,
-    workspace: Uuid,
+pub(super) struct Claim<'a> {
+    pub(super) pool: &'a PgPool,
+    pub(super) id: Uuid,
+    pub(super) workspace: Uuid,
     /// The stored token, as it was when the connection was claimed.
     sealed: String,
     /// The value of `claimed_until` that this server wrote.
     until: DateTime<Utc>,
-    client: Client,
+    pub(super) client: Client,
     /// The size of a page of pull requests in the turn that goes on.
     page: u8,
+    /// When the round starts nothing more.
+    pub(super) ends: Instant,
+    /// The limit of REST is near: no builds are asked for until it starts anew.
+    pub(super) rest_spent: bool,
 }
 
 /// What a turn started from and has written since. Another value means that a person or
 /// another server has changed the repository meanwhile.
 #[derive(FromRow, PartialEq)]
-struct Marks {
+pub(super) struct Marks {
     connection_id: Uuid,
     enabled: bool,
     node_id: Option<String>,
@@ -320,12 +340,19 @@ struct Marks {
     next_sync_at: Option<DateTime<Utc>>,
 }
 
+impl Marks {
+    pub(super) fn history_from(&self) -> Option<DateTime<Utc>> {
+        self.history_from
+    }
+}
+
 macro_rules! mark_columns {
     () => {
         "connection_id, enabled, node_id, history_cursor, history_done_at, history_from,
          newest_at, next_sync_at"
     };
 }
+pub(super) use mark_columns;
 
 #[derive(FromRow)]
 struct Repository {
@@ -342,7 +369,9 @@ struct Repository {
 /// What is stored of a pull request and a message would tell when it changed.
 type Told = (String, String, bool, String, String, Option<String>, Value);
 
-async fn database_time(connection: &mut PgConnection) -> Result<DateTime<Utc>, sqlx::Error> {
+pub(super) async fn database_time(
+    connection: &mut PgConnection,
+) -> Result<DateTime<Utc>, sqlx::Error> {
     sqlx::query_scalar("SELECT NOW()")
         .fetch_one(connection)
         .await
@@ -405,11 +434,16 @@ async fn round(
         until,
         client: Client::new(http.clone(), github, token),
         page: PAGE,
+        ends: begun + lasting,
+        rest_spent: false,
     };
     let mut turns = 0;
-    let result = claim
+    let mut result = claim
         .ask_for_due(&claimed, begun, lasting, &mut turns)
         .await;
+    if result.is_ok() {
+        result = claim.builds_of_due().await;
+    }
     sqlx::query(
         "UPDATE github_connections SET claimed_until = NULL
          WHERE id = $1 AND claimed_until = $2",
@@ -419,7 +453,7 @@ async fn round(
     .execute(pool)
     .await?;
     match result {
-        Ok(()) | Err(Stop::Dropped | Stop::Connection) => Ok(turns),
+        Ok(()) | Err(Stop::Dropped | Stop::Connection | Stop::Later | Stop::Elsewhere) => Ok(turns),
         Err(Stop::Error(error)) => Err(error),
         // Each place that asks handles its own.
         Err(Stop::Failed(_)) => Ok(turns),
@@ -469,11 +503,8 @@ impl Claim<'_> {
         Ok(())
     }
 
-    /// Renews the claim and acts on what concerns the whole connection, after each answer.
-    async fn answered<T>(
-        &mut self,
-        answer: Result<T, Failure>,
-    ) -> Result<Result<T, Failure>, Stop> {
+    /// Keeps the claim for another while, as long as the token is the same.
+    pub(super) async fn renew(&mut self) -> Result<(), Stop> {
         let until = database_time(&mut *self.pool.acquire().await?).await? + CLAIM;
         let renewed = sqlx::query(
             "UPDATE github_connections SET claimed_until = $2
@@ -489,6 +520,15 @@ impl Claim<'_> {
             return Err(Stop::Connection);
         }
         self.until = until;
+        Ok(())
+    }
+
+    /// Renews the claim and acts on what concerns the whole connection, after each answer.
+    pub(super) async fn answered<T>(
+        &mut self,
+        answer: Result<T, Failure>,
+    ) -> Result<Result<T, Failure>, Stop> {
+        self.renew().await?;
         match answer {
             Err(Failure::Limited { until }) => {
                 self.pause(until).await?;
@@ -530,19 +570,27 @@ impl Claim<'_> {
         Ok(())
     }
 
-    /// Stops when less than a fifth of GitHub's limit would be left free.
+    /// Stops when less than a fifth of GraphQL's limit would be left free. That of REST is
+    /// for `runs` and the list of repositories to mind.
     async fn spare(&self) -> Result<(), Stop> {
+        match self.spent_until() {
+            Some(resets_at) if !self.client.limits_are_of_rest() => {
+                self.pause(resets_at).await?;
+                Err(Stop::Connection)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// When the limit of the last answer starts anew, if less than a fifth of it is left.
+    pub(super) fn spent_until(&self) -> Option<DateTime<Utc>> {
         let limits = self.client.limits();
         let (Some(remaining), Some(limit), Some(resets_at)) =
             (limits.remaining, limits.limit, limits.resets_at)
         else {
-            return Ok(());
+            return None;
         };
-        if remaining.saturating_mul(5) > limit {
-            return Ok(());
-        }
-        self.pause(resets_at).await?;
-        Err(Stop::Connection)
+        (remaining.saturating_mul(5) <= limit).then_some(resets_at)
     }
 
     /// Reads the token's list of repositories again, page by page. False when GitHub did not
@@ -573,7 +621,12 @@ impl Claim<'_> {
             if !more {
                 break;
             }
-            self.spare().await?;
+            // The list is read with REST: what it may not spend is no reason to stop the
+            // pull requests.
+            if self.spent_until().is_some() {
+                self.list_later().await?;
+                return Ok(false);
+            }
         }
         match self.store_list(&listed, asked_at).await {
             Ok(()) => Ok(true),
@@ -650,13 +703,9 @@ impl Claim<'_> {
         Ok(())
     }
 
-    /// A transaction that holds the locks of the repository, when what the answer was asked
-    /// with is still so.
-    async fn locked(
-        &self,
-        repository: Uuid,
-        marks: &Marks,
-    ) -> Result<Transaction<'static, Postgres>, Stop> {
+    /// A transaction that holds the locks of the workspace and the connection, when the claim
+    /// and the token are still those of this server.
+    pub(super) async fn held(&self) -> Result<Transaction<'static, Postgres>, Stop> {
         let mut transaction = self.pool.begin().await?;
         sqlx::query("SELECT 1 FROM workspaces WHERE id = $1 FOR KEY SHARE")
             .bind(self.workspace)
@@ -676,6 +725,17 @@ impl Claim<'_> {
         if held != Some(true) {
             return Err(Stop::Dropped);
         }
+        Ok(transaction)
+    }
+
+    /// A transaction that holds the locks of the repository, when what the answer was asked
+    /// with is still so.
+    pub(super) async fn locked(
+        &self,
+        repository: Uuid,
+        marks: &Marks,
+    ) -> Result<Transaction<'static, Postgres>, Stop> {
+        let mut transaction = self.held().await?;
         let now: Option<Marks> = sqlx::query_as(concat!(
             "SELECT ",
             mark_columns!(),
@@ -1178,7 +1238,7 @@ impl Claim<'_> {
             // Messages arrive, and none was missed lately.
             let told: bool = sqlx::query_scalar(
                 "SELECT c.webhook_secret IS NOT NULL
-                     AND COALESCE(r.last_event_at > NOW() - INTERVAL '1 day', FALSE)
+                     AND COALESCE(r.pull_event_at > NOW() - INTERVAL '1 day', FALSE)
                      AND COALESCE(r.missed_at <= NOW() - INTERVAL '1 day', TRUE)
                  FROM github_repositories r JOIN github_connections c ON c.id = r.connection_id
                  WHERE r.id = $1",
@@ -1205,6 +1265,8 @@ impl Claim<'_> {
         .bind(denied.map(|part| match part {
             Part::PullRequests => "pull_requests",
             Part::Contents => "contents",
+            // Never a part of the pull requests and branches; `runs` notes it on its own.
+            Part::Actions => "actions",
         }))
         .bind(next)
         .execute(&mut *transaction)
@@ -1258,7 +1320,7 @@ impl Claim<'_> {
 }
 
 /// Whether the database refused what was to be stored, rather than not answering.
-fn is_about_the_data(error: &AppError) -> bool {
+pub(super) fn is_about_the_data(error: &AppError) -> bool {
     matches!(
         error,
         AppError::DatabaseError(
