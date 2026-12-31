@@ -19,7 +19,8 @@ auth:
   allowRegistration: true
 
 # Reference an existing Secret containing DATABASE_URL, optional REDIS_URL and optional
-# SECRETS_ENCRYPTION_KEY (base64 of 32 bytes, encrypts secrets stored in the database)
+# SECRETS_ENCRYPTION_KEY (base64 of 32 bytes, encrypts secrets stored in the database, such as
+# the access tokens and webhook secrets of GitHub)
 existingSecret: ""
 databaseUrl: "postgres://postgres:changeme@postgres:5432/kanbrix"
 redisUrl: "redis://redis:6379/"

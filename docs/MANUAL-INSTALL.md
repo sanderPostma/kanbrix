@@ -230,8 +230,9 @@ GIT_REPOS_PATH=/var/lib/kanbrix/repos
 COOKIE_SECURE=true
 COOKIE_SAME_SITE=lax
 TRUST_PROXY=true
-# Key that encrypts secrets stored in the database (optional): base64 of 32 bytes, made with
-# `openssl rand -base64 32`. Secrets stored with a key cannot be read without it.
+# Key that encrypts secrets stored in the database (optional), such as the access tokens and
+# webhook secrets of GitHub: base64 of 32 bytes, made with `openssl rand -base64 32`. Secrets
+# stored with a key cannot be read without it.
 # SECRETS_ENCRYPTION_KEY=
 
 # Uncomment to serve the zero-npm WASM UI directly from kanbrix-api (port 8080):
@@ -514,6 +515,15 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+
+    # Connecting GitHub with a token and refreshing its repositories can take minutes.
+    location ~ ^/api/v1/workspaces/[^/]+/integrations/github(/[^/]+/(token|repositories))?$ {
+        proxy_read_timeout 600s;
+        proxy_pass http://kanbrix_api;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;

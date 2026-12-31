@@ -78,6 +78,10 @@ pub enum AppError {
     #[error("Password hashing error")]
     PasswordHashError(String),
 
+    /// Something that Kanbrix asks does not answer now.
+    #[error("Unavailable: {0}")]
+    Unavailable(String),
+
     #[error("Rate limited")]
     /// `retry_after_secs` is `None` when the upstream sent no `Retry-After`; the
     /// response then carries no header so the client picks its own backoff.
@@ -144,6 +148,11 @@ impl IntoResponse for AppError {
                 StatusCode::CONFLICT,
                 "IMPORT_STOPPED",
                 "The import was stopped".into(),
+            ),
+            AppError::Unavailable(msg) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SERVICE_UNAVAILABLE",
+                msg.clone(),
             ),
             AppError::ValidationError(msg) => (
                 StatusCode::UNPROCESSABLE_ENTITY,

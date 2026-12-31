@@ -1,55 +1,19 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { GitHubPanel } from "./GitHubPanel";
-import { api, type GitHubConnection, type GitHubRepository } from "../lib/api";
+import { api, type GitHubConnection, type GitHubRepository } from "../../lib/api";
+import {
+  card, chooseWebhookOnly, connection, dialog, newClient, press, renderPanel, repository, SECRET, serve, URL_OF,
+} from "./testSupport";
 
 const toast = vi.fn();
-vi.mock("./ui/Toast", () => ({ useToast: () => ({ toast }) }));
-vi.mock("../context/AuthContext", () => ({ useAuth: () => ({ user: { id: "user-1" } }) }));
+vi.mock("../ui/Toast", () => ({ useToast: () => ({ toast }) }));
+vi.mock("../../context/AuthContext", () => ({ useAuth: () => ({ user: { id: "user-1" } }) }));
 
-const SECRET = "a".repeat(64);
 const OTHER_SECRET = "b".repeat(64);
-const URL_OF = (id: string) => `https://kanbrix.example.test/api/v1/integrations/github/${id}/events`;
-
-function repository(fields: Partial<GitHubRepository> = {}): GitHubRepository {
-  return {
-    id: "repo-1", github_id: 1, full_name: "example/web", private: false, enabled: false,
-    url: "https://github.com/example/web", default_branch: "main", ...fields,
-  };
-}
-
-function connection(fields: Partial<GitHubConnection> = {}): GitHubConnection {
-  return {
-    id: "c-1", name: "Example", created_at: "2026-12-29T10:00:00Z",
-    last_event_at: new Date(Date.now() - 2 * 60_000).toISOString(),
-    secret_readable: true, repositories: [], ...fields,
-  };
-}
-
-function serve(connections: GitHubConnection[], can_connect = true) {
-  return vi.spyOn(api.github, "list").mockResolvedValue({ connections, can_connect });
-}
-
-function newClient() {
-  return new QueryClient({ defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } } });
-}
-
-function renderPanel(client = newClient()) {
-  return render(
-    <QueryClientProvider client={client}>
-      <GitHubPanel workspaceId="ws-1" />
-    </QueryClientProvider>,
-  );
-}
-
-const card = (name: string) => screen.findByRole("region", { name });
-const dialog = () => screen.getByRole("dialog");
-const press = (name: string | RegExp, scope = screen as Pick<typeof screen, "getByRole">) =>
-  fireEvent.click(scope.getByRole("button", { name }));
 
 async function connectNew(name = "Example organization") {
   fireEvent.change(await screen.findByLabelText("Name"), { target: { value: name } });
+  chooseWebhookOnly();
   press("Connect");
   return card(name);
 }
@@ -118,13 +82,14 @@ describe("connecting", () => {
     const name = await screen.findByLabelText("Name");
     expect(name).toHaveAttribute("placeholder", "Example organization");
     expect(name).toHaveAttribute("maxlength", "100");
+    chooseWebhookOnly();
     expect(screen.getByRole("button", { name: "Connect" })).toBeDisabled();
     fireEvent.change(name, { target: { value: "   " } });
     expect(screen.getByRole("button", { name: "Connect" })).toBeDisabled();
     fireEvent.change(name, { target: { value: "  Example  " } });
     fireEvent.submit(name.closest("form")!);
     await card("Example");
-    expect(connect).toHaveBeenCalledWith("ws-1", "Example");
+    expect(connect).toHaveBeenCalledWith("ws-1", "Example", { webhook: true });
     expect(screen.getByLabelText("Name")).toHaveValue("");
   });
 
@@ -202,6 +167,7 @@ describe("connecting", () => {
     vi.spyOn(api.github, "connect").mockRejectedValue(new Error("Name must not contain control characters"));
     renderPanel();
     fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "Example" } });
+    chooseWebhookOnly();
     press("Connect");
     await waitFor(() => expect(toast).toHaveBeenCalledWith("Name must not contain control characters", "error"));
     expect(screen.getByLabelText("Name")).toHaveValue("Example");
@@ -290,6 +256,7 @@ describe("connecting", () => {
     renderPanel();
     const name = await screen.findByLabelText("Name");
     fireEvent.change(name, { target: { value: "Example" } });
+    chooseWebhookOnly();
     fireEvent.submit(name.closest("form")!);
     fireEvent.submit(name.closest("form")!);
     expect(connect).toHaveBeenCalledTimes(1);
@@ -301,6 +268,7 @@ describe("connecting", () => {
     renderPanel();
     fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "Example" } });
     list.mockResolvedValue({ connections: [connection({ last_event_at: null })], can_connect: true });
+    chooseWebhookOnly();
     press("Connect");
     expect(await card("Example")).toBeInTheDocument();
   });
@@ -425,7 +393,7 @@ describe("a connection", () => {
     );
   });
 
-  it("lists the repositories as delivered, with a Private label and the sentence above", async () => {
+  it("lists ticked repositories first, with a Private label and the sentence above", async () => {
     serve([connection({
       repositories: [
         repository({ id: "repo-2", full_name: "example/zeta", private: true, enabled: true }),

@@ -202,7 +202,7 @@ Boards refresh when teammates change issues. Dashboard reports cover up to 90 da
 - **Organization settings** — Draft branding, calendars, issue forms, roles, and templates; publish revisions; export/import history
 - **Built-in AI Bot** — Configure OpenAI, Grok (xAI), OpenRouter, or custom OpenAI-compatible endpoints under Settings → Integrations for ticket assistance and `@bot` auto-replies
 - **Webhooks & automation** — Manage destinations and rules under Settings → Integrations (env-based destinations still supported)
-- **GitHub link** — Show the branches and pull requests of an issue, set up with a webhook under Settings → Integrations ([guide](docs/GITHUB.md))
+- **GitHub link** — Show the branches and pull requests of an issue, set up with an access token or a webhook under Settings → Integrations ([guide](docs/GITHUB.md))
 - **Email** — Configure SMTP/provider under Settings for invitations and password reset
 - **OIDC SSO & Keycloak** — Set `OIDC_ISSUER` and `OIDC_CLIENT_ID` (see `.env.example`), or run `docker compose -f docker-compose.yml -f docker-compose.keycloak.yml up --build` for a pre-configured Keycloak stack with Single Logout and optional role sync ([Keycloak guide](docs/KEYCLOAK.md))
 - **Attachments** — Local volume by default; set `STORAGE_BACKEND=s3` for S3-compatible storage

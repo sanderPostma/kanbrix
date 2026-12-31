@@ -1,6 +1,6 @@
 -- ============================================================================
 -- Kanbrix Complete MariaDB 10.11+ / 11.x Compatibility Schema
--- Auto-generated from 58 PostgreSQL migrations in apps/api/migrations/
+-- Auto-generated from 59 PostgreSQL migrations in apps/api/migrations/
 -- Regenerate with: node scripts/generate-mariadb-schema.mjs
 -- ============================================================================
 
@@ -10,7 +10,7 @@ SET foreign_key_checks = 0;
 SET sql_mode = 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION,ANSI_QUOTES';
 
 -- SQLx migrations ledger (pre-populated so kanbrix-api via kanbrix-mariadb-bridge
--- recognizes all 58 schema revisions as applied).
+-- recognizes all 59 schema revisions as applied).
 CREATE TABLE IF NOT EXISTS _sqlx_migrations (
     version BIGINT PRIMARY KEY,
     description TEXT NOT NULL,
@@ -1734,6 +1734,52 @@ CREATE INDEX IF NOT EXISTS github_deliveries_pending_idx
 CREATE INDEX IF NOT EXISTS github_deliveries_handled_idx
     ON github_deliveries (handled_at);
 
+-- Migration: 20261230100000_github_token.sql
+ALTER TABLE github_connections MODIFY COLUMN webhook_secret TEXT;
+
+ALTER TABLE github_connections
+    
+    ADD COLUMN IF NOT EXISTS access_token TEXT,
+    ADD COLUMN IF NOT EXISTS token_login VARCHAR(255),
+    ADD COLUMN IF NOT EXISTS token_expires_at DATETIME(6),
+    
+    ADD COLUMN IF NOT EXISTS token_error VARCHAR(32),
+    
+    ADD COLUMN IF NOT EXISTS history_months SMALLINT DEFAULT 12,
+    
+    ADD COLUMN IF NOT EXISTS listed_at DATETIME(6),
+    
+    ADD COLUMN IF NOT EXISTS elsewhere JSON NOT NULL DEFAULT ('[]'),
+    
+    ADD COLUMN IF NOT EXISTS paused_until DATETIME(6),
+    ADD COLUMN IF NOT EXISTS claimed_until DATETIME(6);
+
+ALTER TABLE github_repositories
+    
+    ADD COLUMN IF NOT EXISTS node_id VARCHAR(255),
+    ADD COLUMN IF NOT EXISTS last_event_at DATETIME(6),
+    ADD COLUMN IF NOT EXISTS missed_at DATETIME(6),
+    ADD COLUMN IF NOT EXISTS next_sync_at DATETIME(6),
+    ADD COLUMN IF NOT EXISTS synced_at DATETIME(6),
+    
+    ADD COLUMN IF NOT EXISTS sync_error VARCHAR(32),
+    ADD COLUMN IF NOT EXISTS sync_attempts INTEGER NOT NULL DEFAULT 0,
+    
+    ADD COLUMN IF NOT EXISTS newest_at DATETIME(6),
+    ADD COLUMN IF NOT EXISTS history_from DATETIME(6),
+    ADD COLUMN IF NOT EXISTS history_cursor TEXT,
+    ADD COLUMN IF NOT EXISTS history_done_at DATETIME(6),
+    ADD COLUMN IF NOT EXISTS history_loaded INTEGER NOT NULL DEFAULT 0,
+    
+    ADD COLUMN IF NOT EXISTS history_restarts INTEGER NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS branches_at DATETIME(6),
+    ADD COLUMN IF NOT EXISTS branches_pushed_at DATETIME(6),
+    
+    ADD COLUMN IF NOT EXISTS branches_count INTEGER;
+
+CREATE INDEX IF NOT EXISTS github_deliveries_repository_idx
+    ON github_deliveries (connection_id, github_repository_id, sequence);
+
 -- ============================================================================
 -- MariaDB Stored Functions (PostgreSQL compatibility equivalents)
 -- ============================================================================
@@ -1844,5 +1890,6 @@ INSERT IGNORE INTO _sqlx_migrations (version, description, success, checksum, ex
 INSERT IGNORE INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (20261223100000, 'import runs', 1, UNHEX('de0e42922870de75337f7f93e0944df1163505d1171616361d85c39e1f1be646a9187852fe9b2fa229cbaca3945e9a35'), 0);
 INSERT IGNORE INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (20261223110000, 'quiet imports', 1, UNHEX('51cee53551681709acbf74060e19b01036262252733b04f75243480c8f5258ba1e79e1fd9e3ff598afa888ce02344e2c'), 0);
 INSERT IGNORE INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (20261229100000, 'github development', 1, UNHEX('d222093caf24a1a276fd68e9548b5088428d07e979bec48a205a5d861c1b89f3325b4847d3060f4f80e57708602e8e43'), 0);
+INSERT IGNORE INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (20261230100000, 'github token', 1, UNHEX('bcfb559f59019ef24e28c64f5a6d92e2f87c4dd10e57eee462e0393ae259d3ec55cbbcf6a9601406b85e5b7c5015c029'), 0);
 
 SET foreign_key_checks = 1;

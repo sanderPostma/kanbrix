@@ -1,5 +1,6 @@
 //! What a message of GitHub says about the branches and pull requests of a repository, and the
-//! issue keys they name.
+//! issue keys they name. `store` holds what this shares with the listings that Kanbrix asks
+//! for.
 //!
 //! GitHub promises no order and may send a message again. A branch does not take a message with
 //! an older `pushed_at`; without a difference there, the one received last counts. A deleted
@@ -11,29 +12,20 @@
 
 use std::collections::HashSet;
 
-use chrono::{DateTime, TimeDelta, Utc};
-use serde::{Deserialize, Serialize};
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::{types::Json, PgConnection};
 use uuid::Uuid;
 
+use super::store::{
+    merge_reviewers, once, project_keys, write_branch, write_deletion, write_pull_request,
+    BranchWrite, Item, PullColumns, Review, Reviewer, StoredBranch, StoredKey, Verdict, BRANCH,
+    MAX_AUTHOR_CHARS, MAX_BRANCH_CHARS, PULL_REQUEST, PUSH_TIME_AHEAD,
+};
 use crate::{
     common::error::AppError,
-    domain::development::keys::{links_of, IssueKey, KeyPlace},
+    domain::development::keys::{links_of, IssueKey},
 };
-
-/// The length of the columns for the name of a branch.
-const MAX_BRANCH_CHARS: usize = 255;
-
-/// The length of the column for the author of a commit.
-const MAX_AUTHOR_CHARS: usize = 255;
-
-/// How far a push time may lie after the message was received, as clocks differ. A time further
-/// ahead would make every later message of the branch look older.
-const PUSH_TIME_AHEAD: TimeDelta = TimeDelta::days(1);
-
-const PULL_REQUEST: &str = "pull_request";
-const BRANCH: &str = "branch";
 
 /// A stored message of a ticked repository.
 pub struct Delivery {
@@ -44,25 +36,6 @@ pub struct Delivery {
     pub event: String,
     pub payload: Value,
     pub received_at: DateTime<Utc>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
-#[serde(rename_all = "snake_case")]
-enum Verdict {
-    Approved,
-    ChangesRequested,
-    Commented,
-    Dismissed,
-}
-
-/// One entry of the column `reviews`.
-#[derive(Serialize, Deserialize, Clone, PartialEq)]
-struct Reviewer {
-    name: String,
-    verdict: Option<Verdict>,
-    requested: bool,
-    /// When the review of the verdict was submitted.
-    at: Option<DateTime<Utc>>,
 }
 
 /// The `pull_request` object of a message.
@@ -85,35 +58,6 @@ struct PullRequest<'a> {
     /// GitHub names a commit of a trial merge while the pull request is open.
     merge_commit_id: Option<&'a str>,
     requested: Option<Vec<&'a str>>,
-}
-
-struct Review<'a> {
-    reviewer: &'a str,
-    verdict: Verdict,
-    at: DateTime<Utc>,
-}
-
-#[derive(sqlx::FromRow)]
-struct StoredKey {
-    project_key: String,
-    number: i32,
-    place: String,
-}
-
-impl StoredKey {
-    fn key(&self) -> IssueKey {
-        IssueKey {
-            project_key: self.project_key.clone(),
-            number: self.number,
-        }
-    }
-}
-
-/// The branch or pull request whose keys are written.
-struct Item<'a> {
-    delivery: &'a Delivery,
-    kind: &'static str,
-    name: &'a str,
 }
 
 /// Stores what the message says, and returns the issue keys that were or are named by the
@@ -232,7 +176,7 @@ fn pull_request_of(payload: &Value) -> Result<PullRequest<'_>, AppError> {
 
 /// The review of a message, unless it counts for nothing: a pending one, one of a deleted user
 /// and one by the author of the pull request.
-fn review_of(payload: &Value) -> Result<Option<Review<'_>>, AppError> {
+fn review_of(payload: &Value) -> Result<Option<Review>, AppError> {
     let state = text(payload, "review.state")?;
     let verdict = match state.to_ascii_lowercase().as_str() {
         "approved" => Verdict::Approved,
@@ -250,85 +194,16 @@ fn review_of(payload: &Value) -> Result<Option<Review<'_>>, AppError> {
         return Ok(None);
     };
     Ok(Some(Review {
-        reviewer,
+        reviewer: reviewer.into(),
         verdict,
         at: time(payload, "review.submitted_at")?,
     }))
 }
 
-fn add_review(reviewers: &mut Vec<Reviewer>, review: &Review<'_>) {
-    let index = match reviewers
-        .iter()
-        .position(|known| known.name == review.reviewer)
-    {
-        Some(index) => index,
-        None => {
-            reviewers.push(Reviewer {
-                name: review.reviewer.into(),
-                verdict: None,
-                requested: false,
-                at: None,
-            });
-            reviewers.len() - 1
-        }
-    };
-    let known = &mut reviewers[index];
-    let newer = known.at.is_none_or(|at| review.at > at);
-    let applies = match (review.verdict, known.verdict) {
-        (_, None) => true,
-        (
-            Verdict::Commented,
-            Some(Verdict::Approved | Verdict::ChangesRequested | Verdict::Dismissed),
-        ) => false,
-        (Verdict::Commented, _) => newer,
-        // A dismissal counts even when a later comment arrived before it: the review that it
-        // dismisses may still arrive.
-        (Verdict::Dismissed, Some(Verdict::Commented)) => true,
-        (Verdict::Dismissed, _) => known.at.is_none_or(|at| review.at >= at),
-        // A decision counts even when a later comment arrived before it.
-        (_, Some(Verdict::Commented)) => true,
-        _ => newer,
-    };
-    if applies {
-        known.verdict = Some(review.verdict);
-        known.at = Some(review.at);
-    }
-}
-
-/// Makes `requested` the list of people who are asked for a review.
-fn set_requested(reviewers: &mut Vec<Reviewer>, requested: &[&str]) {
-    for known in reviewers.iter_mut() {
-        known.requested = requested.contains(&known.name.as_str());
-    }
-    for &name in requested {
-        if !reviewers.iter().any(|known| known.name == name) {
-            reviewers.push(Reviewer {
-                name: name.into(),
-                verdict: None,
-                requested: true,
-                at: None,
-            });
-        }
-    }
-}
-
-/// The keys of all projects of the workspace, archived ones too.
-async fn project_keys(
-    connection: &mut PgConnection,
-    workspace: Uuid,
-) -> Result<Vec<String>, AppError> {
-    let keys: Vec<String> =
-        sqlx::query_scalar("SELECT project_key FROM projects WHERE workspace_id = $1")
-            .bind(workspace)
-            .fetch_all(connection)
-            .await?;
-    Ok(keys.iter().map(|key| key.to_uppercase()).collect())
-}
-
 async fn apply_pull_request(
     connection: &mut PgConnection,
     delivery: &Delivery,
-    review: Option<Review<'_>>,
+    review: Option<Review>,
 ) -> Result<Vec<IssueKey>, AppError> {
     let pull = pull_request_of(&delivery.payload)?;
     let stored: Option<(DateTime<Utc>, String, Json<Vec<Reviewer>>)> = sqlx::query_as(
@@ -356,49 +231,29 @@ async fn apply_pull_request(
     let before = stored.map(|(_, _, reviews)| reviews.0).unwrap_or_default();
     let current = !unmerges && !unclosed && stored_at.is_none_or(|at| at <= pull.updated_at);
 
-    let mut reviewers = before.clone();
     // The pull request of a review message lists who is asked for a review, too.
-    if let Some(requested) = pull.requested.as_deref().filter(|_| current) {
-        set_requested(&mut reviewers, requested);
-    }
-    if let Some(review) = &review {
-        add_review(&mut reviewers, review);
-    }
-    reviewers.retain(|known| known.requested || known.verdict.is_some());
-    reviewers.sort_by(|a, b| a.name.cmp(&b.name));
+    let requested = pull.requested.as_deref().filter(|_| current);
+    let reviewers = merge_reviewers(&before, requested, review.as_slice());
     let reviewed = reviewers != before;
 
     if current {
-        sqlx::query(
-            "INSERT INTO github_pull_requests AS stored
-                 (repository_id, number, title, state, draft, source_branch, target_branch,
-                  author, reviews, created_at, updated_at, merged_at, head_id,
-                  head_repository_id, merge_commit_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
-             ON CONFLICT (repository_id, number) DO UPDATE SET
-                 title = $3, state = $4, draft = $5, source_branch = $6, target_branch = $7,
-                 author = $8, reviews = $9, created_at = $10, updated_at = $11,
-                 merged_at = $12, head_id = COALESCE($13, stored.head_id),
-                 head_repository_id = COALESCE($14, stored.head_repository_id),
-                 merge_commit_id = COALESCE($15, stored.merge_commit_id)",
-        )
-        .bind(delivery.repository)
-        .bind(pull.number)
-        .bind(pull.title)
-        .bind(pull.state)
-        .bind(pull.draft)
-        .bind(pull.source_branch)
-        .bind(pull.target_branch)
-        .bind(pull.author)
-        .bind(Json(&reviewers))
-        .bind(pull.created_at)
-        .bind(pull.updated_at)
-        .bind(pull.merged_at)
-        .bind(pull.head_id)
-        .bind(pull.head_repository_id)
-        .bind(pull.merge_commit_id)
-        .execute(&mut *connection)
-        .await?;
+        let columns = PullColumns {
+            number: pull.number,
+            title: pull.title,
+            state: pull.state,
+            draft: pull.draft,
+            source_branch: pull.source_branch,
+            target_branch: pull.target_branch,
+            author: pull.author,
+            reviews: &reviewers,
+            created_at: pull.created_at,
+            updated_at: pull.updated_at,
+            merged_at: pull.merged_at,
+            head_id: pull.head_id,
+            head_repository_id: pull.head_repository_id,
+            merge_commit_id: pull.merge_commit_id,
+        };
+        write_pull_request(connection, delivery.repository, &columns).await?;
     } else if reviewed {
         sqlx::query(
             "UPDATE github_pull_requests SET reviews = $3
@@ -413,7 +268,8 @@ async fn apply_pull_request(
 
     let number = pull.number.to_string();
     let item = Item {
-        delivery,
+        workspace: delivery.workspace,
+        repository: delivery.repository,
         kind: PULL_REQUEST,
         name: &number,
     };
@@ -521,36 +377,6 @@ fn commit_of(payload: &Value) -> Result<Option<Commit<'_>>, AppError> {
     }))
 }
 
-/// What is stored about a branch to tell whether a message is older.
-#[derive(sqlx::FromRow, Clone, Copy)]
-struct StoredBranch {
-    first_seen_at: DateTime<Utc>,
-    deleted_at: Option<DateTime<Utc>>,
-    pushed_at: Option<DateTime<Utc>>,
-    applied_sequence: i64,
-}
-
-impl StoredBranch {
-    /// Whether a message was made before the newest one applied. GitHub may deliver late, so
-    /// its push time counts first; the sequence number only tells the order of arrival.
-    fn is_newer_than(&self, pushed_at: Option<DateTime<Utc>>, sequence: i64) -> bool {
-        match (self.pushed_at, pushed_at) {
-            (Some(stored), Some(pushed_at)) if stored != pushed_at => stored > pushed_at,
-            _ => self.applied_sequence > sequence,
-        }
-    }
-
-    /// Whether a message about an existing branch leaves a deleted one deleted. The push time
-    /// has to be newer: deleting on GitHub's website may leave it as it was.
-    fn stays_deleted(&self, pushed_at: Option<DateTime<Utc>>, sequence: i64) -> bool {
-        self.deleted_at.is_some()
-            && match (self.pushed_at, pushed_at) {
-                (Some(stored), Some(pushed_at)) => pushed_at <= stored,
-                _ => sequence <= self.applied_sequence,
-            }
-    }
-}
-
 /// `repository.pushed_at`, which push messages give in seconds since 1970 and others as text.
 /// `None` also for a time too far after the message was received.
 fn pushed_at(delivery: &Delivery) -> Option<DateTime<Utc>> {
@@ -562,22 +388,6 @@ fn pushed_at(delivery: &Delivery) -> Option<DateTime<Utc>> {
             .map(|time| time.with_timezone(&Utc)),
     };
     time.filter(|&time| time - delivery.received_at <= PUSH_TIME_AHEAD)
-}
-
-async fn stored_branch(
-    connection: &mut PgConnection,
-    repository: Uuid,
-    name: &str,
-) -> Result<Option<StoredBranch>, AppError> {
-    Ok(sqlx::query_as(
-        "SELECT first_seen_at, deleted_at, pushed_at, applied_sequence
-         FROM github_branches
-         WHERE repository_id = $1 AND name = $2",
-    )
-    .bind(repository)
-    .bind(name)
-    .fetch_optional(connection)
-    .await?)
 }
 
 /// A branch that exists: it is new, it got a commit or it came back.
@@ -606,33 +416,18 @@ async fn store_branch(
         Some(commit) => (Some(commit.id), commit.title, commit.at, commit.author),
         None => (None, None, None, None),
     };
-    sqlx::query(
-        "INSERT INTO github_branches AS stored
-             (repository_id, name, commit_id, commit_title, commit_at, commit_author,
-              first_seen_at, applied_sequence, pushed_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $10)
-         ON CONFLICT (repository_id, name) DO UPDATE SET
-             commit_id = CASE WHEN $3 IS NULL AND NOT $9 THEN stored.commit_id ELSE $3 END,
-             commit_title = CASE WHEN $3 IS NULL AND NOT $9 THEN stored.commit_title ELSE $4 END,
-             commit_at = CASE WHEN $3 IS NULL AND NOT $9 THEN stored.commit_at ELSE $5 END,
-             commit_author = CASE WHEN $3 IS NULL AND NOT $9 THEN stored.commit_author ELSE $6 END,
-             first_seen_at = $7, deleted_at = NULL,
-             applied_sequence = CASE WHEN stored.applied_sequence > $8
-                 THEN stored.applied_sequence ELSE $8 END,
-             pushed_at = COALESCE($10, stored.pushed_at)",
-    )
-    .bind(delivery.repository)
-    .bind(name)
-    .bind(id)
-    .bind(title)
-    .bind(at)
-    .bind(author)
-    .bind(first_seen_at)
-    .bind(delivery.sequence)
-    .bind(back)
-    .bind(pushed_at)
-    .execute(&mut *connection)
-    .await?;
+    let write = BranchWrite {
+        name,
+        commit_id: id,
+        commit_title: title,
+        commit_at: at,
+        commit_author: author.as_deref(),
+        first_seen_at,
+        sequence: delivery.sequence,
+        back,
+        pushed_at,
+    };
+    write_branch(connection, delivery.repository, &write).await?;
     name_branch(connection, delivery, name, first_seen_at).await
 }
 
@@ -643,7 +438,8 @@ async fn keys_of_branch(
     name: &str,
 ) -> Result<Vec<IssueKey>, AppError> {
     let item = Item {
-        delivery,
+        workspace: delivery.workspace,
+        repository: delivery.repository,
         kind: BRANCH,
         name,
     };
@@ -668,22 +464,14 @@ async fn delete_branch(
     if stored.is_some_and(|branch| branch.is_newer_than(pushed_at, delivery.sequence)) {
         return Ok(Vec::new());
     }
-    sqlx::query(
-        "INSERT INTO github_branches AS stored
-             (repository_id, name, first_seen_at, deleted_at, applied_sequence, pushed_at)
-         VALUES ($1, $2, $3, $3, $4, $5)
-         ON CONFLICT (repository_id, name) DO UPDATE SET
-             deleted_at = COALESCE(stored.deleted_at, $3),
-             applied_sequence = CASE WHEN stored.applied_sequence > $4
-                 THEN stored.applied_sequence ELSE $4 END,
-             pushed_at = COALESCE($5, stored.pushed_at)",
+    write_deletion(
+        connection,
+        delivery.repository,
+        name,
+        delivery.received_at,
+        delivery.sequence,
+        pushed_at,
     )
-    .bind(delivery.repository)
-    .bind(name)
-    .bind(delivery.received_at)
-    .bind(delivery.sequence)
-    .bind(pushed_at)
-    .execute(&mut *connection)
     .await?;
     if stored.is_none() {
         return name_branch(connection, delivery, name, delivery.received_at).await;
@@ -700,7 +488,8 @@ async fn name_branch(
     first_seen_at: DateTime<Utc>,
 ) -> Result<Vec<IssueKey>, AppError> {
     let item = Item {
-        delivery,
+        workspace: delivery.workspace,
+        repository: delivery.repository,
         kind: BRANCH,
         name,
     };
@@ -722,102 +511,18 @@ async fn name_branch(
     Ok(once(named))
 }
 
-/// Each key once, in order of its first appearance.
-fn once(keys: Vec<IssueKey>) -> Vec<IssueKey> {
-    let mut seen = HashSet::new();
-    keys.into_iter()
-        .filter(|key| seen.insert(key.clone()))
-        .collect()
-}
-
-fn place_name(place: KeyPlace) -> &'static str {
-    match place {
-        KeyPlace::Branch => "branch",
-        KeyPlace::Title => "title",
-        KeyPlace::Description => "description",
-    }
-}
-
-impl Item<'_> {
-    async fn keys(&self, connection: &mut PgConnection) -> Result<Vec<StoredKey>, AppError> {
-        Ok(sqlx::query_as(
-            "SELECT project_key, number, place FROM github_named_keys
-             WHERE repository_id = $1 AND kind = $2 AND item = $3
-             ORDER BY project_key, number",
-        )
-        .bind(self.delivery.repository)
-        .bind(self.kind)
-        .bind(self.name)
-        .fetch_all(connection)
-        .await?)
-    }
-
-    /// Stores a key with its place. `redate` also gives a stored key the date.
-    async fn name_key(
-        &self,
-        connection: &mut PgConnection,
-        key: &IssueKey,
-        place: KeyPlace,
-        written_at: DateTime<Utc>,
-        redate: bool,
-    ) -> Result<(), AppError> {
-        sqlx::query(
-            "INSERT INTO github_named_keys AS stored
-                 (workspace_id, project_key, number, repository_id, kind, item, place, written_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-             ON CONFLICT (repository_id, kind, item, project_key, number) DO UPDATE SET
-                 place = $7, written_at = CASE WHEN $9 THEN $8 ELSE stored.written_at END",
-        )
-        .bind(self.delivery.workspace)
-        .bind(&key.project_key)
-        .bind(key.number)
-        .bind(self.delivery.repository)
-        .bind(self.kind)
-        .bind(self.name)
-        .bind(place_name(place))
-        .bind(written_at)
-        .bind(redate)
-        .execute(connection)
-        .await?;
-        Ok(())
-    }
-
-    /// Moves the date of a stored key forward to `written_at`. False when nothing changed.
-    async fn date_key(
-        &self,
-        connection: &mut PgConnection,
-        key: &IssueKey,
-        written_at: DateTime<Utc>,
-    ) -> Result<bool, AppError> {
-        let updated = sqlx::query(
-            "UPDATE github_named_keys SET written_at = $6
-             WHERE repository_id = $1 AND kind = $2 AND item = $3
-               AND project_key = $4 AND number = $5 AND written_at < $6",
-        )
-        .bind(self.delivery.repository)
-        .bind(self.kind)
-        .bind(self.name)
-        .bind(&key.project_key)
-        .bind(key.number)
-        .bind(written_at)
-        .execute(connection)
-        .await?;
-        Ok(updated.rows_affected() > 0)
-    }
-
-    async fn remove(&self, connection: &mut PgConnection, key: &IssueKey) -> Result<(), AppError> {
-        sqlx::query(
-            "DELETE FROM github_named_keys
-             WHERE repository_id = $1 AND kind = $2 AND item = $3
-               AND project_key = $4 AND number = $5",
-        )
-        .bind(self.delivery.repository)
-        .bind(self.kind)
-        .bind(self.name)
-        .bind(&key.project_key)
-        .bind(key.number)
-        .execute(connection)
-        .await?;
-        Ok(())
-    }
+async fn stored_branch(
+    connection: &mut PgConnection,
+    repository: Uuid,
+    name: &str,
+) -> Result<Option<StoredBranch>, AppError> {
+    Ok(sqlx::query_as(
+        "SELECT first_seen_at, deleted_at, pushed_at, applied_sequence
+         FROM github_branches
+         WHERE repository_id = $1 AND name = $2",
+    )
+    .bind(repository)
+    .bind(name)
+    .fetch_optional(connection)
+    .await?)
 }

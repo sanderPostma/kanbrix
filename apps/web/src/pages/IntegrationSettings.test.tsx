@@ -61,7 +61,7 @@ it("forgets the secret when the workspace changes", async () => {
   const secret = "a".repeat(64);
   const connection = {
     id: "c-1", name: "Example", created_at: "2026-12-29T10:00:00Z", last_event_at: null,
-    secret_readable: true, repositories: [],
+    secret_readable: true, repositories: [], webhook: true, history_months: 12 as const, elsewhere: [], token: null,
   };
   vi.spyOn(api.github, "connect").mockResolvedValue({
     connection, webhook_url: "https://kanbrix.example.test/events", secret,
@@ -73,6 +73,8 @@ it("forgets the secret when the workspace changes", async () => {
   await screen.findByLabelText("Name");
   switchTo("ws-1");
   fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Example" } });
+  fireEvent.click(screen.getByRole("checkbox", { name: "Access token" }));
+  fireEvent.click(screen.getByRole("checkbox", { name: "Webhook" }));
   fireEvent.click(screen.getByRole("button", { name: "Connect" }));
   await screen.findByDisplayValue(secret);
   switchTo("ws-2");

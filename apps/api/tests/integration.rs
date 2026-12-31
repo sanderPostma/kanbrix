@@ -10,10 +10,16 @@ mod development_test;
 mod forge_pull_requests_test;
 #[path = "integration/github_apply_test.rs"]
 mod github_apply_test;
+#[path = "integration/github_client_test.rs"]
+mod github_client_test;
 #[path = "integration/github_connections_test.rs"]
 mod github_connections_test;
 #[path = "integration/github_receive_test.rs"]
 mod github_receive_test;
+#[path = "integration/github_snapshot_test.rs"]
+mod github_snapshot_test;
+#[path = "integration/github_sync_test.rs"]
+mod github_sync_test;
 #[path = "integration/issue_lock_order_test.rs"]
 mod issue_lock_order_test;
 #[path = "integration/key_history_test.rs"]

@@ -987,3 +987,108 @@ async fn the_address_answers_like_the_rest_of_the_api() {
     assert!(!headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
     cleanup(&pool, &[owner]).await;
 }
+
+#[tokio::test]
+async fn a_connection_without_a_webhook_is_answered_like_an_unknown_one() {
+    let (pool, app, owner, hook) = setup().await;
+    sqlx::query("UPDATE github_connections SET webhook_secret = NULL WHERE id = $1")
+        .bind(hook.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let payload = push(2, "refs/heads/main");
+    let mut unknown = Message::json(&hook, "push", payload.clone());
+    unknown.connection = Uuid::new_v4();
+    let expected = unknown.expect(&app, StatusCode::UNAUTHORIZED).await;
+
+    for secret in [hook.secret.as_str(), &"0".repeat(64)] {
+        let body = payload.to_string();
+        let answer = Message::signed(&hook, "push", body.clone())
+            .with("x-hub-signature-256", sign(secret, body.as_bytes()))
+            .expect(&app, StatusCode::UNAUTHORIZED)
+            .await;
+        assert_eq!(answer, expected);
+    }
+
+    assert_eq!(repositories(&pool, &owner).await, []);
+    assert!(!received(&pool, &hook).await);
+    cleanup(&pool, &[owner]).await;
+}
+
+/// Whether the repository has the time of a message, which is then taken away.
+async fn heard(pool: &PgPool, fx: &Fixture, github_id: i64) -> bool {
+    let heard = sqlx::query_scalar(
+        "SELECT last_event_at IS NOT NULL FROM github_repositories
+         WHERE workspace_id = $1 AND github_id = $2",
+    )
+    .bind(fx.workspace_id)
+    .bind(github_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE github_repositories SET last_event_at = NULL WHERE workspace_id = $1")
+        .bind(fx.workspace_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    heard
+}
+
+#[tokio::test]
+async fn every_accepted_message_sets_the_time_of_its_repository() {
+    let (pool, app, owner, hook) = setup().await;
+    let about = json!({"repository": repository(2, "example/web")});
+    Message::json(&hook, "ping", about.clone())
+        .accepted(&app)
+        .await;
+    assert!(heard(&pool, &owner, 2).await);
+    Message::json(&hook, "push", push(2, "refs/heads/main"))
+        .accepted(&app)
+        .await;
+    assert!(heard(&pool, &owner, 2).await);
+
+    tick(&pool, &owner, 2).await;
+    for git_ref in ["refs/heads/main", "refs/tags/v1"] {
+        Message::json(&hook, "push", push(2, git_ref))
+            .accepted(&app)
+            .await;
+        assert!(heard(&pool, &owner, 2).await, "{git_ref}");
+    }
+    // A message of another connection is not one for a ticked repository.
+    let second = connect(&app, &owner).await;
+    Message::json(&second, "ping", about).accepted(&app).await;
+    assert!(!heard(&pool, &owner, 2).await);
+
+    cleanup(&pool, &[owner]).await;
+}
+
+#[tokio::test]
+async fn a_message_of_another_connection_does_not_take_what_a_token_reads() {
+    let (pool, app, owner, first) = setup().await;
+    let message = || push(2, "refs/heads/main");
+    Message::json(&first, "push", message())
+        .accepted(&app)
+        .await;
+    sqlx::query("UPDATE github_repositories SET node_id = 'R_2' WHERE workspace_id = $1")
+        .bind(owner.workspace_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let second = connect(&app, &owner).await;
+    let before = repositories(&pool, &owner).await;
+
+    let payload = json!({"ref": "refs/heads/main", "repository": repository(2, "example/other")});
+    Message::json(&second, "push", payload).accepted(&app).await;
+
+    assert_eq!(repositories(&pool, &owner).await, before);
+    let node: Option<String> =
+        sqlx::query_scalar("SELECT node_id FROM github_repositories WHERE workspace_id = $1")
+            .bind(owner.workspace_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(node.as_deref(), Some("R_2"));
+    assert!(events(&pool, &second).await.is_empty());
+
+    cleanup(&pool, &[owner]).await;
+}

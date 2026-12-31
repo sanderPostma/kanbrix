@@ -207,20 +207,36 @@ async fn read(
     })
 }
 
-/// The oldest of the last messages of the connections whose GitHub repositories are shown, so
-/// that one that has gone quiet is not hidden by another; without any, the newest of the
-/// workspace.
+/// The oldest of the times when the connections of the shown GitHub repositories were last
+/// heard from, so that one that has gone quiet is not hidden by another; without any, the newest
+/// of the workspace. A repository is heard from with a message of its connection or when GitHub
+/// answers about it.
 async fn last_heard(
     conn: &mut PgConnection,
     workspace: Uuid,
     shown: &[String],
 ) -> Result<Option<DateTime<Utc>>, AppError> {
+    // MariaDB's GREATEST is NULL as soon as one of its values is.
+    macro_rules! heard {
+        () => {
+            "COALESCE(GREATEST(c.last_event_at, r.synced_at), c.last_event_at, r.synced_at)"
+        };
+    }
     let query = if shown.is_empty() {
-        "SELECT max(last_event_at) FROM github_connections WHERE workspace_id = $1"
+        concat!(
+            "SELECT max(",
+            heard!(),
+            ") FROM github_connections c
+             LEFT JOIN github_repositories r ON r.connection_id = c.id
+             WHERE c.workspace_id = $1"
+        )
     } else {
-        "SELECT min(c.last_event_at)
-         FROM github_repositories r JOIN github_connections c ON c.id = r.connection_id
-         WHERE r.workspace_id = $1 AND r.github_id::text = ANY($2)"
+        concat!(
+            "SELECT min(",
+            heard!(),
+            ") FROM github_repositories r JOIN github_connections c ON c.id = r.connection_id
+             WHERE r.workspace_id = $1 AND r.github_id::text = ANY($2)"
+        )
     };
     let mut query = sqlx::query_scalar(query).bind(workspace);
     if !shown.is_empty() {

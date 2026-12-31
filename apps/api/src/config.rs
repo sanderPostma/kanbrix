@@ -34,6 +34,8 @@ pub struct AppConfig {
     pub system_email_domain: Option<String>,
     /// Encrypts secrets stored in the database. Without it none can be stored or read.
     pub secrets_key: Option<SecretsKey>,
+    /// The address of GitHub's API. Only tests point it elsewhere.
+    pub github_api: String,
 }
 
 /// Reads a switch whose value must not be guessed: only an unset one gets the default, and
@@ -227,6 +229,7 @@ impl AppConfig {
                 .filter(|v| !v.is_empty()),
             secrets_key: optional_secrets_key(env::var("SECRETS_ENCRYPTION_KEY"))
                 .unwrap_or_else(|message| panic!("{message}")),
+            github_api: "https://api.github.com".to_string(),
         }
     }
 }

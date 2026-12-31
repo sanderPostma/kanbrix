@@ -103,6 +103,7 @@ fn build_test_router() -> axum::Router {
         system_email_api_url: None,
         system_email_domain: None,
         secrets_key: None,
+        github_api: "http://127.0.0.1:1".into(),
     };
     create_router(AppState::new(pool, config))
 }

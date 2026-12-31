@@ -43,7 +43,8 @@ services:
           property: connectionString
       - key: CLIENT_ORIGIN
         sync: false
-      # Optional: base64 of 32 bytes, encrypts secrets stored in the database.
+      # Optional: base64 of 32 bytes, encrypts secrets stored in the database, such as the
+      # access tokens and webhook secrets of GitHub.
       - key: SECRETS_ENCRYPTION_KEY
         sync: false
 
